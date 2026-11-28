@@ -4,10 +4,11 @@ import { spawnSync } from 'node:child_process';
 // Approximate Windows runner seconds, taken from the per-test durations of a recent main CI run; files not listed weigh 5. Weights only balance the shards, never select which tests run.
 const TEST_WEIGHTS = {
   bridge: 461,
+  'windows-recovery': 274,
   'line-endings': 183,
   'workflow-runtime': 173,
-  'windows-recovery': 168,
   'agy-execution-adapter': 162,
+  'fixed-workspace-review-fixes': 160,
   features: 152,
   'portable-node': 139,
   inbox: 125,
@@ -15,6 +16,7 @@ const TEST_WEIGHTS = {
   'windows-mcp': 110,
   'file-protection': 105,
   'wait-profiles': 105,
+  'fixed-workspace': 90,
   'integration-policy': 90,
   'windows-executor': 89,
   mcp: 66,
@@ -26,6 +28,7 @@ const TEST_WEIGHTS = {
   'subprocess-robustness': 40,
   'peer-input': 38,
   'skills-api': 35,
+  'windows-lpac-canonical': 35,
   artifacts: 33,
   'craft-runtime': 32,
   'wait-command-multi': 30,

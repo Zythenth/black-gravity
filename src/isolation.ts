@@ -8,7 +8,7 @@ import path from 'node:path';
 import { stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { checkIntegratedText, decodeUtf16, renderLines, replaceInsideRoot, type LfConversion } from './line-endings.js';
-import { stageExecutionPolicy, verifyExecutionPolicy, discardExecutionPolicy, EXECUTION_POLICY_PATHS, type StagedExecutionPolicy } from './execution-policy.js';
+import { stageExecutionPolicy, handoffExecutionPolicyWithProvenMcpConfig, verifyExecutionPolicy, discardExecutionPolicy, EXECUTION_POLICY_PATHS, type StagedExecutionPolicy } from './execution-policy.js';
 import type { ResolvedAgentPolicy, McpCatalogEntry } from './agent-policy.js';
 import { DEFAULT_PROJECT_LIMITS, assertSecretExclusionsUsable, type ProjectLimits } from './config.js';
 import {
@@ -25,6 +25,17 @@ import { normalizeSecretExceptionsPolicy } from './hardening-policy.js';
 import { PROCESS_CONTAINMENT_LEVELS, type ProcessContainment } from './execution-contract.js';
 import { hasOwnedPrefix } from './state-migration.js';
 import {
+  assertNoLinkAncestryAsync,
+  canonicalWorkspacePaths,
+  emptyDirectoryContents,
+  ensureFixedWorkspaceLpacPermissions,
+  invalidateWorkspaceOccupant,
+  isOwnedWorkspacePath,
+  readWorkspaceMetadata,
+  verifyPreparedScopeAgainstOriginal,
+  writeWorkspaceMetadata,
+} from './workspace-paths.js';
+import {
   AGENT_GUARD_PATHS,
   assertNoProtectedPatchPaths,
   buildAgentGuardFiles,
@@ -40,6 +51,10 @@ export interface ExecutionPolicyRequest { policy: ResolvedAgentPolicy; catalog: 
 export interface ProjectCopy {
   executionPolicy?: StagedExecutionPolicy;
   executionStateDirectory?: string;
+  workspaceStateDirectory?: string;
+  lineageId?: string;
+  archivedAt?: string;
+  archiveSha256?: string;
   providedSkills?: readonly StagedSkill[];
   sourceDirectory: string;
   copyDirectory: string;
@@ -48,6 +63,13 @@ export interface ProjectCopy {
   includedFiles: string[];
   blockedFiles?: BlockedPath[];
   modelProofFailure?: string;
+}
+
+export interface FixedWorkspaceOptions {
+  stateDirectory: string;
+  lineageId: string;
+  taskId: string;
+  onPrepared?: (metrics: { preparationMs: number; scopeSha256: string }) => void;
 }
 
 export interface ChangePreview {
@@ -107,8 +129,7 @@ export async function writeLineEndingConversions(project: ProjectCopy, conversio
     { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
 }
 
-export async function readLineEndingConversions(project: ProjectCopy): Promise<LineEndingConversions | undefined> {
-  await assertManagedCopyPresent(project);
+export async function readLineEndingConversionsMarker(project: { gitDirectory: string }): Promise<LineEndingConversions | undefined> {
   const marker = path.join(project.gitDirectory, LINE_ENDINGS_MARKER_NAME);
   let text: string;
   try {
@@ -131,13 +152,18 @@ export async function readLineEndingConversions(project: ProjectCopy): Promise<L
     existingBefore: existingBefore as string[] };
 }
 
-export async function assertLineEndingsRestored(project: ProjectCopy): Promise<void> {
+export async function readLineEndingConversions(project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>): Promise<LineEndingConversions | undefined> {
+  await assertManagedCopyPresent(project);
+  return readLineEndingConversionsMarker(project);
+}
+
+export async function assertLineEndingsRestored(project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>): Promise<void> {
   if (await readLineEndingConversions(project)) {
     throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Files converted to LF for the CLI have not regained their original line endings; this happens once its processes are confirmed to have ended');
   }
 }
 
-export async function clearLineEndingConversions(project: ProjectCopy): Promise<void> {
+export async function clearLineEndingConversions(project: { gitDirectory: string }): Promise<void> {
   await rm(path.join(project.gitDirectory, LINE_ENDINGS_MARKER_NAME), { force: true });
 }
 
@@ -284,7 +310,7 @@ async function lstatManagedEntry(target: string, kind: 'dir' | 'file', missingMe
   }
 }
 
-export async function assertManagedCopyPresent(project: ProjectCopy): Promise<void> {
+export async function assertManagedCopyPresent(project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>): Promise<void> {
   await lstatManagedEntry(project.copyDirectory, 'dir', COPY_MISSING_MESSAGE);
   await lstatManagedEntry(project.gitDirectory, 'dir', BASELINE_MISSING_MESSAGE);
   await lstatManagedEntry(path.join(project.gitDirectory, 'HEAD'), 'file', BASELINE_MISSING_MESSAGE);
@@ -326,25 +352,69 @@ export async function stageProjectExecutionPolicy(project: ProjectCopy, request:
   project.executionStateDirectory = request.stateDirectory;
 }
 
+export async function handoffProjectExecutionPolicyWithProvenMcpConfig(project: ProjectCopy, request: ExecutionPolicyRequest, limits: ProjectLimits): Promise<void> {
+  if (!project.executionPolicy || !project.executionStateDirectory) {
+    throw new BridgeError('EXECUTION_POLICY_VERIFICATION_FAILED', 'Existing execution policy binding is required for proven MCP config handoff');
+  }
+  const snapshot = await snapshotCopyFiles(project, limits);
+  let bytes = 0;
+  for (const file of snapshot.keys()) bytes += (await lstat(await checkedPath(project.copyDirectory, file, true))).size;
+  project.executionPolicy = await handoffExecutionPolicyWithProvenMcpConfig(
+    project.copyDirectory,
+    { ...request, skillFiles: (project.providedSkills ?? []).flatMap(skill => skill.files.map(file => file.path)) },
+    { ...limits, maxCopyFiles: limits.maxCopyFiles - snapshot.size, maxCopyBytes: limits.maxCopyBytes - bytes },
+    project.executionPolicy,
+    project.executionStateDirectory,
+  );
+  project.executionStateDirectory = request.stateDirectory;
+}
+
 export async function discardProjectCopy(project: ProjectCopy): Promise<void> {
   await checkFenceMarker(project);
-  const root = await realpath(os.tmpdir());
   const targets: Array<[string, 'copy' | 'baseline']> = [
     [project.copyDirectory, 'copy'],
     [project.gitDirectory, 'baseline'],
   ];
-  for (const [directory, kind] of targets) {
-    const absolute = path.resolve(directory!);
-    if (path.relative(root, await realpath(path.dirname(absolute))) !== '' || !hasOwnedPrefix(path.basename(absolute), kind)) {
-      throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a directory outside bridge temporary storage');
+  let ownedWorkspaceDir: string | undefined;
+  if (project.workspaceStateDirectory) {
+    const canonicalState = await realpath(project.workspaceStateDirectory);
+    for (const [directory, kind] of targets) {
+      const absolute = path.resolve(directory);
+      if (!isOwnedWorkspacePath(absolute, kind, [canonicalState], project.sourceDirectory)) {
+        throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a directory outside bridge temporary storage');
+      }
+      await assertNoLinkAncestryAsync(absolute, canonicalState);
+      const info = await lstat(absolute).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (info && (!info.isDirectory() || info.isSymbolicLink())) {
+        throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a replaced copy directory');
+      }
     }
-    const info = await lstat(absolute).catch(error => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a replaced copy directory');
+    ownedWorkspaceDir = path.dirname(path.resolve(project.copyDirectory));
+  } else {
+    const root = await realpath(os.tmpdir());
+    for (const [directory, kind] of targets) {
+      const absolute = path.resolve(directory!);
+      if (path.relative(root, await realpath(path.dirname(absolute))) !== '' || !hasOwnedPrefix(path.basename(absolute), kind)) {
+        throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a directory outside bridge temporary storage');
+      }
+      const info = await lstat(absolute).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a replaced copy directory');
+    }
   }
-  for (const [directory] of targets) await rm(path.resolve(directory!), { recursive: true, force: true });
+  for (const [directory] of targets) await rm(path.resolve(directory!), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (ownedWorkspaceDir) {
+    await rm(path.join(ownedWorkspaceDir, 'workspace.json'), { force: true }).catch(() => {});
+    const remaining = await readdir(ownedWorkspaceDir).catch(() => []);
+    if (remaining.length === 0) {
+      await rm(ownedWorkspaceDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
   if (project.executionPolicy) {
     if (!project.executionStateDirectory) throw new BridgeError('INVALID_AGENT_POLICY', 'Private execution storage binding is missing');
     await discardExecutionPolicy(project.executionPolicy, project.executionStateDirectory);
@@ -586,7 +656,16 @@ export async function copyVerifiedFile(
   }
 }
 
-export async function createProjectCopy(sourceDirectory: string, includePaths?: string[], onCreated?: (project: ProjectCopy) => void, limits: ProjectLimits = DEFAULT_PROJECT_LIMITS, skills: readonly ProvidedSkill[] = [], execution?: ExecutionPolicyRequest): Promise<ProjectCopy> {
+export async function createProjectCopy(
+  sourceDirectory: string,
+  includePaths?: string[],
+  onCreated?: (project: ProjectCopy) => void,
+  limits: ProjectLimits = DEFAULT_PROJECT_LIMITS,
+  skills: readonly ProvidedSkill[] = [],
+  execution?: ExecutionPolicyRequest,
+  workspace?: FixedWorkspaceOptions,
+): Promise<ProjectCopy> {
+  const prepareStartMs = performance.now();
   const unignored = await enumerateGitCandidates(sourceDirectory);
 
   let candidatesToScan: string[];
@@ -639,11 +718,68 @@ export async function createProjectCopy(sourceDirectory: string, includePaths?: 
     if (totalBytes > limits.maxCopyBytes) throw new BridgeError('COPY_LIMIT_EXCEEDED', `Copy exceeds ${limits.maxCopyBytes} bytes. Narrow includePaths.`);
   }
 
-  const copyDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-copy-'));
-  const gitDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-baseline-'));
+  const fixedWorkspace = workspace ? canonicalWorkspacePaths(workspace.stateDirectory, sourceDirectory) : undefined;
+  let copyDirectory: string;
+  let gitDirectory: string;
+  let existingCopy: Awaited<ReturnType<typeof lstat>> | undefined;
+  if (fixedWorkspace) {
+    await assertNoLinkAncestryAsync(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory);
+    await assertNoLinkAncestryAsync(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory);
+    const existingGit = await lstat(fixedWorkspace.gitDirectory).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (existingGit) {
+      if (!existingGit.isDirectory() || existingGit.isSymbolicLink()) {
+        throw new BridgeError('UNSAFE_PROJECT_PATH', 'Workspace baseline directory was replaced or linked');
+      }
+      await checkFenceMarker(fixedWorkspace);
+      const cleanupMarker = readProcessCleanupMarkerSync(fixedWorkspace);
+      if (cleanupMarker && cleanupMarker.entries.length > 0) {
+        throw new BridgeError('PROCESS_CLEANUP_UNVERIFIED', 'Cannot clean workspace while an unverified process cleanup marker is present');
+      }
+      if (await readLineEndingConversionsMarker(fixedWorkspace)) {
+        throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Cannot clean workspace while line endings remain unrestored');
+      }
+    }
+    existingCopy = await lstat(fixedWorkspace.copyDirectory).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (existingCopy) {
+      if (!existingCopy.isDirectory() || existingCopy.isSymbolicLink()) {
+        throw new BridgeError('UNSAFE_PROJECT_PATH', 'Workspace copy directory was replaced or linked');
+      }
+      await ensureFixedWorkspaceLpacPermissions(fixedWorkspace, sourceDirectory);
+    }
+    // Validate existing metadata before any destructive step; corrupted metadata fails closed before mutating bytes.
+    readWorkspaceMetadata(fixedWorkspace.metadataPath);
+    copyDirectory = fixedWorkspace.copyDirectory;
+    gitDirectory = fixedWorkspace.gitDirectory;
+  } else {
+    copyDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-copy-'));
+    gitDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-baseline-'));
+  }
   const baseline = new Map<string, string>();
-  const project: ProjectCopy = { sourceDirectory, copyDirectory, gitDirectory, baseline, includedFiles: selected, blockedFiles: preflight.blocked };
+  const project: ProjectCopy = {
+    sourceDirectory,
+    copyDirectory,
+    gitDirectory,
+    ...(fixedWorkspace ? { workspaceStateDirectory: fixedWorkspace.stateDirectory, lineageId: workspace!.lineageId } : {}),
+    baseline,
+    includedFiles: selected,
+    blockedFiles: preflight.blocked,
+  };
   try {
+    if (fixedWorkspace) {
+      // Atomically fence the previous occupant before the first destructive filesystem mutation.
+      invalidateWorkspaceOccupant(fixedWorkspace, sourceDirectory, 'prepare');
+      await emptyDirectoryContents(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory);
+      await emptyDirectoryContents(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory);
+      if (!existingCopy) {
+        await ensureFixedWorkspaceLpacPermissions(fixedWorkspace, sourceDirectory);
+      }
+    }
     onCreated?.(project);
     const budget = { remainingBytes: limits.maxCopyBytes };
     for (const relative of selected) {
@@ -668,6 +804,7 @@ export async function createProjectCopy(sourceDirectory: string, includePaths?: 
       }
     }
     await verifyManagedCopy(project);
+    const { scopeSha256 } = await verifyPreparedScopeAgainstOriginal(copyDirectory, baseline, managedAuxiliarySet(project));
     const scope = ['--git-dir=' + gitDirectory, '--work-tree=' + copyDirectory];
     await copyGit(project, [...scope, 'add', '-A', '-f', '--', '.', ...managedExclusions(project)]);
     await copyGit(project, [...scope,
@@ -675,12 +812,36 @@ export async function createProjectCopy(sourceDirectory: string, includePaths?: 
       '-c', 'user.email=bridge@invalid.local',
       'commit', '--quiet', '--allow-empty', '-m', 'baseline',
     ]);
+    const preparationMs = Math.round((performance.now() - prepareStartMs) * 1000) / 1000;
+    if (fixedWorkspace && workspace) {
+      const existingMeta = readWorkspaceMetadata(fixedWorkspace.metadataPath);
+      writeWorkspaceMetadata(fixedWorkspace.metadataPath, {
+        version: 1,
+        sourceDirectory,
+        rootKey: fixedWorkspace.rootKey,
+        currentTaskId: workspace.taskId,
+        currentLineageId: workspace.lineageId,
+        updatedAt: new Date().toISOString(),
+        lastPreparedDurationMs: preparationMs,
+        ...(existingMeta?.windowsLpac ? { windowsLpac: existingMeta.windowsLpac } : {}),
+      });
+      workspace.onPrepared?.({ preparationMs, scopeSha256 });
+    }
     return project;
   } catch (error) {
     if (error instanceof BridgeError && error.code === 'GIT_CLEANUP_UNVERIFIED') {
       throw error;
     }
-    await discardProjectCopy(project);
+    if (fixedWorkspace) {
+      await emptyDirectoryContents(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory).catch(() => {});
+      await emptyDirectoryContents(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory).catch(() => {});
+      if (project.executionPolicy && project.executionStateDirectory) {
+        await discardExecutionPolicy(project.executionPolicy, project.executionStateDirectory).catch(() => {});
+      }
+      invalidateWorkspaceOccupant(fixedWorkspace, sourceDirectory, 'prepare');
+    } else {
+      await discardProjectCopy(project);
+    }
     throw error;
   }
 }
@@ -741,18 +902,45 @@ function ensurePatchUtf8RoundTrip(bytes: Buffer): string {
 
 const initializingProjects = new WeakSet<ProjectCopy>();
 
+export interface BaselineBlob {
+  path: string;
+  sha256: string;
+  mode: number;
+  bytes: Buffer;
+}
+
 interface InspectedBaseline {
   pinnedCommit: string;
   objectFormat: string;
   pinnedTree: string;
   paths: Set<string>;
   blocked: BlockedPath[];
+  baselineBlobs?: BaselineBlob[];
+}
+
+async function readBaselineHeadInfo(project: ProjectCopy): Promise<{ objectFormat: 'sha1' | 'sha256'; pinnedCommit: string; pinnedTree: string }> {
+  const revRaw = (await copyGit(project, ['--git-dir=' + project.gitDirectory, 'rev-parse', '--show-object-format', 'HEAD^{commit}', 'HEAD^{tree}'])).toString('utf8');
+  const lines = revRaw.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  if (lines.length !== 3) {
+    throw new BridgeError('GIT_OPERATION_FAILED', 'Unexpected output from git rev-parse');
+  }
+  const [objectFormat, pinnedCommit, pinnedTree] = lines as [string, string, string];
+  if (objectFormat !== 'sha1' && objectFormat !== 'sha256') {
+    throw new BridgeError('GIT_OPERATION_FAILED', 'Unsupported Git object format: ' + objectFormat);
+  }
+  const hashPattern = objectFormat === 'sha256' ? /^[0-9a-f]{64}$/ : /^[0-9a-f]{40}$/;
+  if (!hashPattern.test(pinnedCommit) || !hashPattern.test(pinnedTree)) {
+    throw new BridgeError('GIT_OPERATION_FAILED', 'Invalid commit or tree object identifier');
+  }
+  return { objectFormat, pinnedCommit, pinnedTree };
 }
 
 async function inspectPrivateBaseline(
   project: ProjectCopy,
   limits: ProjectLimits,
-  auxPaths: ReadonlySet<string>
+  auxPaths: ReadonlySet<string>,
+  options?: { captureBaselineBlobs?: boolean },
 ): Promise<InspectedBaseline> {
   assertSecretExclusionsUsable(limits);
   const exclusions = (limits.secretExclusions ?? []).filter(Boolean);
@@ -781,36 +969,31 @@ async function inspectPrivateBaseline(
     evaluatePathPolicy(relPath);
   }
 
-  const objectFormat = (await copyGit(project, ['--git-dir=' + project.gitDirectory, 'rev-parse', '--show-object-format'])).toString('utf8').trim();
-  if (!['sha1', 'sha256'].includes(objectFormat)) {
-    throw new BridgeError('GIT_OPERATION_FAILED', 'Unsupported Git object format: ' + objectFormat);
-  }
+  const baselineBlobs: BaselineBlob[] | undefined = options?.captureBaselineBlobs ? [] : undefined;
 
   if (initializingProjects.has(project)) {
+    const objectFormat = (await copyGit(project, ['--git-dir=' + project.gitDirectory, 'rev-parse', '--show-object-format'])).toString('utf8').trim();
+    if (!['sha1', 'sha256'].includes(objectFormat)) {
+      throw new BridgeError('GIT_OPERATION_FAILED', 'Unsupported Git object format: ' + objectFormat);
+    }
     return {
       pinnedCommit: '',
       objectFormat,
       pinnedTree: '',
       paths,
       blocked: [...blockedByPath.values()],
+      ...(baselineBlobs ? { baselineBlobs } : {}),
     };
   }
 
-  const pinnedCommit = (await copyGit(project, ['--git-dir=' + project.gitDirectory, 'rev-parse', '--verify', 'HEAD^{commit}'])).toString('utf8').trim();
+  const { objectFormat, pinnedCommit, pinnedTree } = await readBaselineHeadInfo(project);
   const hashPattern = objectFormat === 'sha256' ? /^[0-9a-f]{64}$/ : /^[0-9a-f]{40}$/;
-  if (!hashPattern.test(pinnedCommit)) {
-    throw new BridgeError('GIT_OPERATION_FAILED', 'Invalid commit or tree object identifier');
-  }
-  const pinnedTree = (await copyGit(project, ['--git-dir=' + project.gitDirectory, 'rev-parse', '--verify', `${pinnedCommit}^{tree}`])).toString('utf8').trim();
-  if (!hashPattern.test(pinnedTree)) {
-    throw new BridgeError('GIT_OPERATION_FAILED', 'Invalid commit or tree object identifier');
-  }
 
   const lsTreeRaw = await copyGit(project, ['--git-dir=' + project.gitDirectory, 'ls-tree', '-r', '-l', '-z', pinnedCommit]);
   let baselineFileCount = 0;
   let baselineByteCount = 0;
   let offset = 0;
-  const entriesToScan: Array<{ path: string; oid: string; size: number }> = [];
+  const entriesToScan: Array<{ path: string; oid: string; size: number; mode: number; isAux: boolean }> = [];
 
   while (offset < lsTreeRaw.length) {
     const nextNull = lsTreeRaw.indexOf(0, offset);
@@ -859,13 +1042,14 @@ async function inspectPrivateBaseline(
       throw new BridgeError('COPY_LIMIT_EXCEEDED', 'Baseline tree exceeds copy limits');
     }
 
+    const parsedMode = mode === '100755' ? 0o755 : 0o644;
     if (auxPaths.has(relPath)) {
-      entriesToScan.push({ path: relPath, oid, size });
+      entriesToScan.push({ path: relPath, oid, size, mode: parsedMode, isAux: true });
       continue;
     }
     paths.add(relPath);
     if (!evaluatePathPolicy(relPath)) {
-      entriesToScan.push({ path: relPath, oid, size });
+      entriesToScan.push({ path: relPath, oid, size, mode: parsedMode, isAux: false });
     }
   }
 
@@ -881,6 +1065,8 @@ async function inspectPrivateBaseline(
     let prevOverlap = Buffer.alloc(0);
     let scanState: SecretScanState = {};
     let blobHasSecret = false;
+    let blobChunks: Buffer[] = [];
+    let blobHash: ReturnType<typeof createHash> | undefined;
 
     await copyGit(
       project,
@@ -918,6 +1104,8 @@ async function inspectPrivateBaseline(
               prevOverlap = Buffer.alloc(0);
               scanState = {};
               blobHasSecret = false;
+              blobChunks = [];
+              blobHash = baselineBlobs && !currentEntry.isAux ? createHash('sha256') : undefined;
               parseMode = remainingInBlob === 0 ? 'newline' : 'body';
               continue;
             }
@@ -926,10 +1114,16 @@ async function inspectPrivateBaseline(
               const slice = chunk.subarray(chunkOffset, chunkOffset + take);
               chunkOffset += take;
               remainingInBlob -= take;
+              if (blobHash) {
+                blobChunks.push(slice);
+                blobHash.update(slice);
+              }
               if (!blobHasSecret) {
                 const window = prevOverlap.length > 0 ? Buffer.concat([prevOverlap, slice]) : slice;
                 if (detectSecretContent(currentEntry.path, window, scanState)) {
                   blobHasSecret = true;
+                  blobChunks = [];
+                  blobHash = undefined;
                 } else {
                   const takeOverlap = Math.min(window.length, CHUNK_OVERLAP);
                   prevOverlap = Buffer.from(window.subarray(window.length - takeOverlap));
@@ -946,7 +1140,22 @@ async function inspectPrivateBaseline(
             chunkOffset += 1;
             if (blobHasSecret) {
               blockedByPath.set(currentEntry.path, { path: currentEntry.path, reason: 'SECRET_CONTENT' });
+            } else if (blobHash && baselineBlobs) {
+              const bytes = blobChunks.length === 0 ? Buffer.alloc(0)
+                : blobChunks.length === 1 ? Buffer.from(blobChunks[0]!)
+                : Buffer.concat(blobChunks);
+              if (bytes.length !== currentEntry.size) {
+                throw new BridgeError('CHECKPOINT_INVALID', 'Baseline blob size mismatch: ' + currentEntry.path);
+              }
+              baselineBlobs.push({
+                path: currentEntry.path,
+                sha256: blobHash.digest('hex'),
+                mode: currentEntry.mode,
+                bytes,
+              });
             }
+            blobChunks = [];
+            blobHash = undefined;
             entryIndex += 1;
             parseMode = 'header';
           }
@@ -959,12 +1168,15 @@ async function inspectPrivateBaseline(
     }
   }
 
+  baselineBlobs?.sort((a, b) => a.path.localeCompare(b.path));
+
   return {
     pinnedCommit,
     objectFormat,
     pinnedTree,
     paths,
     blocked: [...blockedByPath.values()],
+    ...(baselineBlobs ? { baselineBlobs } : {}),
   };
 }
 
@@ -973,14 +1185,20 @@ interface InspectedCopyResult extends SecretPreflightResult {
   baselineObjectFormat: string;
   baselineTree: string;
   baselinePaths: Set<string>;
+  baselineBlobs?: BaselineBlob[];
 }
 
-async function inspectCopyFiles(project: ProjectCopy, limits: ProjectLimits, rejectGenerated: boolean): Promise<InspectedCopyResult> {
+async function inspectCopyFiles(
+  project: ProjectCopy,
+  limits: ProjectLimits,
+  rejectGenerated: boolean,
+  options?: { captureBaselineBlobs?: boolean; baselineBlockedAsContextChanged?: boolean },
+): Promise<InspectedCopyResult> {
   await assertLineEndingsRestored(project);
   await verifyManagedCopy(project);
   const managed = new Map((project.providedSkills ?? []).flatMap(skill => skill.files.map(file => [validRelative(file.path), file] as const)));
   const auxPaths = managedAuxiliarySet(project);
-  const baseline = await inspectPrivateBaseline(project, limits, auxPaths);
+  const baseline = await inspectPrivateBaseline(project, limits, auxPaths, options);
   const scope = ['--git-dir=' + project.gitDirectory, '--work-tree=' + project.copyDirectory];
   const gitCandidates = splitNull(await copyGit(project, [...scope, 'ls-files', '--cached', '--others', '--exclude-standard', '-z']));
   const candidates = [...new Set([...gitCandidates, ...baseline.paths])].sort();
@@ -994,7 +1212,7 @@ async function inspectCopyFiles(project: ProjectCopy, limits: ProjectLimits, rej
     if (baseline.paths.has(file) && !auxPaths.has(file)) throw new BridgeError('CONTEXT_CHANGED', 'Baseline file became ignored: ' + file);
   }
   for (const blocked of baseline.blocked) {
-    if (rejectGenerated) {
+    if (rejectGenerated && !options?.baselineBlockedAsContextChanged) {
       throw new BridgeError('BLOCKED_FILE_DETECTED', 'Security policy rejected baseline file (' + blocked.reason + '): ' + blocked.path);
     }
     throw new BridgeError('CONTEXT_CHANGED', 'Baseline file became blocked or unsafe: ' + blocked.path);
@@ -1003,8 +1221,10 @@ async function inspectCopyFiles(project: ProjectCopy, limits: ProjectLimits, rej
   const result = await preflightProjectFiles(project.copyDirectory, selected, limits);
   for (const blocked of result.blocked) {
     const isBaseline = baseline.paths.has(blocked.path);
-    if (rejectGenerated) throw new BridgeError('BLOCKED_FILE_DETECTED',
-      'Security policy rejected ' + (isBaseline ? 'baseline' : 'generated') + ' file (' + blocked.reason + '): ' + blocked.path);
+    if (rejectGenerated && (!isBaseline || !options?.baselineBlockedAsContextChanged)) {
+      throw new BridgeError('BLOCKED_FILE_DETECTED',
+        'Security policy rejected ' + (isBaseline ? 'baseline' : 'generated') + ' file (' + blocked.reason + '): ' + blocked.path);
+    }
     if (isBaseline) throw new BridgeError('CONTEXT_CHANGED', 'Baseline file became blocked or unsafe: ' + blocked.path);
   }
   // Auxiliary payloads are pinned independently by their supplied manifest.
@@ -1027,6 +1247,7 @@ async function inspectCopyFiles(project: ProjectCopy, limits: ProjectLimits, rej
     baselineObjectFormat: baseline.objectFormat,
     baselineTree: baseline.pinnedTree,
     baselinePaths: baseline.paths,
+    ...(baseline.baselineBlobs ? { baselineBlobs: baseline.baselineBlobs } : {}),
   };
 }
 
@@ -1049,8 +1270,20 @@ async function removeVerifiedWorktree(project: ProjectCopy, directory: string, i
   await rm(actual, { recursive: true, force: true });
 }
 
-export async function previewProjectCopy(project: ProjectCopy, limits: ProjectLimits = DEFAULT_PROJECT_LIMITS): Promise<ChangePreview> {
-  const checked = await inspectCopyFiles(project, limits, true);
+function computeTreeSha256(checked: Pick<InspectedCopyResult, 'eligible' | 'records'>): string {
+  const digest = createHash('sha256');
+  for (const relative of checked.eligible) {
+    digest.update(relative + '\0' + checked.records.get(relative)!.sha256 + '\0');
+  }
+  return digest.digest('hex');
+}
+
+async function previewFromCheckedCopy(
+  project: ProjectCopy,
+  limits: ProjectLimits,
+  checked: InspectedCopyResult,
+  options?: { baselineBlockedAsContextChanged?: boolean },
+): Promise<ChangePreview> {
   const auxPaths = managedAuxiliarySet(project);
   const exclusions = managedExclusions(project);
   const diffPathspec = ['--', '.', ...exclusions];
@@ -1069,7 +1302,7 @@ export async function previewProjectCopy(project: ProjectCopy, limits: ProjectLi
     // Git reads only this owned snapshot after every copied byte matched its scanned digest.
     await snapshotGit(['read-tree', checked.baselineCommit]);
     await snapshotGit(['add', '-A', '--', '.', ...exclusions]);
-    const current = await inspectCopyFiles(project, limits, true);
+    const current = await inspectCopyFiles(project, limits, true, options);
     if (!sameRecords(checked.records, current.records) || checked.baselineCommit !== current.baselineCommit || checked.baselineTree !== current.baselineTree) {
       throw new BridgeError('CONTEXT_CHANGED', 'Copy changed while preparing its patch');
     }
@@ -1128,6 +1361,170 @@ export async function previewProjectCopy(project: ProjectCopy, limits: ProjectLi
   }
 }
 
+export async function previewProjectCopy(project: ProjectCopy, limits: ProjectLimits = DEFAULT_PROJECT_LIMITS): Promise<ChangePreview> {
+  const checked = await inspectCopyFiles(project, limits, true);
+  return previewFromCheckedCopy(project, limits, checked);
+}
+
+export function ancestorDirectories(paths: Iterable<string>): Set<string> {
+  const dirs = new Set<string>();
+  for (const filePath of paths) {
+    let idx = filePath.indexOf('/');
+    while (idx !== -1) {
+      dirs.add(filePath.slice(0, idx));
+      idx = filePath.indexOf('/', idx + 1);
+    }
+  }
+  return dirs;
+}
+
+export async function captureArchivePreviewAndBaseline(
+  project: ProjectCopy,
+  limits: ProjectLimits = DEFAULT_PROJECT_LIMITS,
+  options?: { baselineBlockedAsContextChanged?: boolean },
+): Promise<{
+  preview: ChangePreview;
+  treeSha256: string;
+  baselineBlobs: BaselineBlob[];
+}> {
+  const checked = await inspectCopyFiles(project, limits, true, {
+    captureBaselineBlobs: true,
+    baselineBlockedAsContextChanged: options?.baselineBlockedAsContextChanged,
+  });
+  const treeSha256 = computeTreeSha256(checked);
+  const baselineBlobs = checked.baselineBlobs ?? [];
+  const auxPaths = managedAuxiliarySet(project);
+
+  const baselineByPath = new Map(baselineBlobs.map(entry => [entry.path, entry]));
+  const nonAuxRecords: Array<[string, PreflightRecord]> = [];
+  for (const [relative, record] of checked.records) {
+    if (!auxPaths.has(relative)) nonAuxRecords.push([relative, record]);
+  }
+
+  let unchanged = nonAuxRecords.length === baselineByPath.size;
+  if (unchanged) {
+    for (const [relative, record] of nonAuxRecords) {
+      const baselineEntry = baselineByPath.get(relative);
+      if (!baselineEntry || baselineEntry.sha256 !== record.sha256) {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+  if (unchanged && process.platform !== 'win32') {
+    for (const [relative] of nonAuxRecords) {
+      let st;
+      try {
+        st = await lstat(await checkedPath(project.copyDirectory, relative, true));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture: ' + relative);
+        }
+        throw error;
+      }
+      const baselineEntry = baselineByPath.get(relative)!;
+      if (((st.mode & 0o100) !== 0) !== (baselineEntry.mode === 0o755)) {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+
+  if (unchanged) {
+    await verifyManagedCopy(project);
+    const expectedNonAux = new Map(nonAuxRecords);
+    const expectedDirs = ancestorDirectories([...expectedNonAux.keys(), ...auxPaths]);
+    const seenNonAux = new Set<string>();
+    const walkVerify = async (dir: string, prefix: string): Promise<boolean> => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const full = path.join(dir, entry.name);
+        if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
+          if (expectedDirs.has(relative) || expectedNonAux.has(relative) || auxPaths.has(relative)) {
+            throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture (unsafe entry): ' + relative);
+          }
+          return false;
+        }
+        if (entry.isDirectory()) {
+          if (!expectedDirs.has(relative)) return false;
+          if (!await walkVerify(full, relative)) return false;
+          continue;
+        }
+        if (auxPaths.has(relative)) continue;
+        const expected = expectedNonAux.get(relative);
+        if (!expected) return false;
+        seenNonAux.add(relative);
+        const st = await lstat(full);
+        if (
+          st.isSymbolicLink() ||
+          !st.isFile() ||
+          st.size !== expected.size ||
+          (expected.ino !== 0 && st.ino !== expected.ino) ||
+          (expected.dev !== 0 && st.dev !== expected.dev) ||
+          st.mtimeMs !== expected.mtimeMs
+        ) {
+          throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture: ' + relative);
+        }
+        if (process.platform !== 'win32') {
+          const baselineEntry = baselineByPath.get(relative)!;
+          if (((st.mode & 0o100) !== 0) !== (baselineEntry.mode === 0o755)) {
+            throw new BridgeError('CONTEXT_CHANGED', 'Copy mode changed during archive capture: ' + relative);
+          }
+        }
+        const actualSha = await sha256File(full);
+        const post = await lstat(full);
+        if (
+          actualSha !== expected.sha256 ||
+          post.isSymbolicLink() ||
+          !post.isFile() ||
+          post.ino !== st.ino ||
+          post.dev !== st.dev ||
+          post.size !== st.size ||
+          post.mtimeMs !== st.mtimeMs
+        ) {
+          throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture: ' + relative);
+        }
+      }
+      return true;
+    };
+    let cleanWalk: boolean;
+    try {
+      cleanWalk = await walkVerify(project.copyDirectory, '');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture');
+      }
+      throw error;
+    }
+    if (cleanWalk) {
+      if (seenNonAux.size !== expectedNonAux.size) {
+        throw new BridgeError('CONTEXT_CHANGED', 'Copy changed during archive capture (missing file)');
+      }
+      const head = await readBaselineHeadInfo(project);
+      if (head.pinnedCommit !== checked.baselineCommit || head.pinnedTree !== checked.baselineTree) {
+        throw new BridgeError('CONTEXT_CHANGED', 'Copy baseline changed during archive capture');
+      }
+      return {
+        preview: {
+          files: [],
+          fileSummaries: [],
+          summary: { filesChanged: 0, added: 0, modified: 0, deleted: 0, insertions: 0, deletions: 0, binaryFiles: 0 },
+          patch: '',
+          sha256: createHash('sha256').update('').digest('hex'),
+          sourceDirectory: project.sourceDirectory,
+          copyDirectory: project.copyDirectory,
+        },
+        treeSha256,
+        baselineBlobs,
+      };
+    }
+  }
+
+  const preview = await previewFromCheckedCopy(project, limits, checked, options);
+  return { preview, treeSha256, baselineBlobs };
+}
+
 export async function verifyReadOnlyCopy(project: ProjectCopy, baseline: ReadonlyMap<string, string> = project.baseline): Promise<void> {
   await verifyManagedCopy(project);
   const expected = new Map([...baseline, ...(project.providedSkills ?? []).flatMap(skill => skill.files.map(file => [file.path, file.sha256] as [string, string])), ...(project.executionPolicy?.files ?? []).map(file => [file.path, file.sha256] as [string, string])]);
@@ -1167,7 +1564,7 @@ export async function verifyReadOnlyCopy(project: ProjectCopy, baseline: Readonl
   }
 }
 
-function extractFilePatch(preview: ChangePreview, file: string): string {
+export function extractFilePatch(preview: ChangePreview, file: string): string {
   const index = preview.files.findIndex(change => change.path === file);
   if (index < 0) return '';
   // Both outputs come from the same Git diff and preserve its file order.
@@ -1305,9 +1702,7 @@ export async function forkProjectCopy(project: ProjectCopy, limits: ProjectLimit
 
 export async function fingerprintProjectCopy(project: ProjectCopy, limits: ProjectLimits = DEFAULT_PROJECT_LIMITS): Promise<string> {
   const checked = await inspectCopyFiles(project, limits, false);
-  const digest = createHash('sha256');
-  for (const relative of checked.eligible) digest.update(relative + '\0' + checked.records.get(relative)!.sha256 + '\0');
-  return digest.digest('hex');
+  return computeTreeSha256(checked);
 }
 
 interface FileImage { bytes: Buffer; mode: number }
