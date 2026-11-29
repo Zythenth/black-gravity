@@ -20,6 +20,7 @@ import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.
 import { validateStateDirectory, type ConfigurationIssue } from './config.js';
 import { readMigrationMarker, samePath } from './state-migration.js';
 import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath } from './workspace-paths.js';
+import { agyProjectBindingSchema } from './agy-projects.js';
 
 export { copyIdentity };
 
@@ -69,6 +70,7 @@ const snapshotSchema = z.object({
     lastObservedCliUsage: usageCountersSchema.optional(), usageProvenance: z.literal('local-executor').optional(),
     deliveryMode: deliveryModeSchema.optional(), messages: z.array(persistedBridgeMessageSchema).max(100).optional(), messageCursor: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     effort: effortSchema.optional(), execution: executionIdentitySchema.optional(), roleDefinition: roleDefinitionSchema.optional(), providedSkills: stagedSkillsSchema.optional(),
+    agyProject: agyProjectBindingSchema.optional(),
     agentPolicyReceipt: z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), decisionCount: z.number().int().nonnegative(), deniedCount: z.number().int().nonnegative(), deniedReadCount: z.number().int().nonnegative().optional() }).strict().optional(),
     deniedReads: deniedReadsSchema.optional(),
     toolErrors: deniedReadsSchema.optional(),

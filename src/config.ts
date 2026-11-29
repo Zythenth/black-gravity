@@ -1,4 +1,7 @@
 import path from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { selectableAgyProjectName } from './agy-projects.js';
+import { copyIdentity } from './workspace-paths.js';
 import {
   nativeToolSchema,
   mcpCatalogEntrySchema,
@@ -91,6 +94,8 @@ export interface Config extends ProjectLimits {
   mcpCatalog: McpCatalogEntry[];
   agyPath: string;
   agyPathInvalid?: boolean;
+  agyProjects: Record<string, string>;
+  agyProjectsInvalid?: boolean;
   openCodePath?: string;
   openCodePathInvalid?: boolean;
   defaultModel?: string;
@@ -575,6 +580,48 @@ function readAgyPath(value: string | undefined): {
   return { agyPath: value, issues: [] };
 }
 
+function readAgyProjects(value: string | undefined): { projects: Record<string, string>; issues: ConfigurationIssue[] } {
+  const variable = 'BRIDGE_AGY_PROJECTS';
+  const projects: Record<string, string> = Object.create(null);
+  const invalid = (reason: ConfigurationIssueReason) => ({ projects, issues: [{ variable, reason }] });
+  if (value === undefined) return { projects, issues: [] };
+  if (Buffer.byteLength(value) > 64 * 1024) return invalid('too-large');
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); }
+  catch { return invalid('invalid-json'); }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return invalid('not-an-object');
+  // JSON.parse keeps only the last value of a repeated key. Inspect the original top-level keys as well.
+  const keys: string[] = [];
+  let depth = 0;
+  for (const token of value.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}\[\]]/gu)) {
+    if (token[1]) {
+      if (depth === 1 && token[2]) keys.push(JSON.parse(token[1]) as string);
+    } else depth += token[0] === '{' || token[0] === '[' ? 1 : -1;
+  }
+  if (keys.length > 256) return invalid('too-many-entries');
+  const issues: ConfigurationIssue[] = [];
+  for (const [index, key] of keys.entries()) {
+    const name = (parsed as Record<string, unknown>)[key];
+    let reason: ConfigurationIssueReason | undefined;
+    if (!selectableAgyProjectName(name)) reason = 'invalid-name';
+    else if (!(process.platform === 'win32' ? isFullWindowsPath(key) : path.isAbsolute(key))) reason = 'not-absolute';
+    else {
+      try {
+        const canonical = realpathSync.native(key);
+        const identity = copyIdentity(canonical);
+        if (!statSync(canonical).isDirectory()) reason = 'not-a-directory';
+        else if (Object.hasOwn(projects, identity)) reason = 'duplicate';
+        else projects[identity] = name;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        reason = code === 'ENOENT' ? 'not-found' : code === 'ENOTDIR' ? 'not-a-directory' : 'unresolvable';
+      }
+    }
+    if (reason) issues.push({ variable, index, reason });
+  }
+  return { projects, issues };
+}
+
 function readOpenCodePath(value: string | undefined): {
   openCodePath?: string;
   openCodePathInvalid?: boolean;
@@ -666,6 +713,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const antiAiCraftDir = readAntiAiCraftDirectory(env.BRIDGE_ANTI_AI_CRAFT_DIRECTORY);
   const windowsNodeCache = readWindowsNodeCacheDirectory(env.BRIDGE_WINDOWS_NODE_CACHE_DIRECTORY);
   const agyPath = readAgyPath(env.AGY_PATH);
+  const agyProjects = readAgyProjects(env.BRIDGE_AGY_PROJECTS);
   const openCodePath = readOpenCodePath(env.OPENCODE_PATH);
   const stateDir = readStateDirectory(env.BRIDGE_STATE_DIRECTORY);
   const configurationIssues: ConfigurationIssue[] = [
@@ -682,6 +730,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...antiAiCraftDir.issues,
     ...windowsNodeCache.issues,
     ...agyPath.issues,
+    ...agyProjects.issues,
     ...openCodePath.issues,
   ];
   return {
@@ -698,6 +747,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpCatalog: mcpCatalog.mcpCatalog,
     agyPath: agyPath.agyPath,
     ...(agyPath.agyPathInvalid ? { agyPathInvalid: true } : {}),
+    agyProjects: agyProjects.projects,
+    ...(agyProjects.issues.length ? { agyProjectsInvalid: true } : {}),
     ...(openCodePath.openCodePath !== undefined ? { openCodePath: openCodePath.openCodePath } : {}),
     ...(openCodePath.openCodePathInvalid ? { openCodePathInvalid: true } : {}),
     defaultModel,

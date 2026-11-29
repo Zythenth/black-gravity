@@ -325,7 +325,7 @@ else {
     try {
       await fs.promises.writeFile(script, `import fs from 'node:fs';
 const args=process.argv.slice(2);
-if(args.includes('--version')) console.log('1');
+if(args.includes('--version')) console.log('1.2.11');
 else if(args.includes('--help')) console.log('--sandbox stream-json --output-format --json-schema --conversation');
 else {
  const value=args[args.indexOf('--json-schema')+1];

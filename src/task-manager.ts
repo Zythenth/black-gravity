@@ -12,6 +12,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, rmSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { AgyProjectStore, planAgyProjectLaunch, verifyAgyProjectPostLaunch, type AgyProjectBinding } from './agy-projects.js';
 import { EXECUTION_POLICY_PATHS, readExecutionPolicyReceipt, readReceiptEditsSync, removeMcpConfigWitness, removeStagedExecutionPolicyHelpers, type ReceiptEdit } from './execution-policy.js';
 import { agentPolicySelectionSchema, resolveAgentPolicy, type ResolvedAgentPolicy } from './agent-policy.js';
 import { integrationPreauthorized, type IntegrationApproval } from './integration-policy.js';
@@ -115,6 +117,11 @@ const TAMPER_ERROR_CODES = new Set([
 const NON_RESUMABLE_ERROR_CODES = new Set([
   ...TAMPER_ERROR_CODES,
   'AGENT_CONFIG_IN_PATCH',
+  'AGY_PROJECT_REPLACED',
+  'AGY_PROJECT_AMBIGUOUS',
+  'AGY_PROJECT_SETTINGS_UNSUPPORTED',
+  'AGY_PROJECT_UNVERIFIED',
+  'AGY_PROJECT_MISSING',
   'READ_ONLY_VIOLATION',
   'CHANGE_LIMIT_EXCEEDED',
   'BLOCKED_FILE_DETECTED',
@@ -224,13 +231,15 @@ export class TaskManager {
     return Object.freeze([...this.executors.keys()] as [string, ...string[]]);
   }
   private readonly linuxBwrapStatus?: BubblewrapDetection;
+  private readonly agyProjectsDirectory: string;
 
   constructor(
     private readonly adapter: CliAdapter,
     private readonly config: Config,
     executor?: ExecutionAdapter,
-    runtimeOptions?: { linuxBwrapDetection?: BubblewrapDetection; executors?: ReadonlyArray<ExecutorRegistration> },
+    runtimeOptions?: { linuxBwrapDetection?: BubblewrapDetection; executors?: ReadonlyArray<ExecutorRegistration>; agyProjectsDirectory?: string },
   ) {
+    this.agyProjectsDirectory = path.resolve(runtimeOptions?.agyProjectsDirectory ?? path.join(os.homedir(), '.gemini', 'config', 'projects'));
     this.executor = executor ?? new AgyExecutionAdapter(adapter, config);
     this.executors.set(this.executor.identity.provider, {
       provider: this.executor.identity.provider,
@@ -322,6 +331,49 @@ export class TaskManager {
 
   private taskExecutor(record: TaskRecord): ExecutionAdapter {
     return this.executorFor(record.execution?.provider ?? this.executor.identity.provider);
+  }
+
+  private withAgyProjectLock<T>(sourceDirectory: string, check: () => T): T {
+    const release = this.state.acquire(`agy-project-${workspaceKey(sourceDirectory)}`);
+    try { return check(); } finally { release(); }
+  }
+
+  private agyProjectCheck(sourceDirectory: string) {
+    const workspace = canonicalWorkspacePaths(this.config.stateDirectory, sourceDirectory);
+    return {
+      registryDirectory: this.agyProjectsDirectory,
+      sourceDirectory,
+      workspace,
+      store: new AgyProjectStore(workspace.stateDirectory, sourceDirectory),
+      configuredName: this.config.agyProjects[copyIdentity(sourceDirectory)],
+      invalidConfiguration: this.config.agyProjectsInvalid,
+    };
+  }
+
+  private async admitAgyProject(executor: ExecutionAdapter, sourceDirectory: string, continuation: boolean, binding?: AgyProjectBinding) {
+    if (!(executor instanceof AgyExecutionAdapter)) return undefined;
+    const cli = executor.cliAdapter;
+    if (!cli.getDiscovery()) await cli.discover();
+    return this.withAgyProjectLock(sourceDirectory, () => planAgyProjectLaunch({
+      ...this.agyProjectCheck(sourceDirectory), cli, continuation, binding,
+      copyConfigCheck: continuation ? 'if-present' : 'skip',
+    }));
+  }
+
+  private async verifyLaunchedAgyProject(sourceDirectory: string, binding: AgyProjectBinding): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      let acquired = false;
+      try {
+        this.withAgyProjectLock(sourceDirectory, () => {
+          acquired = true;
+          verifyAgyProjectPostLaunch({ ...this.agyProjectCheck(sourceDirectory), binding });
+        });
+        return;
+      } catch (error) {
+        if (acquired || attempt >= 2 || !(error instanceof BridgeError && error.code === 'STATE_BUSY')) throw error;
+        await delay(20);
+      }
+    }
   }
 
   private resumeExecutorFor(record: TaskRecord): ExecutionAdapter {
@@ -1051,6 +1103,7 @@ export class TaskManager {
   async run(options: RunOptions, resumeTaskId?: string): Promise<TaskRecord> {
     this.assertStateDirectoryUsable();
     options = { ...options };
+    delete options.resumeFromTaskId;
     const requestedProvider = options.provider;
     if (requestedProvider !== undefined && !this.executors.has(requestedProvider)) {
       throw new BridgeError('INVALID_PROVIDER', `Unknown provider: ${requestedProvider}`);
@@ -1446,6 +1499,7 @@ export class TaskManager {
           options.parentArchiveSha256 = previous.project.archiveSha256;
         }
       }
+      const agyProject = await this.admitAgyProject(executor, workingDirectory, !!previous, previous?.record.agyProject);
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const candidates = [...this.tasks.values()].filter(task => terminal.has(task.record.status) && task !== contextSource && !this.hasPendingInbox(task.record) && !(options.sourceMessage && task === previous));
         let evicted: InternalTask | undefined;
@@ -1490,7 +1544,7 @@ export class TaskManager {
         acceptanceCriteria, handoff: options.handoff ?? previous?.record.handoff, comparison: options.comparison,
         tests: previous?.record.tests ?? contextSource?.record.tests, usageIsResume: isAgyExecutor ? Boolean(previous && options.sessionId) : false,
         usageBaseline: isAgyExecutor && previous && options.sessionId ? this.latestObservedUsage(previous.record.sessionId, workingDirectory) : undefined,
-        workingDirectory, status: 'queued', createdAt: new Date().toISOString(),
+        workingDirectory, agyProject, status: 'queued', createdAt: new Date().toISOString(),
         outputSchema: recordOutputSchema, artifactPaths: recordArtifactPaths, agentPolicy: options.agentPolicy };
       const initialProject = previous?.project
         ? this.cloneProject(previous.project, { archivedAt: undefined, archiveSha256: undefined })
@@ -1566,8 +1620,9 @@ export class TaskManager {
 
   result(taskId: string) {
     this.assertStateDirectoryUsable();
-    const { execution, ...task } = this.status(taskId);
+    const { execution, agyProject, ...task } = this.status(taskId);
     void execution;
+    void agyProject;
     return { task, ready: terminal.has(task.status) };
   }
 
@@ -2158,6 +2213,9 @@ export class TaskManager {
     await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
     this.nativeRecoveryError = undefined;
     const { current, checkpointTask, chain, sourceExecutor } = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
+    const agyProject = nativeTest.maxAttempts > 1
+      ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject)
+      : current.record.agyProject;
     const checkpointProject = checkpointTask.project!;
     const chainIds = new Set(chain.map(item => item.record.taskId));
     if (this.tasks.size >= this.config.maxRetainedTasks) {
@@ -2190,6 +2248,7 @@ export class TaskManager {
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: checkpointProject.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
       execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
+      agyProject,
       mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: 'Run the requested tests in the Windows sandbox.',
       acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: checkpointTask.record.tests ?? current.record.tests,
       usageIsResume: isAgyExecutor,
@@ -2236,6 +2295,9 @@ export class TaskManager {
       }
       const sourceExecutor = this.resumeExecutorFor(current.record);
       this.assertResumeProvider(current.record, sourceExecutor);
+      const agyProject = retries > 0
+        ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject)
+        : current.record.agyProject;
       if ([...this.tasks.values()].filter(other => this.sameLineage(other, current)).at(-1) !== current) {
         throw new BridgeError('TASK_NOT_READY', 'Run tests from the latest retained task for this isolated copy');
       }
@@ -2280,6 +2342,7 @@ export class TaskManager {
       const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
       const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: current.project.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
         execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
+        agyProject,
         mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: backend === 'windows-lpac' ? 'Run the requested tests in the Windows sandbox.' : 'Run the requested tests in the Linux sandbox.',
         acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: current.record.tests,
         usageIsResume: isAgyExecutor,
@@ -4191,14 +4254,32 @@ export class TaskManager {
     try {
       await this.assertCopyCleanupConfirmed(project, { excludeTaskId: record.taskId, lockHeld: true });
       if (executor instanceof AgyExecutionAdapter) {
+        let launchedProject: AgyProjectBinding | undefined;
         const hooks: AgyExecutionHooks = {
           runOptions: options,
           spawnWorkingDirectory: project.copyDirectory,
+          beforeSpawn: () => this.withAgyProjectLock(record.workingDirectory, () => {
+            const check = this.agyProjectCheck(record.workingDirectory);
+            const binding = planAgyProjectLaunch({
+              ...check,
+              cli: executor.cliAdapter,
+              continuation: Boolean(task.options.resumeFromTaskId || options.sessionId || options.nativeTest || config.repair),
+              binding: record.agyProject,
+            });
+            if (!binding) return undefined;
+            if (copyIdentity(project.copyDirectory) !== copyIdentity(check.workspace.copyDirectory)) {
+              throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'Managed Antigravity tasks must launch in the fixed copy.');
+            }
+            check.store.persist(binding);
+            record.agyProject = binding;
+            return { mode: 'reuse', name: binding.name };
+          }),
           signal: controller.signal,
           deadlineAt: () => stepDeadlineAt,
           getTerminationReason: () => task.termination,
           repair: config.repair,
           onProcessStarted: (pid, isRepair) => {
+            launchedProject = record.agyProject;
             spawnedPid = pid;
             agyLaunchId = randomUUID();
             const start = typeof pid === 'number' ? recordedProcessStart(pid) : undefined;
@@ -4320,7 +4401,23 @@ export class TaskManager {
             }
           },
         };
-        result = await executor.execute(request, hooks);
+        let executionThrew = false;
+        try {
+          result = await executor.execute(request, hooks);
+        } catch (error) {
+          executionThrew = true;
+          throw error;
+        } finally {
+          if (launchedProject) {
+            try {
+              await this.verifyLaunchedAgyProject(record.workingDirectory, launchedProject);
+            } catch (error) {
+              const projectViolation = error instanceof BridgeError &&
+                (error.code.startsWith('AGY_PROJECT_') || error.code === 'AGENT_CONFIG_IN_COPY');
+              if (!executionThrew || projectViolation) throw error;
+            }
+          }
+        }
       } else {
         // Pure ExecutionAdapter: pass ExecutionContext when cancel is supported, or bound host cancellation around execute(request).
         record.status = 'running';

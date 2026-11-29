@@ -324,7 +324,7 @@ import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('agy 2.0.0-mock'); process.exit(0); }
+if (args.includes('--version')) { console.log('1.2.11'); process.exit(0); }
 if (args.includes('--help')) {
   console.log('Usage: agy --sandbox --input-format stream-json --output-format stream-json --mode plan accept-edits --model --conversation --new-project --add-dir --json-schema models');
   process.exit(0);
@@ -712,7 +712,7 @@ test('B3: stale conversation ID with provider-reported absence starts fresh afte
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('agy 2.0.0-mock'); process.exit(0); }
+if (args.includes('--version')) { console.log('1.2.11'); process.exit(0); }
 if (args.includes('--help')) {
   console.log('Usage: agy --sandbox --input-format stream-json --output-format stream-json --mode plan accept-edits --model --conversation --new-project --add-dir --json-schema models');
   process.exit(0);
@@ -1252,7 +1252,7 @@ test('E89: live-occupant resume with pre-attempt tree reuse detects pre-resume d
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('agy 2.0.0-mock'); process.exit(0); }
+if (args.includes('--version')) { console.log('1.2.11'); process.exit(0); }
 if (args.includes('--help')) {
   console.log('Usage: agy --sandbox --input-format stream-json --output-format stream-json --mode plan accept-edits --model --conversation --new-project --add-dir --json-schema models');
   process.exit(0);
@@ -1376,7 +1376,7 @@ test('R1: live-occupant resume refuses absent-conversation fallback when archive
 import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('agy 2.0.0-mock'); process.exit(0); }
+if (args.includes('--version')) { console.log('1.2.11'); process.exit(0); }
 if (args.includes('--help')) {
   console.log('Usage: agy --sandbox --input-format stream-json --output-format stream-json --mode plan accept-edits --model --conversation --new-project --add-dir --json-schema models');
   process.exit(0);

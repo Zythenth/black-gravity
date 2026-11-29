@@ -141,7 +141,7 @@ test('actual adapter sends sandbox and effort as separate CLI arguments and refu
     const script = path.join(root, 'capture-effort.mjs'), receipt = path.join(root, 'argv.json');
     await writeFile(script, `import fs from 'node:fs';
 const args=process.argv.slice(2);
-if(args.includes('--version'))console.log('1');
+if(args.includes('--version'))console.log('1.2.11');
 else if(args.includes('--help'))console.log('--sandbox --effort stream-json --output-format --conversation');
 else {process.stdin.resume();process.stdin.once('end',()=>{fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify(args));console.log(JSON.stringify({event:'result',result:{status:'SUCCESS'}}));});}`);
     const config = loadConfig({ AGY_PATH: process.execPath, BRIDGE_STATE_DIRECTORY: state, BRIDGE_TEST_EXECUTOR: 'agy' });
@@ -150,7 +150,7 @@ else {process.stdin.resume();process.stdin.once('end',()=>{fs.writeFileSync(${JS
     await new Promise<void>((resolve, reject) => { child.once('error', reject); child.once('close', () => resolve()); });
     const argv: string[] = JSON.parse(await readFile(receipt, 'utf8'));
     assert.ok(argv.includes('--sandbox')); assert.equal(argv[argv.indexOf('--effort') + 1], 'high'); assert.equal(argv[argv.indexOf('--model') + 1], 'model-a');
-    await writeFile(script, `console.log(process.argv.includes('--help') ? '--sandbox stream-json --output-format' : '1');`);
+    await writeFile(script, `console.log(process.argv.includes('--help') ? '--sandbox stream-json --output-format' : '1.2.11');`);
     const unsupported = new CliAdapter(config, [script]); await unsupported.discover();
     assert.throws(() => unsupported.spawnTask({ prompt: 'Unsupported fixture.', workingDirectory: repo, effort: 'high' }, undefined, repo), { code: 'AGY_CAPABILITY_UNAVAILABLE' });
   });

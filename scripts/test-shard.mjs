@@ -23,6 +23,7 @@ const TEST_WEIGHTS = {
   'host-git': 48,
   'windows-permissions': 48,
   'execution-identity': 42,
+  'agy-projects': 40,
   'wait-command': 41,
   'agent-policy-runtime': 40,
   'subprocess-robustness': 40,

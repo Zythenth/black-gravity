@@ -68,6 +68,7 @@ export type AgyExecutionResult = ExecutionResult & {
 export interface AgyExecutionHooks {
   readonly runOptions?: RunOptions;
   readonly spawnWorkingDirectory?: string;
+  readonly beforeSpawn?: () => Parameters<CliAdapter['spawnTask']>[3];
   readonly signal?: AbortSignal;
   readonly deadlineAt?: () => number | undefined;
   readonly getTerminationReason?: () => 'cancelled' | 'timeout' | undefined;
@@ -424,6 +425,10 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     private readonly options?: { listProcesses?: (signal?: AbortSignal) => Promise<ProcessIdentity[]> },
   ) {}
 
+  get cliAdapter(): CliAdapter {
+    return this.cli;
+  }
+
   get capabilities(): ExecutionCapabilities {
     if (this.explicitCapabilities) return this.explicitCapabilities;
     const discovery = this.cli.getDiscovery() ?? this.observedDiscovery;
@@ -521,11 +526,12 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       timeoutSeconds: this.config.defaultTimeoutSeconds,
     };
     const spawnCwd = hooks?.spawnWorkingDirectory ?? request.workingDirectory;
+    const projectLaunch = hooks?.beforeSpawn?.();
 
     const spawnedAt = Date.now();
     let child: CliProcess;
     try {
-      child = this.cli.spawnTask(options, request.model ?? undefined, spawnCwd);
+      child = this.cli.spawnTask(options, request.model ?? undefined, spawnCwd, projectLaunch);
     } catch (error) {
       return { taskId: request.taskId, status: 'failed', error: toResultError(error) };
     }

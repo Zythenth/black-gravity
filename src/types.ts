@@ -16,6 +16,7 @@ import type { PortableNodeIdentity } from './portable-node.js';
 import type { ArtifactReference } from './artifacts.js';
 import type { AgentPolicySelection, ResolvedAgentPolicy } from './agent-policy.js';
 import type { ExecutionIdentity, ProcessContainment } from './execution-contract.js';
+import type { AgyProjectBinding } from './agy-projects.js';
 
 export type { ArtifactReference } from './artifacts.js';
 
@@ -56,6 +57,7 @@ export interface TaskRecord {
   model?: string;
   effort?: Effort;
   execution?: ExecutionIdentity;
+  agyProject?: AgyProjectBinding;
   prompt: string;
   workingDirectory: string;
   status: TaskStatus;

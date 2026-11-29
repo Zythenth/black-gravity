@@ -1,0 +1,641 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import url, { fileURLToPath, pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { assertNoProtectedPatchPaths, buildAgentGuardFiles, isProtectedPatchPath } from '../src/agent-config.js';
+import { resolveAgentPolicy } from '../src/agent-policy.js';
+import { AgyExecutionAdapter, type AgyExecutionHooks, type AgyExecutionResult } from '../src/agy-execution-adapter.js';
+import { assertNoCopyProjectConfig, inspectAgyProjectsRegistry } from '../src/agy-projects.js';
+import { CliAdapter } from '../src/cli-adapter.js';
+import { DEFAULT_PROJECT_LIMITS, loadConfig } from '../src/config.js';
+import type { ExecutionRequest } from '../src/execution-contract.js';
+import { stageExecutionPolicy } from '../src/execution-policy.js';
+import { createMcpServer } from '../src/mcp-server.js';
+import { clientTask } from '../src/messages.js';
+import { StateStore } from '../src/state-store.js';
+import { TaskManager } from '../src/task-manager.js';
+import { BridgeError } from '../src/types.js';
+import { canonicalWorkspacePaths, copyIdentity } from '../src/workspace-paths.js';
+
+const mockPath = fileURLToPath(new URL('../../tests/mock-agy.mjs', import.meta.url));
+const projectName = 'Repository Project';
+const writePrompt = 'write: fixture';
+const command = { executable: process.execPath, args: ['-e', 'console.log("test passed")'] };
+interface Launch { cwd: string; selectedProject?: string; args: string[] }
+
+async function repository(parent: string, name: string) {
+  const root = path.join(parent, name);
+  execFileSync('git', ['init', '--quiet', root]);
+  await writeFile(path.join(root, 'source.txt'), 'source\n');
+  return realpath(root);
+}
+
+async function until<T>(read: () => Promise<T | undefined> | T | undefined): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const found = await read();
+    if (found !== undefined) return found;
+    await delay(20);
+  }
+  throw new Error('Timed out waiting for fixture');
+}
+
+async function fixture(t: TestContext) {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-project-fixture-')));
+  const state = path.join(dir, 'state');
+  const registry = path.join(dir, '.gemini', 'config', 'projects');
+  const spawnLog = path.join(dir, 'spawns.jsonl');
+  const barrier = path.join(dir, 'barrier');
+  const managers: TaskManager[] = [];
+  t.after(async () => {
+    await Promise.all(managers.map(manager => manager.shutdown()));
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  await mkdir(state);
+  await mkdir(registry, { recursive: true });
+  const root = await repository(dir, 'repository');
+  const copy = (source = root) => canonicalWorkspacePaths(state, source).copyDirectory;
+  const metadata = (id = 'registered-id', name = projectName, folder = copy()) => ({
+    id, name, projectResources: { resources: [{ folderUri: pathToFileURL(folder).href }] },
+  });
+  const projectFile = (id = 'registered-id') => path.join(registry, `${id}.json`);
+  const register = async (record: ReturnType<typeof metadata> & Record<string, unknown> = metadata()) => {
+    await writeFile(projectFile(record.id), JSON.stringify(record));
+  };
+  const manager = (projects: Record<string, string> = { [root]: projectName }, flags: string[] = [], env: NodeJS.ProcessEnv = {}) => {
+    const config = loadConfig({
+      AGY_PATH: process.execPath, BRIDGE_STATE_DIRECTORY: state, BRIDGE_TEST_EXECUTOR: 'agy', MAX_CONCURRENT_TASKS: '2',
+      BRIDGE_AGY_PROJECTS: JSON.stringify(projects), DEFAULT_TIMEOUT_SECONDS: '40', ...env,
+    });
+    const cli = new CliAdapter(config, [mockPath, 'agy-1.5', `projects-dir=${registry}`, `spawn-log=${spawnLog}`, ...flags]);
+    const tasks = new TaskManager(cli, config, undefined, {
+      agyProjectsDirectory: registry, linuxBwrapDetection: { available: true, path: process.execPath },
+    });
+    managers.push(tasks);
+    return { cli, tasks, config };
+  };
+  const spawns = async (): Promise<Launch[]> => {
+    try { return (await readFile(spawnLog, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  };
+  const run = (tasks: TaskManager, source = root) => tasks.run({ workingDirectory: source, prompt: writePrompt });
+  const end = (tasks: TaskManager, id: string) => until(() => {
+    const task = tasks.status(id);
+    return ['completed', 'failed', 'cancelled', 'timeout'].includes(task.status) ? task : undefined;
+  });
+  const complete = async (tasks: TaskManager, id: string) => {
+    const task = await end(tasks, id);
+    assert.equal(task.status, 'completed', JSON.stringify(task.error));
+    return task;
+  };
+  return { dir, state, registry, barrier, root, copy, metadata, projectFile, register, manager, run, end, complete, spawns };
+}
+
+function assertLaunch(launch: Launch, cwd: string, name = projectName, session?: string) {
+  assert.equal(copyIdentity(launch.cwd), copyIdentity(cwd));
+  assert.equal(launch.selectedProject, name);
+  assert.equal(launch.args.filter(arg => arg === '--project').length, 1);
+  assert.equal(launch.args[launch.args.indexOf('--project') + 1], name);
+  assert.equal(launch.args.includes('--new-project'), false);
+  assert.equal(launch.args.includes('--conversation'), session !== undefined);
+  if (session) assert.equal(launch.args[launch.args.indexOf('--conversation') + 1], session);
+}
+
+test('same repository reuses one manually registered project across server restart', async t => {
+  const f = await fixture(t);
+  await f.register({ ...f.metadata(), settings: {}, permissions: [], grants: {}, permissionGrants: [] });
+  const original = await readFile(f.projectFile());
+  const { tasks } = f.manager();
+  const one = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.deepEqual(one.agyProject, { id: 'registered-id', name: projectName, folderUri: pathToFileURL(f.copy()).href });
+  assert.ok(!Object.hasOwn(clientTask(one), 'agyProject'));
+  assert.ok(!Object.hasOwn(tasks.result(one.taskId).task, 'agyProject'));
+  await tasks.shutdown();
+  const restarted = f.manager({}, ['no-new-project-flag']).tasks;
+  assert.deepEqual(restarted.status(one.taskId).agyProject, one.agyProject);
+  const two = await f.complete(restarted, (await f.run(restarted)).taskId);
+  assert.equal(two.copyDirectory, one.copyDirectory);
+  assert.deepEqual(two.agyProject, one.agyProject);
+  const launches = await f.spawns();
+  assert.equal(launches.length, 2);
+  launches.forEach(launch => assertLaunch(launch, f.copy()));
+  assert.deepEqual(await readFile(f.projectFile()), original);
+  const store = path.join(f.state, 'agy-projects');
+  const files = await readdir(store);
+  assert.equal(files.length, 1);
+  const binding = path.join(store, files[0]!);
+  assert.deepEqual(JSON.parse(await readFile(binding, 'utf8')), one.agyProject);
+  if (process.platform !== 'win32') assert.equal((await stat(binding)).mode & 0o777, 0o600);
+});
+
+test('different repository roots have distinct projects even though both folders are named copy', async t => {
+  const f = await fixture(t);
+  const other = await repository(f.dir, 'other-repository');
+  const otherName = 'Second Project';
+  await f.register();
+  await f.register(f.metadata('other-id', otherName, f.copy(other)));
+  const { tasks } = f.manager({ [f.root]: projectName, [other]: otherName });
+  const one = await f.run(tasks);
+  const two = await f.run(tasks, other);
+  const terminal = await Promise.all([f.complete(tasks, one.taskId), f.complete(tasks, two.taskId)]);
+  assert.deepEqual(terminal.map(record => record.copyDirectory), [f.copy(), f.copy(other)]);
+  assert.notEqual(f.copy(), f.copy(other));
+  assert.ok(terminal.every(record => path.basename(record.copyDirectory!) === 'copy'));
+  const logs = await f.spawns();
+  assert.equal(logs.length, 2);
+  assertLaunch(logs.find(log => log.selectedProject === projectName)!, f.copy());
+  assertLaunch(logs.find(log => log.selectedProject === otherName)!, f.copy(other), otherName);
+});
+
+test('registration guidance refuses unconfigured, uncreated and deleted projects without fallback', async t => {
+  const f = await fixture(t);
+  await f.register(f.metadata('default-cli-project', 'default-cli-project', f.root));
+  async function refuses(tasks: TaskManager, code: string, named = true) {
+    await assert.rejects(f.run(tasks), (error: { code: string; message: string }) => {
+      assert.equal(error.code, code);
+      assert.ok(error.message.includes('In interactive agy, use /projects to register'));
+      assert.ok(error.message.includes(f.copy()));
+      assert.ok(error.message.includes(f.root));
+      assert.ok(error.message.includes('no extra folders or custom settings'));
+      assert.ok(error.message.includes('BRIDGE_AGY_PROJECTS'));
+      if (named) assert.ok(error.message.includes(JSON.stringify(projectName)));
+      return true;
+    });
+  }
+  await refuses(f.manager({}).tasks, 'AGY_PROJECT_REQUIRED', false);
+  const { tasks } = f.manager();
+  await refuses(tasks, 'AGY_PROJECT_MISSING');
+  assert.deepEqual(await f.spawns(), []);
+  await f.register();
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  await rm(f.projectFile());
+  await refuses(tasks, 'AGY_PROJECT_MISSING');
+  const launches = await f.spawns();
+  assert.equal(launches.length, 1);
+  assertLaunch(launches[0]!, f.copy());
+});
+
+test('same-root submissions serialize and both select the registered binding', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager(undefined, [`barrier-dir=${f.barrier}`, 'barrier-count=1']);
+  const one = await f.run(tasks);
+  await until(async () => (await f.spawns()).length === 1 ? true : undefined);
+  const two = await f.run(tasks);
+  assert.equal(tasks.status(two.taskId).status, 'queued');
+  assert.equal((await f.spawns()).length, 1);
+  await mkdir(f.barrier, { recursive: true });
+  await writeFile(path.join(f.barrier, 'release'), '');
+  await f.complete(tasks, one.taskId);
+  await f.complete(tasks, two.taskId);
+  const logs = await f.spawns();
+  assert.equal(logs.length, 2);
+  logs.forEach(launch => assertLaunch(launch, f.copy()));
+});
+
+test('validates the entire target JSON, including settings, folder list and local URI', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  const sample = f.metadata();
+  const resource = sample.projectResources.resources[0]!;
+  const bad = [
+    { ...sample, settings: { shell: true } }, { ...sample, permissions: ['custom'] },
+    { ...sample, grants: null }, { ...sample, permissionGrants: { custom: [] } }, { ...sample, extra: {} },
+    { ...sample, projectResources: { ...sample.projectResources, extra: [] } },
+    { ...sample, projectResources: { resources: [resource, { folderUri: pathToFileURL(f.root).href }] } },
+    { ...sample, projectResources: { resources: [] } },
+    { ...sample, projectResources: { resources: [{ ...resource, custom: {} }] } },
+    ...['file://localhost/', 'file://remote/', 'file://user:pass@remote/', 'file:relative', resource.folderUri + '?', resource.folderUri + '#']
+      .map(folderUri => ({ ...sample, projectResources: { resources: [{ folderUri }] } })),
+  ];
+  for (const invalid of bad) {
+    await f.register(invalid);
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_SETTINGS_UNSUPPORTED' });
+  }
+  await f.register(f.metadata(undefined, undefined, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_UNVERIFIED' });
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('rejects duplicate registry keys anywhere in the JSON before spawning', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  const metadata = JSON.stringify(f.metadata());
+  const resources = JSON.stringify(f.metadata().projectResources);
+  const nested = `{"resources":[{"folderUri":"file:///wrong","folder\\u0055ri":${JSON.stringify(pathToFileURL(f.copy()).href)}}]}`;
+  for (const json of [
+    `{"settings":{"custom":true},"settings":{},${metadata.slice(1)}`,
+    `{"projectResources":{"resources":[]},${metadata.slice(1)}`,
+    metadata.replace(resources, nested),
+  ]) {
+    await writeFile(f.projectFile(), json);
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_UNVERIFIED' });
+  }
+  assert.deepEqual(await f.spawns(), []);
+  await f.register();
+  await f.register({ ...f.metadata('personal-id', 'Personal', f.root), notes: [
+    { detail: 'Quoted text: "\\"settings\\": {}"' }, { detail: '{[literal]}' },
+  ] });
+  assert.equal(inspectAgyProjectsRegistry(f.registry).length, 2);
+});
+
+test('fresh admission tolerates stale .gemini but the prepared copy is checked again immediately before spawn', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager();
+  const protectedFile = path.join(f.copy(), 'nested', '.GeMiNi', 'config.json');
+  await mkdir(path.dirname(protectedFile), { recursive: true });
+  await writeFile(protectedFile, '{}');
+  const execute: (request: ExecutionRequest, hooks?: AgyExecutionHooks) => Promise<AgyExecutionResult> =
+    AgyExecutionAdapter.prototype.execute;
+  t.mock.method(AgyExecutionAdapter.prototype, 'execute', async function (this: AgyExecutionAdapter,
+    request: ExecutionRequest, hooks?: AgyExecutionHooks) {
+    await assert.rejects(readFile(protectedFile), { code: 'ENOENT' }); // Reset removed the stale file.
+    await mkdir(path.dirname(protectedFile), { recursive: true });
+    await writeFile(protectedFile, '{}'); // Plant after the normal copy checks, just before the spawn hook.
+    return execute.call(this, request, hooks);
+  });
+  const denied = await f.end(tasks, (await f.run(tasks)).taskId);
+  assert.equal(denied.error?.code, 'AGENT_CONFIG_IN_COPY');
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('blocks .gemini in the patch guard and both hooks, including a new nested directory', async t => {
+  const f = await fixture(t);
+  const protectedFile = path.join('nested', '.GeMiNi', 'config.json');
+  assert.throws(() => assertNoProtectedPatchPaths([protectedFile]), { code: 'AGENT_CONFIG_IN_PATCH' });
+  assert.equal(isProtectedPatchPath('nested\\GEMINI~1\\config.json', 'win32'), true);
+  assert.equal(isProtectedPatchPath('nested\\GE1A2B~1\\config.json', 'win32'), true);
+  assert.equal(isProtectedPatchPath('nested\\GE1A2B~1\\config.json', 'linux'), false);
+  const hook = (file: string, target: string) => JSON.parse(execFileSync(process.execPath, [file], {
+    cwd: path.dirname(file), encoding: 'utf8', input: JSON.stringify({
+      toolCall: { name: 'write_to_file', args: { TargetFile: path.join(f.copy(), target) } }, conversationId: 'fixture',
+    }),
+  })).decision;
+  const guard = buildAgentGuardFiles(f.copy(), f.copy(), 'write').find(file => file.path.endsWith('.mjs'))!;
+  const guardPath = path.join(f.copy(), guard.path);
+  await mkdir(path.dirname(guardPath), { recursive: true });
+  await writeFile(guardPath, guard.content);
+  assert.equal(hook(guardPath, 'allowed.txt'), 'allow');
+  assert.equal(hook(guardPath, protectedFile), 'deny');
+  await rm(path.dirname(guardPath), { recursive: true });
+  const executionId = randomUUID();
+  const policy = resolveAgentPolicy({ allowedTools: ['write_to_file'] }, ['write_to_file'], [], 'write', executionId);
+  await stageExecutionPolicy(f.copy(), { policy, catalog: [], stateDirectory: f.state, executionId }, DEFAULT_PROJECT_LIMITS);
+  const policyHook = path.join(f.copy(), '.agents', 'bridge-execution-hook.mjs');
+  assert.equal(hook(policyHook, 'allowed.txt'), 'allow');
+  assert.equal(hook(policyHook, protectedFile), 'deny');
+});
+
+test('bounds copy configuration scan depth', async t => {
+  const f = await fixture(t);
+  const deepest = path.join(f.copy(), ...Array<string>(128).fill('d'));
+  await mkdir(deepest, { recursive: true });
+  assert.doesNotThrow(() => assertNoCopyProjectConfig(f.copy()));
+  await mkdir(path.join(deepest, 'd'));
+  assert.throws(() => assertNoCopyProjectConfig(f.copy()), { code: 'AGY_PROJECT_UNVERIFIED' });
+});
+
+test('only target-name ambiguity and competing copy references block, not other names or source projects', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  await f.register();
+  await f.register(f.metadata('colliding', projectName.toUpperCase(), f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await rm(f.projectFile());
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await f.register();
+  await f.register(f.metadata('colliding', projectName, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  assert.deepEqual(await f.spawns(), []);
+  await f.register(f.metadata('colliding', 'Personal', f.root));
+  await f.register(f.metadata('unrelated', 'personal', f.dir));
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  assertLaunch((await f.spawns())[0]!, f.copy());
+});
+
+test('rejects another project ID that matches the selected name case-insensitively', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  await f.register();
+  await f.register(f.metadata(projectName.toUpperCase(), 'Unrelated Name', f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('unrelated remote folder URIs do not enter local folder resolution', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  await f.register();
+  await f.register({ ...f.metadata('remote-id', 'Remote Project'), projectResources: {
+    resources: [{ folderUri: 'file://remote-host/share/copy' }],
+  } });
+  const convert = url.fileURLToPath;
+  let remoteConversions = 0;
+  const conversion = t.mock.method(url, 'fileURLToPath', (...args: Parameters<typeof convert>) => {
+    if (new URL(args[0]).hostname === 'remote-host') {
+      remoteConversions++;
+      return f.copy(); // If reached, model a remote path resolving to a competing copy.
+    }
+    return convert(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await f.complete(tasks, (await f.run(tasks)).taskId);
+    assert.equal(remoteConversions, 0);
+    assertLaunch((await f.spawns())[0]!, f.copy());
+  } finally {
+    conversion.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('rejects id, name, URI and configured-name replacement after pinning', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager();
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  await rm(f.projectFile());
+  await f.register(f.metadata('replacement-id'));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED' });
+  await rm(f.projectFile('replacement-id'));
+  await f.register(f.metadata(undefined, 'Renamed Project'));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED' });
+  await f.register(f.metadata(undefined, undefined, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED' });
+  await f.register();
+  await f.register(f.metadata('other-id', 'Competing Project'));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await f.register({ ...f.metadata('other-id', 'Competing Project'), projectResources: {
+    resources: [{ folderUri: pathToFileURL(f.root).href }, { folderUri: pathToFileURL(f.copy()).href + '#' }],
+  } });
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await rm(f.projectFile('other-id'));
+  await assert.rejects(f.run(f.manager({ [f.root]: 'New Name' }).tasks), { code: 'AGY_PROJECT_REPLACED' });
+  assert.equal((await f.spawns()).length, 1);
+});
+
+test('rejects registry changes between admission and spawn, and after the process has started', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager(undefined, [`barrier-dir=${f.barrier}`]);
+  const append = tasks.events.append.bind(tasks.events);
+  const gate = t.mock.method(tasks.events, 'append', (...args: Parameters<typeof append>) => {
+    if (args[1] === 'task.started') writeFileSync(f.projectFile(), JSON.stringify(f.metadata(undefined, 'Changed Name')));
+    return append(...args);
+  });
+  // Discovery and admission see the original record; the queued launch must check again.
+  const denied = await f.end(tasks, (await f.run(tasks)).taskId);
+  assert.equal(denied.error?.code, 'AGY_PROJECT_REPLACED');
+  assert.deepEqual(await f.spawns(), []);
+  gate.mock.restore();
+  await f.register();
+  const running = await f.run(tasks);
+  await until(async () => (await f.spawns()).length === 1 ? true : undefined);
+  const bindingDir = path.join(f.state, 'agy-projects');
+  const [file] = await readdir(bindingDir);
+  const binding = path.join(bindingDir, file!);
+  const original = JSON.parse(await readFile(binding, 'utf8'));
+  await writeFile(binding, JSON.stringify({ ...original, id: 'replaced-during-run' }));
+  await mkdir(f.barrier, { recursive: true });
+  await writeFile(path.join(f.barrier, 'release'), '');
+  assert.equal((await f.end(tasks, running.taskId)).error?.code, 'AGY_PROJECT_REPLACED');
+});
+
+test('post-launch verification retries busy locks and only overrides thrown execution errors for project violations', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager();
+  const acquire = StateStore.prototype.acquire;
+  let busy = 0;
+  t.mock.method(StateStore.prototype, 'acquire', function (this: StateStore, name: string) {
+    if (name.startsWith('agy-project-') && busy > 0) {
+      busy--;
+      throw new BridgeError('STATE_BUSY', 'Fixture project lock is busy');
+    }
+    return acquire.call(this, name);
+  });
+  const execute: (request: ExecutionRequest, hooks?: AgyExecutionHooks) => Promise<AgyExecutionResult> =
+    AgyExecutionAdapter.prototype.execute;
+  let outcome: 'transient' | 'busy-success' | 'busy-error' | 'violation' = 'transient';
+  t.mock.method(AgyExecutionAdapter.prototype, 'execute', async function (this: AgyExecutionAdapter,
+    request: ExecutionRequest, hooks?: AgyExecutionHooks) {
+    const result = await execute.call(this, request, hooks);
+    if (outcome === 'transient') {
+      busy = 1;
+      return result;
+    }
+    if (outcome === 'violation') await f.register({ ...f.metadata(), settings: { custom: true } });
+    else busy = 3;
+    if (outcome === 'busy-success') return result;
+    throw new BridgeError('AGY_IO_FAILED', 'Fixture execution failed');
+  });
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  outcome = 'busy-success';
+  assert.equal((await f.end(tasks, (await f.run(tasks)).taskId)).error?.code, 'STATE_BUSY');
+  outcome = 'busy-error';
+  assert.equal((await f.end(tasks, (await f.run(tasks)).taskId)).error?.code, 'AGY_IO_FAILED');
+  assert.equal(busy, 0);
+  outcome = 'violation';
+  assert.equal((await f.end(tasks, (await f.run(tasks)).taskId)).error?.code, 'AGY_PROJECT_SETTINGS_UNSUPPORTED');
+  assert.equal((await f.spawns()).length, 4);
+});
+
+test('resume, conversation fallback and native agy tests preserve the verified project', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager();
+  const options = { workingDirectory: f.root, prompt: 'continue: fixture' };
+  const first = await f.complete(tasks, (await f.run(tasks)).taskId);
+  await f.complete(tasks, (await tasks.run({ ...options, prompt: 'write-many: displace first checkpoint' })).taskId);
+  const resumed = await f.complete(tasks, (await tasks.resume(options, first.taskId)).taskId);
+  await assert.rejects(readFile(path.join(f.copy(), 'one.txt')), { code: 'ENOENT' });
+  assert.equal(await readFile(path.join(f.copy(), 'BLACK_GRAVITY_TEST.md'), 'utf8'), 'Antigravity MCP bridge test successful.');
+  const native = await tasks.startTests(resumed.taskId, (await tasks.preview(resumed.taskId)).sha256, command);
+  const tested = await f.complete(tasks, native.taskId);
+  assert.equal(tested.tests?.at(-1)?.source, 'agy-tool');
+  assert.deepEqual(tested.agyProject, first.agyProject);
+  const fallbackTasks = f.manager({}, ['missing-conversation']).tasks;
+  const fallback = await f.complete(fallbackTasks, (await fallbackTasks.resume(options, tested.taskId)).taskId);
+  assert.deepEqual(fallback.agyProject, first.agyProject);
+  const logs = await f.spawns();
+  assert.equal(logs.length, 6);
+  [undefined, undefined, first.sessionId, first.sessionId, first.sessionId, undefined].forEach((session, i) =>
+    assertLaunch(logs[i]!, f.copy(), projectName, session));
+  const preview = await fallbackTasks.preview(fallback.taskId);
+  await rm(f.projectFile());
+  await assert.rejects(fallbackTasks.startTests(fallback.taskId, preview.sha256, command), { code: 'AGY_PROJECT_MISSING' });
+  await f.register(f.metadata('replacement-id'));
+  await assert.rejects(fallbackTasks.resume(options, fallback.taskId), { code: 'AGY_PROJECT_REPLACED' });
+  assert.equal((await f.spawns()).length, 6);
+});
+
+test('absent-conversation fallback checks the registry again before the second launch', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager(undefined, ['missing-conversation']);
+  const first = await f.complete(tasks, (await f.run(tasks)).taskId);
+  const append = tasks.events.append.bind(tasks.events);
+  t.mock.method(tasks.events, 'append', (...args: Parameters<typeof append>) => {
+    if (args[1] === 'session.fallback') writeFileSync(f.projectFile(), JSON.stringify({ ...f.metadata(), settings: { custom: true } }));
+    return append(...args);
+  });
+  const resumed = await tasks.resume({ workingDirectory: f.root, prompt: 'continue: fixture' }, first.taskId);
+  assert.equal((await f.end(tasks, resumed.taskId)).error?.code, 'AGY_PROJECT_SETTINGS_UNSUPPORTED');
+  const launches = await f.spawns();
+  assert.equal(launches.length, 2);
+  assertLaunch(launches[1]!, f.copy(), projectName, first.sessionId);
+});
+
+test('an old conversation with no project binding cannot migrate into a managed project', async t => {
+  const f = await fixture(t);
+  const legacy = f.manager({}, ['version=1.2.11', 'no-project-flag']).tasks;
+  const first = await f.complete(legacy, (await f.run(legacy)).taskId);
+  assert.equal(first.agyProject, undefined);
+  assert.ok((await f.spawns())[0]?.args.includes('--new-project'));
+  await f.register();
+  const managed = f.manager().tasks;
+  await f.complete(managed, (await f.run(managed)).taskId);
+  await assert.rejects(managed.resume({ workingDirectory: f.root, prompt: 'continue: fixture' }, first.taskId), { code: 'AGY_PROJECT_UNVERIFIED' });
+  assert.equal((await f.spawns()).length, 2);
+});
+
+test('local test retries propagate the binding and re-verify it before repair', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager(undefined, [], { BRIDGE_TEST_EXECUTOR: 'linux-bwrap' });
+  const first = await f.complete(tasks, (await f.run(tasks)).taskId);
+  const preview = await tasks.preview(first.taskId);
+  // Replace only the local sandbox command; the repair still runs through the real bridge spawn path.
+  let attempts = 0;
+  const local = t.mock.method(tasks as unknown as {
+    executeLocalCommand(): Promise<{ exitCode: number; output: string; truncated: boolean; processesReaped: boolean }>;
+  }, 'executeLocalCommand', async () => ({
+    exitCode: ++attempts === 1 ? 7 : 0, output: '', truncated: false, processesReaped: true,
+  }));
+  const repaired = await f.complete(tasks, (await tasks.startTests(first.taskId, preview.sha256, command, 1)).taskId);
+  assert.deepEqual(repaired.agyProject, first.agyProject);
+  assert.equal(repaired.tests?.length, 2);
+  const logs = await f.spawns();
+  assert.equal(logs.length, 2);
+  assertLaunch(logs[1]!, f.copy(), projectName, first.sessionId);
+  const repairedPreview = await tasks.preview(repaired.taskId);
+  local.mock.mockImplementation(async () => {
+    await rm(f.projectFile()); // Valid at admission, deleted by the time repair would start.
+    return { exitCode: 7, output: '', truncated: false, processesReaped: true };
+  });
+  const blocked = await f.end(tasks, (await tasks.startTests(repaired.taskId, repairedPreview.sha256, command, 1)).taskId);
+  assert.equal(blocked.error?.code, 'AGY_PROJECT_MISSING');
+  assert.deepEqual(blocked.agyProject, first.agyProject);
+  assert.equal((await f.spawns()).length, 2);
+});
+
+test('registry rejects unsafe metadata, invalid identities and linked configuration ancestors', async t => {
+  const f = await fixture(t);
+  const verify = () => inspectAgyProjectsRegistry(f.registry);
+  const file = f.projectFile();
+  for (const value of ['', '{bad json', '[]', '{"id":"x","name":"A"}', '{"id":"registered-id","name":""}', ' '.repeat(1024 * 1024 + 1)]) {
+    await writeFile(file, value);
+    assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+  }
+  await rm(file);
+  await mkdir(file);
+  assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+  await rm(file, { recursive: true });
+  await f.register();
+  await link(file, path.join(f.dir, 'hardlink.json'));
+  assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+  await rm(path.join(f.dir, 'hardlink.json'));
+  if (process.platform !== 'win32') {
+    await symlink(file, f.projectFile('linked'));
+    assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+    await rm(f.projectFile('linked'));
+    await f.register(f.metadata('REGISTERED-ID', 'Another Project', f.root));
+    assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+    await rm(f.projectFile('REGISTERED-ID'));
+  }
+  const config = path.dirname(f.registry);
+  const moved = path.join(f.dir, 'moved-config');
+  await rename(config, moved);
+  await symlink(moved, config, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+  await rm(config, { recursive: true });
+  await rename(moved, config);
+  const gemini = path.dirname(config);
+  const movedGemini = path.join(f.dir, 'moved-gemini');
+  await rename(gemini, movedGemini);
+  await symlink(movedGemini, gemini, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+});
+
+test('a legacy version banner can include a program name and version label', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['version=agy-scenario version v1.0.0', 'no-project-flag']);
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  const [launch] = await f.spawns();
+  assert.ok(launch);
+  assert.ok(launch.args.includes('--new-project'));
+  assert.equal(launch.args.includes('--project'), false);
+});
+
+test('managed requires both a supported version and an exact --project help option', async t => {
+  const f = await fixture(t);
+  for (const flags of [['no-project-flag'], ['version=1.4.9', 'with-project-flag'], ['version=unrecognized', 'no-project-flag'], ['version=1', 'no-project-flag']]) {
+    await assert.rejects(f.run(f.manager({}, flags).tasks), { code: 'AGY_CAPABILITY_UNAVAILABLE' });
+  }
+  await assert.rejects(f.run(f.manager(undefined, ['version=1.2.11', 'no-project-flag']).tasks), { code: 'AGY_CAPABILITY_UNAVAILABLE' });
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('BRIDGE_AGY_PROJECTS reports rejected configuration to health and managed launch fails closed', async t => {
+  const f = await fixture(t);
+  const alias = path.join(f.dir, 'alias');
+  await symlink(f.root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const valid = loadConfig({ BRIDGE_AGY_PROJECTS: JSON.stringify({ [alias]: projectName }) });
+  assert.equal(valid.agyProjects[copyIdentity(f.root)], projectName);
+  assert.deepEqual(valid.configurationIssues, []);
+  const issues = (value: string) => {
+    const result = loadConfig({ BRIDGE_AGY_PROJECTS: value });
+    assert.equal(result.agyProjectsInvalid, true);
+    return result.configurationIssues.map(issue => issue.reason);
+  };
+  assert.deepEqual(issues('{'), ['invalid-json']);
+  assert.deepEqual(issues('[]'), ['not-an-object']);
+  assert.deepEqual(issues(JSON.stringify(Object.fromEntries(Array.from({ length: 257 }, (_, i) => [`repo-${i}`, 'Name'])))), ['too-many-entries']);
+  assert.deepEqual(issues(' '.repeat(65537)), ['too-large']);
+  for (const name of [1, '', ' Space', 'Space ', 'Line\n', '\u0085', 'x'.repeat(257), 'a/b', 'a\\b', '.', '..', '--new-project', 'default-cli-project']) {
+    assert.deepEqual(issues(JSON.stringify({ [f.root]: name })), ['invalid-name']);
+  }
+  assert.deepEqual(issues('{"relative":"Name"}'), ['not-absolute']);
+  assert.deepEqual(issues(JSON.stringify({ [path.join(f.root, 'missing')]: 'Name' })), ['not-found']);
+  assert.deepEqual(issues(JSON.stringify({ [path.join(f.root, 'source.txt')]: 'Name' })), ['not-a-directory']);
+  assert.deepEqual(issues(JSON.stringify({ [f.root + '\0']: 'Name' })), ['unresolvable']);
+  assert.deepEqual(issues(JSON.stringify({ [f.root]: 'Name', [alias]: 'Other' })), ['duplicate']);
+  const key = JSON.stringify(f.root);
+  assert.deepEqual(issues(`{${key}:"Name",${key}:"Other"}`), ['duplicate']);
+  const { tasks, cli } = f.manager(undefined, [], { BRIDGE_AGY_PROJECTS: '{"relative":"Name"}' });
+  const server = createMcpServer(cli, tasks);
+  const client = new Client({ name: 'project-fixture', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    const health = await client.callTool({ name: 'black_gravity_health', arguments: {} });
+    assert.deepEqual((health.structuredContent as { configurationIssues: unknown[] }).configurationIssues,
+      [{ variable: 'BRIDGE_AGY_PROJECTS', index: 0, reason: 'not-absolute' }]);
+    await assert.rejects(f.run(tasks), { code: 'INVALID_CONFIGURATION', message: /configurationIssues in black_gravity_health/ });
+    assert.deepEqual(await f.spawns(), []);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});

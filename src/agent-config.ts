@@ -31,6 +31,10 @@ export interface AgentGuardFile {
   content: string;
 }
 
+export function isGeminiConfigSegment(segment: string, platform: NodeJS.Platform = process.platform): boolean {
+  return segment.toLowerCase() === '.gemini' || (platform === 'win32' && /^(?:gemini|ge[0-9a-f]{4})~\d+(\..*)?$/i.test(segment));
+}
+
 function matchesProtectedSegment(
   segment: string,
   platform: NodeJS.Platform,
@@ -38,7 +42,7 @@ function matchesProtectedSegment(
   isLast: boolean,
 ): boolean {
   const lower = segment.toLowerCase();
-  if (lower === '.agents') return true;
+  if (lower === '.agents' || isGeminiConfigSegment(segment, platform)) return true;
   if (includePatchOnly) {
     if (lower === '.git' || lower === '.opencode') return true;
     if (isLast && (lower === 'opencode.json' || lower === 'opencode.jsonc')) return true;
@@ -65,7 +69,7 @@ export function assertNoProtectedPatchPaths(files: ReadonlyArray<string | { path
   const listed = offending.slice(0, 20).join(', ') + (offending.length > 20 ? ` and ${offending.length - 20} more` : '');
   throw new BridgeError(
     'AGENT_CONFIG_IN_PATCH',
-    `Changes to protected paths (.agents, .git or OpenCode configuration) cannot be previewed or integrated: ${listed}.`,
+    `Changes to protected paths (.agents, .git, .gemini or OpenCode configuration) cannot be previewed or integrated: ${listed}.`,
   );
 }
 
@@ -127,7 +131,8 @@ async function guardHookMain(
 
   function isProtectedSegment(segment: string): boolean {
     const lower = segment.toLowerCase();
-    return lower === '.agents' || lower === '.git' || (isWindows && (/^agents~\d+$/i.test(segment) || /^git~\d+$/i.test(segment)));
+    return lower === '.agents' || lower === '.git' || lower === '.gemini' ||
+      (isWindows && (/^(agents|git)~\d+$/i.test(segment) || /^(?:gemini|ge[0-9a-f]{4})~\d+(\..*)?$/i.test(segment)));
   }
 
   function hasProtectedSegment(root: string, target: string): boolean {
@@ -465,7 +470,7 @@ export async function assertNoAgentConfigInCopy(project: ProjectCopy, mode: 'wri
       const fullPath = path.join(dirPath, name);
       const relPath = `${relDir}/${name}`;
       const st = await fsp.lstat(fullPath);
-      if (name.toLowerCase() === '.agents') {
+      if (name.toLowerCase() === '.agents' || isGeminiConfigSegment(name)) {
         offending.push(relPath);
         continue;
       }
@@ -478,7 +483,9 @@ export async function assertNoAgentConfigInCopy(project: ProjectCopy, mode: 'wri
   for (const name of rootEntries) {
     const fullPath = path.join(copyDir, name);
     const st = await fsp.lstat(fullPath);
-    if (name.toLowerCase() === '.agents') {
+    if (isGeminiConfigSegment(name)) {
+      offending.push(name);
+    } else if (name.toLowerCase() === '.agents') {
       if (name !== '.agents') {
         offending.push(name);
       } else if (st.isSymbolicLink() || !st.isDirectory()) {

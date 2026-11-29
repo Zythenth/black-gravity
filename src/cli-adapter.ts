@@ -12,6 +12,7 @@ import { validatePrompt } from './validation.js';
 import { terminateSubprocess, processError, redactDiagnostic, registerOwnedProcessGroup } from './subprocess.js';
 import { cliEnvironment } from './cli-environment.js';
 import { buildAgyCapabilityRecord, type CliCapabilityRecord } from './capability-registry.js';
+import { isManagedAgyProjectContract, selectableAgyProjectName, supportsManagedAgyProjects } from './agy-projects.js';
 
 // Guidance included with every delegated task prompt.
 // Each rule responds to a failure observed in delegated executions.
@@ -345,7 +346,11 @@ export class CliAdapter {
     return models;
   }
 
-  spawnTask(options: RunOptions, model: string | undefined, cwd: string): CliProcess {
+  supportsProjectFlag(): boolean {
+    return /(?:^|[\s,|])--project(?=$|[\s,=<|])/.test(this.help);
+  }
+
+  spawnTask(options: RunOptions, model: string | undefined, cwd: string, agyProjectLaunch?: { mode: 'reuse'; name: string }): CliProcess {
     assertAgyPathUsable(this.config);
     if (!this.installed) throw new BridgeError('AGY_NOT_FOUND', 'agy executable not found');
     if (!this.help.includes('stream-json')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise stream-json');
@@ -356,7 +361,13 @@ export class CliAdapter {
       if (!this.help.includes('--add-dir')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise --add-dir for the Anti-AI Craft catalog');
       args.push('--add-dir', path.join(options.craft.root, 'skills'));
     }
-    if (!options.sessionId && this.help.includes('--new-project')) args.push('--new-project');
+    if (agyProjectLaunch?.mode === 'reuse') {
+      if (!supportsManagedAgyProjects(this)) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy cannot select a managed project');
+      if (!selectableAgyProjectName(agyProjectLaunch.name)) throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'Invalid managed project name');
+      args.push('--project', agyProjectLaunch.name);
+    } else if (isManagedAgyProjectContract(this, false, false)) {
+      throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'A managed agy launch requires a verified project');
+    } else if (!options.sessionId && this.help.includes('--new-project')) args.push('--new-project');
     if (options.mode === 'read-only') {
       if (!this.help.includes('--mode') || !this.help.includes('plan')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise plan mode');
       args.push('--mode', 'plan');

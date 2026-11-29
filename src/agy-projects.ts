@@ -1,0 +1,331 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync,
+  readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { isGeminiConfigSegment } from './agent-config.js';
+import type { CliAdapter } from './cli-adapter.js';
+import { computeProjectId } from './project-memory.js';
+import { BridgeError } from './types.js';
+import { assertNoLinkAncestrySync, copyIdentity, type CanonicalWorkspacePaths } from './workspace-paths.js';
+
+export function validAgyProjectName(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && value === value.trim() &&
+    !/[\\/\p{Cc}]/u.test(value) && value !== '.' && value !== '..';
+}
+
+export function selectableAgyProjectName(value: unknown): value is string {
+  return validAgyProjectName(value) && !value.startsWith('-') && value.toLowerCase() !== 'default-cli-project';
+}
+
+export const agyProjectBindingSchema = z.object({
+  id: z.string().refine(validAgyProjectName),
+  name: z.string().refine(selectableAgyProjectName),
+  folderUri: z.string().min(1).max(32768),
+}).strict();
+export type AgyProjectBinding = z.infer<typeof agyProjectBindingSchema>;
+
+function parseAgyVersion(version: string | undefined) {
+  const match = version?.trim().match(/^(?:\S+\s+(?:version\s+)?)?v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i);
+  if (!match) return undefined;
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  if (![major, minor, patch].every(Number.isSafeInteger)) return undefined;
+  return { managed: major! > 1 || (major === 1 && (minor! > 5 ||
+    (minor === 5 && (patch! > 0 || !match[4])))) };
+}
+
+export function isManagedAgyProjectContract(cli: CliAdapter, hasExistingBinding: boolean, hasConfiguredProject: boolean): boolean {
+  if (hasExistingBinding || hasConfiguredProject || cli.supportsProjectFlag()) return true;
+  const version = cli.getDiscovery()?.version;
+  return parseAgyVersion(version)?.managed ?? Boolean(version?.trim());
+}
+
+export function supportsManagedAgyProjects(cli: CliAdapter): boolean {
+  return cli.supportsProjectFlag() && parseAgyVersion(cli.getDiscovery()?.version)?.managed === true;
+}
+
+type JsonObject = Record<string, unknown>;
+interface RegistryRecord { id: string; name: string; raw: JsonObject }
+const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+const unverified = (message: string) => new BridgeError('AGY_PROJECT_UNVERIFIED', message);
+const replaced = () => new BridgeError('AGY_PROJECT_REPLACED', 'The pinned Antigravity project identity or folder has changed.');
+const unsupportedSettings = () => new BridgeError('AGY_PROJECT_SETTINGS_UNSUPPORTED',
+  'The Antigravity project must contain exactly one local folder and no custom settings, permissions, grants, or extra fields.');
+
+function assertUniqueJsonKeys(text: string): void {
+  const stack: (Set<string> | null)[] = [];
+  // Consume strings as single tokens; the final JSON.parse checks syntax.
+  for (const token of text.matchAll(/("[^"\\]*(?:\\[\s\S][^"\\]*)*")\s*(:)?|[{}\[\]]/g)) {
+    if (token[0] === '{') stack.push(new Set());
+    else if (token[0] === '[') stack.push(null);
+    else if (token[0] === '}' || token[0] === ']') stack.pop();
+    else if (token[1] && token[2]) {
+      const keys = stack.at(-1);
+      if (!keys) continue;
+      const key: string = JSON.parse(token[1]);
+      if (keys.has(key)) throw new Error('Duplicate JSON object key');
+      keys.add(key);
+    }
+  }
+}
+
+function readBoundedJson(file: string, limit: number): unknown {
+  const before = lstatSync(file);
+  if (!before.isFile() || before.nlink !== 1 || before.size < 2 || before.size > limit) throw new Error('Unsafe metadata file');
+  const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const fd = openSync(file, flags);
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino ||
+        opened.size !== before.size) throw new Error('Metadata file changed');
+    const bytes = Buffer.alloc(opened.size + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const count = readSync(fd, bytes, size, bytes.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    const after = lstatSync(file);
+    if (size !== opened.size || !after.isFile() || after.nlink !== 1 || after.ino !== opened.ino ||
+        after.dev !== opened.dev || after.size !== opened.size || after.mtimeMs !== before.mtimeMs ||
+        after.ctimeMs !== before.ctimeMs) throw new Error('Metadata file changed');
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+    assertUniqueJsonKeys(text);
+    return JSON.parse(text);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function inspectAgyProjectsRegistry(directory: string): RegistryRecord[] {
+  try {
+    // Inspect the registry and its config ancestors before opening any metadata.
+    const parent = path.dirname(directory);
+    assertNoLinkAncestrySync(directory, path.dirname(parent));
+    let entries;
+    try {
+      if (!lstatSync(directory).isDirectory()) throw new Error('Unsafe registry directory');
+      entries = readdirSync(directory).filter(name => /\.json$/i.test(name));
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
+    }
+    if (entries.length > 1000) throw new Error('Registry file limit exceeded');
+    const ids = new Set<string>();
+    return entries.map(file => {
+      const raw = readBoundedJson(path.join(directory, file), 1024 * 1024);
+      if (!isObject(raw) || !validAgyProjectName(raw.id) || !validAgyProjectName(raw.name) ||
+          file !== `${raw.id}.json` || ids.has(raw.id.toLowerCase())) throw new Error('Invalid project metadata');
+      ids.add(raw.id.toLowerCase());
+      return { id: raw.id, name: raw.name, raw };
+    });
+  } catch {
+    throw unverified('Antigravity project registry contains unsafe, unreadable, invalid, or excessive metadata.');
+  }
+}
+
+export function assertNoCopyProjectConfig(copyDirectory: string, allowMissing = false): void {
+  try {
+    let stat;
+    try { stat = lstatSync(copyDirectory); }
+    catch (error) { if (allowMissing && isMissing(error)) return; throw error; }
+    if (!stat.isDirectory()) throw new Error('Unsafe copy directory');
+    const maxEntries = 25_000;
+    const maxDepth = 128;
+    let visited = 0;
+    const pending = [{ directory: copyDirectory, depth: 0 }];
+    while (pending.length) {
+      const { directory, depth } = pending.pop()!;
+      const handle = opendirSync(directory);
+      try {
+        for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
+          if (++visited > maxEntries || depth + 1 > maxDepth) {
+            throw unverified('The fixed copy exceeds the project configuration scan limits.');
+          }
+          if (isGeminiConfigSegment(entry.name)) {
+            throw new BridgeError('AGENT_CONFIG_IN_COPY', 'The isolated copy contains protected .gemini configuration.');
+          }
+          if (entry.isDirectory()) pending.push({ directory: path.join(directory, entry.name), depth: depth + 1 });
+        }
+      } finally {
+        handle.closeSync();
+      }
+    }
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    throw unverified('Could not inspect the fixed copy for protected project configuration.');
+  }
+}
+
+function localFolderPath(value: unknown): string | undefined {
+  // Check the original spelling too: URL normalizes localhost and empty query/fragment delimiters.
+  if (typeof value !== 'string' || value.length > 32768 || !/^file:\/\/\/(?!\/)/i.test(value) ||
+      /[?#\\\s\p{Cc}]/u.test(value)) return undefined;
+  try {
+    const folder = fileURLToPath(value);
+    if (path.isAbsolute(folder) && !folder.includes('\0')) return folder;
+  } catch { /* not an absolute local file URI */ }
+  return undefined;
+}
+
+function canonicalFolder(folder: string): string {
+  // Admission can precede creation of the fixed copy. Resolve any existing prefix (including aliases).
+  const suffix: string[] = [];
+  for (let current = path.resolve(folder); ; current = path.dirname(current)) {
+    try {
+      return copyIdentity(path.join(realpathSync.native(current), ...suffix.reverse()));
+    } catch (error) {
+      if (!isMissing(error) || current === path.dirname(current)) throw error;
+      suffix.push(path.basename(current));
+    }
+  }
+}
+
+function referencesCopy(record: RegistryRecord, expected: string): boolean {
+  const project = record.raw.projectResources;
+  if (!isObject(project) || !Array.isArray(project.resources)) return false;
+  return project.resources.some((resource: unknown) => {
+    if (!isObject(resource) || typeof resource.folderUri !== 'string') return false;
+    try {
+      const uri = new URL(resource.folderUri);
+      if (uri.protocol !== 'file:' || (uri.hostname !== '' && uri.hostname.toLowerCase() !== 'localhost')) return false;
+      // Count aliases the CLI may resolve, even when that URI spelling would not be accepted on the target.
+      const folder = fileURLToPath(uri);
+      return copyIdentity(folder) === expected || canonicalFolder(folder) === expected;
+    }
+    catch { return false; } // An unusable unrelated folder is not a verified alias.
+  });
+}
+
+export function validateManagedProjectRecord(record: RegistryRecord, expected: string, sourceDirectory: string, pinned?: AgyProjectBinding): AgyProjectBinding {
+  for (const [key, value] of Object.entries(record.raw)) {
+    if (key === 'id' || key === 'name' || key === 'projectResources') continue;
+    if (!['settings', 'permissions', 'grants', 'permissionGrants'].includes(key) ||
+        !(Array.isArray(value) ? value.length === 0 : isObject(value) && Object.keys(value).length === 0)) {
+      throw unsupportedSettings();
+    }
+  }
+  const project = record.raw.projectResources;
+  if (!isObject(project) || Object.keys(project).length !== 1 || !Array.isArray(project.resources) || project.resources.length !== 1) {
+    throw unsupportedSettings();
+  }
+  const resource: unknown = project.resources[0];
+  if (!isObject(resource) || Object.keys(resource).length !== 1 || !Object.hasOwn(resource, 'folderUri')) throw unsupportedSettings();
+  if (pinned && resource.folderUri !== pinned.folderUri) throw replaced();
+  const folder = localFolderPath(resource.folderUri);
+  if (!folder) throw unsupportedSettings();
+  let canonical: string;
+  try { canonical = canonicalFolder(folder); }
+  catch { throw pinned ? replaced() : unverified('The Antigravity project folder cannot be resolved.'); }
+  const relative = path.relative(copyIdentity(sourceDirectory), canonical);
+  const insideSource = !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+  if (canonical !== expected || insideSource) {
+    throw pinned ? replaced() : unverified('The Antigravity project must point exclusively to the fixed copy, not the source repository.');
+  }
+  return { id: record.id, name: record.name, folderUri: resource.folderUri as string };
+}
+
+export class AgyProjectStore {
+  private readonly directory: string;
+  private readonly file: string;
+
+  constructor(stateDirectory: string, sourceDirectory: string) {
+    this.directory = path.join(stateDirectory, 'agy-projects');
+    this.file = path.join(this.directory, `${computeProjectId(copyIdentity(sourceDirectory))}.json`);
+  }
+
+  read(): AgyProjectBinding | undefined {
+    try {
+      assertNoLinkAncestrySync(this.file);
+      return agyProjectBindingSchema.parse(readBoundedJson(this.file, 64 * 1024));
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw unverified('The private Antigravity project binding is unsafe or unreadable.');
+    }
+  }
+
+  persist(binding: AgyProjectBinding): void {
+    const current = this.read();
+    if (current) {
+      if (!sameBinding(current, binding)) throw replaced();
+      return;
+    }
+    const temp = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+      writeFileSync(temp, JSON.stringify(binding) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      renameSync(temp, this.file);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  }
+}
+
+function sameBinding(a: AgyProjectBinding, b: AgyProjectBinding): boolean {
+  return a.id === b.id && a.name === b.name && a.folderUri === b.folderUri;
+}
+
+interface ProjectCheck {
+  registryDirectory: string;
+  workspace: CanonicalWorkspacePaths;
+  sourceDirectory: string;
+  configuredName?: string;
+  binding?: AgyProjectBinding;
+  copyConfigCheck?: 'if-present' | 'skip';
+}
+
+function verifyProject({ registryDirectory, workspace, sourceDirectory, configuredName, binding, copyConfigCheck }: ProjectCheck): AgyProjectBinding {
+  const { copyDirectory, stateDirectory } = workspace;
+  try { assertNoLinkAncestrySync(copyDirectory, stateDirectory); }
+  catch { throw unverified('The fixed copy path has unsafe ancestry.'); }
+  if (copyConfigCheck !== 'skip') assertNoCopyProjectConfig(copyDirectory, copyConfigCheck === 'if-present');
+  const expected = copyIdentity(copyDirectory);
+  if (binding && configuredName !== undefined && binding.name !== configuredName) throw replaced();
+  const targetName = binding?.name ?? configuredName;
+  const registration = `In interactive agy, use /projects to register ${targetName ? `project "${targetName}"` : 'a project with a unique name'} pointing exclusively to "${copyDirectory}" (no extra folders or custom settings), then set BRIDGE_AGY_PROJECTS to map "${sourceDirectory}" to ${targetName ? `"${targetName}"` : 'that exact project name'}.`;
+  if (!targetName) throw new BridgeError('AGY_PROJECT_REQUIRED', registration);
+  const records = inspectAgyProjectsRegistry(registryDirectory);
+  const targetKey = targetName.toLowerCase();
+  const names = records.filter(record => record.name.toLowerCase() === targetKey);
+  const ambiguous = () => new BridgeError('AGY_PROJECT_AMBIGUOUS', 'Antigravity project selection is ambiguous by name, ID, or fixed copy.');
+  if (names.length > 1) throw ambiguous();
+  const record = binding ? records.find(candidate => candidate.id === binding.id) : names[0];
+  if (records.some(candidate => candidate !== record && candidate.id.toLowerCase() === targetKey)) throw ambiguous();
+  if (!record) {
+    if (names.length || records.some(candidate => referencesCopy(candidate, expected))) throw binding ? replaced() : ambiguous();
+    throw new BridgeError('AGY_PROJECT_MISSING', `${binding ? 'The pinned Antigravity project is missing. A replacement cannot continue this binding. ' : ''}${registration}`);
+  }
+  if (record.name !== targetName) throw binding ? replaced() : ambiguous();
+  const verified = validateManagedProjectRecord(record, expected, sourceDirectory, binding);
+  if (records.some(candidate => candidate !== record && referencesCopy(candidate, expected))) throw ambiguous();
+  return verified;
+}
+
+export function planAgyProjectLaunch(options: ProjectCheck & {
+  cli: CliAdapter;
+  store: AgyProjectStore;
+  invalidConfiguration?: boolean;
+  continuation: boolean;
+}): AgyProjectBinding | undefined {
+  const persisted = options.store.read();
+  if (!isManagedAgyProjectContract(options.cli, !!(persisted ?? options.binding), options.configuredName !== undefined)) return undefined;
+  if (options.invalidConfiguration) {
+    throw new BridgeError('INVALID_CONFIGURATION', 'BRIDGE_AGY_PROJECTS is invalid. See configurationIssues in black_gravity_health.');
+  }
+  if (!supportsManagedAgyProjects(options.cli)) {
+    throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Managed Antigravity projects require agy 1.5.0 or later with --project support.');
+  }
+  if (options.continuation && !options.binding) throw unverified('This continuation has no verified Antigravity project binding; start a new task.');
+  if (options.binding && persisted && !sameBinding(options.binding, persisted)) throw replaced();
+  return verifyProject({ ...options, binding: options.binding ?? persisted });
+}
+
+export function verifyAgyProjectPostLaunch(options: ProjectCheck & { store: AgyProjectStore; binding: AgyProjectBinding }): void {
+  const current = options.store.read();
+  if (!current || !sameBinding(current, options.binding)) throw replaced();
+  verifyProject(options);
+}

@@ -1,11 +1,16 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('1.2.11'); process.exit(0); }
+const option = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
+const agy15 = args.includes('agy-1.5');
+const projectFlag = !args.includes('no-project-flag') && (agy15 || args.includes('with-project-flag'));
+if (args.includes('--version')) { console.log(option('version') ?? (agy15 ? '1.5.0' : '1.2.11')); process.exit(0); }
 if (args.includes('--help')) {
-  console.log('--input-format stream-json\n--output-format stream-json\n--model\n--conversation\n--sandbox\n--add-dir\n--new-project\n--json-schema\n--mode (accept-edits, plan)\nmodels');
+  console.log(['--input-format stream-json', '--output-format stream-json', '--model', '--conversation', '--sandbox', '--add-dir',
+    ...(args.includes('no-new-project-flag') ? [] : ['--new-project']), ...(projectFlag ? ['--project <name>'] : []),
+    '--json-schema', '--mode (accept-edits, plan)', 'models'].join('\n'));
   process.exit(0);
 }
 if (args.includes('models')) {
@@ -16,11 +21,44 @@ if (args.includes('models')) {
 
 if (!args.includes('--sandbox')) { console.error('sandbox flag required'); process.exit(2); }
 
+let selectedProject;
+if (agy15 || projectFlag || option('projects-dir')) {
+  const name = args.includes('--project') ? args[args.indexOf('--project') + 1] : option('--project');
+  const directory = option('projects-dir');
+  const projects = directory && existsSync(directory) ? readdirSync(directory).filter(file => file.endsWith('.json')).flatMap(file => {
+    try { return [JSON.parse(readFileSync(path.join(directory, file), 'utf8'))]; }
+    catch { return []; }
+  }) : [];
+  selectedProject = args.includes('--new-project') ? path.basename(process.cwd())
+    : projects.find(project => name && project?.name === name)?.name ?? 'default-cli-project';
+}
+const spawnLog = option('spawn-log');
+if (spawnLog) appendFileSync(spawnLog, JSON.stringify({ args, cwd: process.cwd(), selectedProject }) + '\n');
+const barrier = option('barrier-dir');
+if (barrier) {
+  mkdirSync(barrier, { recursive: true });
+  const count = readdirSync(barrier).filter(name => name.endsWith('.started')).length;
+  writeFileSync(path.join(barrier, `${process.pid}.started`), '');
+  const release = path.join(barrier, 'release');
+  if (args.includes('barrier-release')) writeFileSync(release, '');
+  if (count < Number(option('barrier-count') ?? 1)) {
+    const deadline = Date.now() + 30000;
+    while (!existsSync(release)) {
+      if (Date.now() > deadline) throw new Error('Fixture barrier timed out');
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+  }
+}
+
 let input = '';
 for await (const chunk of process.stdin) input += chunk;
 const prompt = JSON.parse(input.trim()).message.content;
 const scenario = prompt.split(':')[0];
 const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : 'mock-conversation';
+if (args.includes('missing-conversation') && args.includes('--conversation')) {
+  console.error(`Error: conversation ${conversationId} not found`);
+  process.exit(1);
+}
 const schema = args.includes('--json-schema') ? JSON.parse(args[args.indexOf('--json-schema') + 1]) : undefined;
 const report = schema?.properties.reviewedFiles ? {
   summary: 'Fixture review', reviewedFiles: ['source.txt'], findings: [{ severity: 'P2', path: 'source.txt', line: 1,

@@ -346,9 +346,13 @@ async function hookMain() {
     return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
   }
 
+  function geminiConfig(segment: string) {
+    return segment.toLowerCase() === '.gemini' || (process.platform === 'win32' && /^(?:gemini|ge[0-9a-f]{4})~\d+(\..*)?$/i.test(segment));
+  }
+
   function canonicalProtected(target: string) {
     const parts = path.relative(manifest.canonicalCopyRoot, target).split(/[\\/]+/).filter(Boolean).map(part => part.toLowerCase());
-    return parts.includes('.git') || parts[0] === '.agents';
+    return parts.includes('.git') || parts[0] === '.agents' || parts.some(geminiConfig);
   }
 
   function emitDecision(decision: string, reason: string): never {
@@ -683,13 +687,13 @@ async function hookMain() {
             }
           }
           if (isWrite && segs.length === 1 && ['node', 'node.exe', 'node.com', 'node.cmd', 'node.bat'].includes(segs[0]!.toLowerCase())) segsSafe = false;
-          if (segs.some(s => s.toLowerCase() === '.git')) {
+          if (segs.some(s => s.toLowerCase() === '.git' || geminiConfig(s))) {
             segsSafe = false;
           }
 
           if (!segsSafe) {
             decision = 'deny';
-            reason = 'Path contains invalid characters or accesses .git';
+            reason = 'Path contains invalid characters or accesses protected Git or Gemini configuration';
           } else if (segs[0]?.toLowerCase() === '.agents') {
             if (isWrite) {
               decision = 'deny';
