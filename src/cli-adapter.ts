@@ -12,7 +12,7 @@ import { validatePrompt } from './validation.js';
 import { terminateSubprocess, processError, redactDiagnostic, registerOwnedProcessGroup } from './subprocess.js';
 import { cliEnvironment } from './cli-environment.js';
 import { buildAgyCapabilityRecord, type CliCapabilityRecord } from './capability-registry.js';
-import { isManagedAgyProjectContract, selectableAgyProjectName, supportsManagedAgyProjects } from './agy-projects.js';
+import { isManagedAgyProjectContract, selectableAgyProjectName, supportsManagedAgyProjects, type AgyProjectLaunch } from './agy-projects.js';
 
 // Guidance included with every delegated task prompt.
 // Each rule responds to a failure observed in delegated executions.
@@ -350,7 +350,11 @@ export class CliAdapter {
     return /(?:^|[\s,|])--project(?=$|[\s,=<|])/.test(this.help);
   }
 
-  spawnTask(options: RunOptions, model: string | undefined, cwd: string, agyProjectLaunch?: { mode: 'reuse'; name: string }): CliProcess {
+  supportsNewProjectFlag(): boolean {
+    return /(?:^|[\s,|])--new-project(?=$|[\s,=<|])/.test(this.help);
+  }
+
+  spawnTask(options: RunOptions, model: string | undefined, cwd: string, agyProjectLaunch?: AgyProjectLaunch): CliProcess {
     assertAgyPathUsable(this.config);
     if (!this.installed) throw new BridgeError('AGY_NOT_FOUND', 'agy executable not found');
     if (!this.help.includes('stream-json')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise stream-json');
@@ -365,6 +369,11 @@ export class CliAdapter {
       if (!supportsManagedAgyProjects(this)) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy cannot select a managed project');
       if (!selectableAgyProjectName(agyProjectLaunch.name)) throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'Invalid managed project name');
       args.push('--project', agyProjectLaunch.name);
+    } else if (agyProjectLaunch?.mode === 'create') {
+      if (!supportsManagedAgyProjects(this) || !this.supportsNewProjectFlag() || options.sessionId) {
+        throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'Managed project creation requires --new-project and a fresh conversation');
+      }
+      args.push('--new-project');
     } else if (isManagedAgyProjectContract(this, false, false)) {
       throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'A managed agy launch requires a verified project');
     } else if (!options.sessionId && this.help.includes('--new-project')) args.push('--new-project');

@@ -10,7 +10,7 @@ import { isGeminiConfigSegment } from './agent-config.js';
 import type { CliAdapter } from './cli-adapter.js';
 import { computeProjectId } from './project-memory.js';
 import { BridgeError } from './types.js';
-import { assertNoLinkAncestrySync, copyIdentity, type CanonicalWorkspacePaths } from './workspace-paths.js';
+import { assertNoLinkAncestrySync, copyIdentity, legacyWorkspaceCopyPath, type CanonicalWorkspacePaths } from './workspace-paths.js';
 
 export function validAgyProjectName(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && value === value.trim() &&
@@ -25,6 +25,7 @@ export const agyProjectBindingSchema = z.object({
   id: z.string().refine(validAgyProjectName),
   name: z.string().refine(selectableAgyProjectName),
   folderUri: z.string().min(1).max(32768),
+  automatic: z.literal(true).optional(),
 }).strict();
 export type AgyProjectBinding = z.infer<typeof agyProjectBindingSchema>;
 
@@ -101,7 +102,7 @@ function readBoundedJson(file: string, limit: number): unknown {
   }
 }
 
-export function inspectAgyProjectsRegistry(directory: string): RegistryRecord[] {
+export function inspectAgyProjectsRegistry(directory: string, forCreation = false): RegistryRecord[] {
   try {
     // Inspect the registry and its config ancestors before opening any metadata.
     const parent = path.dirname(directory);
@@ -109,7 +110,9 @@ export function inspectAgyProjectsRegistry(directory: string): RegistryRecord[] 
     let entries;
     try {
       if (!lstatSync(directory).isDirectory()) throw new Error('Unsafe registry directory');
-      entries = readdirSync(directory).filter(name => /\.json$/i.test(name));
+      const names = readdirSync(directory);
+      entries = names.filter(name => /\.json$/i.test(name));
+      if (forCreation && entries.length !== names.length) throw new Error('Unrecognized registry entries');
     } catch (error) {
       if (isMissing(error)) return [];
       throw error;
@@ -120,6 +123,16 @@ export function inspectAgyProjectsRegistry(directory: string): RegistryRecord[] 
       const raw = readBoundedJson(path.join(directory, file), 1024 * 1024);
       if (!isObject(raw) || !validAgyProjectName(raw.id) || !validAgyProjectName(raw.name) ||
           file !== `${raw.id}.json` || ids.has(raw.id.toLowerCase())) throw new Error('Invalid project metadata');
+      if (forCreation) {
+        const project = raw.projectResources;
+        if (!isObject(project) || (Object.keys(project).length !== 0 &&
+            (Object.keys(project).length !== 1 || !Array.isArray(project.resources) ||
+              !project.resources.every((resource: unknown) => {
+                if (!isObject(resource)) return false;
+                const uri = Object.hasOwn(resource, 'gitFolder') ? gitResourceFolderUri(resource) : resource.folderUri;
+                return typeof uri === 'string' && referencesResolvableFolder(uri);
+              })))) throw new Error('Unrecognized project resources');
+      }
       ids.add(raw.id.toLowerCase());
       return { id: raw.id, name: raw.name, raw };
     });
@@ -185,13 +198,35 @@ function canonicalFolder(folder: string): string {
   }
 }
 
+function referencesResolvableFolder(folderUri: string): boolean {
+  try {
+    const uri = new URL(folderUri);
+    if (uri.protocol !== 'file:') return false;
+    if (uri.hostname && uri.hostname.toLowerCase() !== 'localhost') return uri.pathname.startsWith('/');
+    canonicalFolder(fileURLToPath(uri));
+    return true;
+  } catch { return false; }
+}
+
+// Discovery counts Git-folder references, but managed selection only admits direct folders.
+function gitResourceFolderUri(resource: JsonObject): string | undefined {
+  const git = resource.gitFolder;
+  if (Object.keys(resource).length === 1 && isObject(git) && Object.keys(git).length === 2 &&
+      typeof git.defaultBranch === 'string' && git.defaultBranch.trim() && typeof git.folderUri === 'string') {
+    return git.folderUri;
+  }
+  return undefined;
+}
+
 function referencesCopy(record: RegistryRecord, expected: string): boolean {
   const project = record.raw.projectResources;
   if (!isObject(project) || !Array.isArray(project.resources)) return false;
   return project.resources.some((resource: unknown) => {
-    if (!isObject(resource) || typeof resource.folderUri !== 'string') return false;
+    if (!isObject(resource)) return false;
+    const folderUri = typeof resource.folderUri === 'string' ? resource.folderUri : gitResourceFolderUri(resource);
+    if (folderUri === undefined) return false;
     try {
-      const uri = new URL(resource.folderUri);
+      const uri = new URL(folderUri);
       if (uri.protocol !== 'file:' || (uri.hostname !== '' && uri.hostname.toLowerCase() !== 'localhost')) return false;
       // Count aliases the CLI may resolve, even when that URI spelling would not be accepted on the target.
       const folder = fileURLToPath(uri);
@@ -226,7 +261,8 @@ export function validateManagedProjectRecord(record: RegistryRecord, expected: s
   if (canonical !== expected || insideSource) {
     throw pinned ? replaced() : unverified('The Antigravity project must point exclusively to the fixed copy, not the source repository.');
   }
-  return { id: record.id, name: record.name, folderUri: resource.folderUri as string };
+  return { id: record.id, name: record.name, folderUri: resource.folderUri as string,
+    ...(pinned?.automatic ? { automatic: true as const } : {}) };
 }
 
 export class AgyProjectStore {
@@ -248,12 +284,10 @@ export class AgyProjectStore {
     }
   }
 
-  persist(binding: AgyProjectBinding): void {
+  persist(binding: AgyProjectBinding, previous?: AgyProjectBinding): void {
     const current = this.read();
-    if (current) {
-      if (!sameBinding(current, binding)) throw replaced();
-      return;
-    }
+    if (current && sameBinding(current, binding)) return;
+    if (current ? !previous || !sameBinding(current, previous) : previous) throw replaced();
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {
       mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -266,6 +300,10 @@ export class AgyProjectStore {
 }
 
 function sameBinding(a: AgyProjectBinding, b: AgyProjectBinding): boolean {
+  return sameProject(a, b) && a.automatic === b.automatic;
+}
+
+function sameProject(a: AgyProjectBinding, b: AgyProjectBinding): boolean {
   return a.id === b.id && a.name === b.name && a.folderUri === b.folderUri;
 }
 
@@ -278,17 +316,43 @@ interface ProjectCheck {
   copyConfigCheck?: 'if-present' | 'skip';
 }
 
-function verifyProject({ registryDirectory, workspace, sourceDirectory, configuredName, binding, copyConfigCheck }: ProjectCheck): AgyProjectBinding {
+function registrationGuide({ workspace, sourceDirectory }: ProjectCheck, name?: string): string {
+  return `In interactive agy, use /projects to register ${name ? `project "${name}"` : 'a project with a unique name'} pointing exclusively to "${workspace.copyDirectory}" (no extra folders or custom settings), then set BRIDGE_AGY_PROJECTS to map "${sourceDirectory}" to that exact project name.`;
+}
+
+function creationRequired(check: ProjectCheck, reason: string): BridgeError {
+  return new BridgeError('AGY_PROJECT_REQUIRED', `${reason} ${registrationGuide(check)}`);
+}
+
+function checkCopy({ workspace, copyConfigCheck }: ProjectCheck): void {
   const { copyDirectory, stateDirectory } = workspace;
   try { assertNoLinkAncestrySync(copyDirectory, stateDirectory); }
   catch { throw unverified('The fixed copy path has unsafe ancestry.'); }
   if (copyConfigCheck !== 'skip') assertNoCopyProjectConfig(copyDirectory, copyConfigCheck === 'if-present');
-  const expected = copyIdentity(copyDirectory);
+  const legacy = legacyWorkspaceCopyPath(copyDirectory);
+  if (copyConfigCheck === 'if-present') {
+    try { assertNoLinkAncestrySync(legacy, stateDirectory); }
+    catch { throw unverified('The legacy fixed copy path has unsafe ancestry.'); }
+    assertNoCopyProjectConfig(legacy, true);
+  }
+}
+
+function legacyPinMatches(old: AgyProjectBinding, current: AgyProjectBinding, workspace: CanonicalWorkspacePaths): boolean {
+  if (old.automatic || current.automatic || old.id !== current.id || old.name !== current.name) return false;
+  const from = localFolderPath(old.folderUri);
+  const to = localFolderPath(current.folderUri);
+  return from !== undefined && to !== undefined &&
+    copyIdentity(from) === copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory)) &&
+    copyIdentity(to) === copyIdentity(workspace.copyDirectory);
+}
+
+function verifyProject(check: ProjectCheck, records?: RegistryRecord[]): AgyProjectBinding {
+  const { workspace, sourceDirectory, configuredName, binding } = check;
+  const expected = copyIdentity(workspace.copyDirectory);
   if (binding && configuredName !== undefined && binding.name !== configuredName) throw replaced();
-  const targetName = binding?.name ?? configuredName;
-  const registration = `In interactive agy, use /projects to register ${targetName ? `project "${targetName}"` : 'a project with a unique name'} pointing exclusively to "${copyDirectory}" (no extra folders or custom settings), then set BRIDGE_AGY_PROJECTS to map "${sourceDirectory}" to ${targetName ? `"${targetName}"` : 'that exact project name'}.`;
-  if (!targetName) throw new BridgeError('AGY_PROJECT_REQUIRED', registration);
-  const records = inspectAgyProjectsRegistry(registryDirectory);
+  const targetName = (binding?.name ?? configuredName)!;
+  records ??= binding?.automatic && configuredName === undefined
+    ? creationRegistry(check) : inspectAgyProjectsRegistry(check.registryDirectory);
   const targetKey = targetName.toLowerCase();
   const names = records.filter(record => record.name.toLowerCase() === targetKey);
   const ambiguous = () => new BridgeError('AGY_PROJECT_AMBIGUOUS', 'Antigravity project selection is ambiguous by name, ID, or fixed copy.');
@@ -296,13 +360,35 @@ function verifyProject({ registryDirectory, workspace, sourceDirectory, configur
   const record = binding ? records.find(candidate => candidate.id === binding.id) : names[0];
   if (records.some(candidate => candidate !== record && candidate.id.toLowerCase() === targetKey)) throw ambiguous();
   if (!record) {
-    if (names.length || records.some(candidate => referencesCopy(candidate, expected))) throw binding ? replaced() : ambiguous();
-    throw new BridgeError('AGY_PROJECT_MISSING', `${binding ? 'The pinned Antigravity project is missing. A replacement cannot continue this binding. ' : ''}${registration}`);
+    if (names.length || records.some(candidate => (binding && candidate.id.toLowerCase() === binding.id.toLowerCase()) ||
+        referencesCopy(candidate, expected))) throw binding ? replaced() : ambiguous();
+    throw new BridgeError('AGY_PROJECT_MISSING', `${binding ? 'The pinned Antigravity project is missing. A replacement cannot continue this binding. ' : ''}${registrationGuide(check, targetName)}`);
   }
   if (record.name !== targetName) throw binding ? replaced() : ambiguous();
-  const verified = validateManagedProjectRecord(record, expected, sourceDirectory, binding);
+  const resource = record.raw.projectResources;
+  const entry: unknown = isObject(resource) && Array.isArray(resource.resources) ? resource.resources[0] : undefined;
+  const folder = isObject(entry) ? entry.folderUri : undefined;
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory));
+  const resolved = localFolderPath(folder);
+  if (resolved && copyIdentity(resolved) === legacy) {
+    throw new BridgeError(binding ? 'AGY_PROJECT_REPLACED' : 'AGY_PROJECT_UNVERIFIED',
+      `The Antigravity project still points at the old fixed copy. Use interactive agy /projects to move the existing project to "${workspace.copyDirectory}" without changing its identity.`);
+  }
+  const upgrading = binding && typeof folder === 'string' && legacyPinMatches(binding, { ...binding, folderUri: folder }, workspace);
+  const verified = validateManagedProjectRecord(record, expected, sourceDirectory, upgrading ? undefined : binding);
   if (records.some(candidate => candidate !== record && referencesCopy(candidate, expected))) throw ambiguous();
   return verified;
+}
+
+export type AgyProjectLaunch = { mode: 'reuse'; name: string } | { mode: 'create' };
+
+type ProjectPlan =
+  | { mode: 'reuse'; binding: AgyProjectBinding; previous?: AgyProjectBinding }
+  | { mode: 'create'; name: string; priorIds: ReadonlySet<string>; previous?: AgyProjectBinding };
+
+function creationRegistry(check: ProjectCheck): RegistryRecord[] {
+  try { return inspectAgyProjectsRegistry(check.registryDirectory, true); }
+  catch { throw creationRequired(check, 'The Antigravity project registry format or contents could not be verified.'); }
 }
 
 export function planAgyProjectLaunch(options: ProjectCheck & {
@@ -310,7 +396,7 @@ export function planAgyProjectLaunch(options: ProjectCheck & {
   store: AgyProjectStore;
   invalidConfiguration?: boolean;
   continuation: boolean;
-}): AgyProjectBinding | undefined {
+}): ProjectPlan | undefined {
   const persisted = options.store.read();
   if (!isManagedAgyProjectContract(options.cli, !!(persisted ?? options.binding), options.configuredName !== undefined)) return undefined;
   if (options.invalidConfiguration) {
@@ -320,12 +406,76 @@ export function planAgyProjectLaunch(options: ProjectCheck & {
     throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Managed Antigravity projects require agy 1.5.0 or later with --project support.');
   }
   if (options.continuation && !options.binding) throw unverified('This continuation has no verified Antigravity project binding; start a new task.');
-  if (options.binding && persisted && !sameBinding(options.binding, persisted)) throw replaced();
-  return verifyProject({ ...options, binding: options.binding ?? persisted });
+  if (!options.continuation && persisted?.automatic && options.configuredName !== undefined) {
+    checkCopy(options);
+    const records = inspectAgyProjectsRegistry(options.registryDirectory);
+    // A same-name override can replace a deleted automatic project, not a changed
+    // project still present under its old ID. Pin the admission choice until spawn.
+    const keepOldPin = persisted.name === options.configuredName &&
+      records.some(record => record.id.toLowerCase() === persisted.id.toLowerCase());
+    const binding = keepOldPin ? persisted : options.binding;
+    if (binding && options.binding && !sameProject(binding, options.binding)) throw replaced();
+    const { id, name, folderUri } = verifyProject({ ...options, binding }, records);
+    return { mode: 'reuse', binding: { id, name, folderUri }, previous: persisted };
+  }
+  if (options.binding && persisted && !sameProject(options.binding, persisted) &&
+      !legacyPinMatches(options.binding, persisted, options.workspace) &&
+      !(!options.continuation && legacyPinMatches(persisted, options.binding, options.workspace))) throw replaced();
+  checkCopy(options);
+  const binding = options.binding && persisted && sameProject(options.binding, persisted)
+    ? persisted : options.binding ?? persisted;
+  const auto = !options.continuation && options.configuredName === undefined;
+  if (binding || options.configuredName !== undefined) {
+    try {
+      const verified = verifyProject({ ...options, binding });
+      return { mode: 'reuse', binding: verified, previous: persisted };
+    } catch (error) {
+      if (!auto || options.binding || !binding?.automatic ||
+          !(error instanceof BridgeError && error.code === 'AGY_PROJECT_MISSING')) throw error;
+    }
+  }
+  if (!options.cli.supportsNewProjectFlag()) throw creationRequired(options, 'Installed agy does not advertise --new-project.');
+  const records = creationRegistry(options);
+  const name = path.basename(options.workspace.copyDirectory);
+  const nameKey = name.toLowerCase();
+  const expected = copyIdentity(options.workspace.copyDirectory);
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(options.workspace.copyDirectory));
+  if (records.some(record => record.name.toLowerCase() === nameKey || record.id.toLowerCase() === nameKey ||
+      referencesCopy(record, expected) || referencesCopy(record, legacy))) {
+    throw creationRequired(options, 'An existing Antigravity project conflicts with the fixed copy or its project name.');
+  }
+  if (persisted && records.some(record => record.id.toLowerCase() === persisted.id.toLowerCase())) throw replaced();
+  return { mode: 'create', name, priorIds: new Set(records.map(record => record.id.toLowerCase())), previous: persisted };
+}
+
+export function verifyAgyProjectCreation(
+  check: ProjectCheck, plan: Extract<ProjectPlan, { mode: 'create' }>, allowPending: boolean,
+): AgyProjectBinding | undefined {
+  const records = creationRegistry(check);
+  const expected = copyIdentity(check.workspace.copyDirectory);
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(check.workspace.copyDirectory));
+  const candidates = records.filter(record => record.name.toLowerCase() === plan.name.toLowerCase() ||
+    record.id.toLowerCase() === plan.name.toLowerCase() || referencesCopy(record, expected) || referencesCopy(record, legacy));
+  if (!candidates.length && allowPending && !records.some(record => !plan.priorIds.has(record.id.toLowerCase()))) return undefined;
+  if (candidates.length !== 1 || candidates[0]!.name !== plan.name ||
+      plan.priorIds.has(candidates[0]!.id.toLowerCase()) ||
+      candidates[0]!.id.toLowerCase() === plan.previous?.id.toLowerCase()) {
+    throw creationRequired(check, 'agy did not register one new, uniquely named project for the fixed copy.');
+  }
+  try {
+    checkCopy(check);
+    const binding = validateManagedProjectRecord(candidates[0]!, expected, check.sourceDirectory);
+    if (copyIdentity(localFolderPath(binding.folderUri)!) !== expected) throw unverified('New project folder is not canonical.');
+    return { ...binding, automatic: true };
+  } catch (error) {
+    if (error instanceof BridgeError && error.code === 'AGENT_CONFIG_IN_COPY') throw error;
+    throw creationRequired(check, 'The project registered by agy does not have the required canonical folder and clean settings.');
+  }
 }
 
 export function verifyAgyProjectPostLaunch(options: ProjectCheck & { store: AgyProjectStore; binding: AgyProjectBinding }): void {
   const current = options.store.read();
-  if (!current || !sameBinding(current, options.binding)) throw replaced();
-  verifyProject(options);
+  if (!current || !sameProject(current, options.binding)) throw replaced();
+  checkCopy(options);
+  if (!sameProject(verifyProject({ ...options, binding: current }), options.binding)) throw replaced();
 }

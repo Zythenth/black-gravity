@@ -26,6 +26,7 @@ import { PROCESS_CONTAINMENT_LEVELS, type ProcessContainment } from './execution
 import { hasOwnedPrefix } from './state-migration.js';
 import {
   assertNoLinkAncestryAsync,
+  assertLegacyWorkspaceMoved,
   canonicalWorkspacePaths,
   emptyDirectoryContents,
   ensureFixedWorkspaceLpacPermissions,
@@ -723,6 +724,7 @@ export async function createProjectCopy(
   let gitDirectory: string;
   let existingCopy: Awaited<ReturnType<typeof lstat>> | undefined;
   if (fixedWorkspace) {
+    assertLegacyWorkspaceMoved(fixedWorkspace);
     await assertNoLinkAncestryAsync(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory);
     await assertNoLinkAncestryAsync(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory);
     const existingGit = await lstat(fixedWorkspace.gitDirectory).catch(error => {

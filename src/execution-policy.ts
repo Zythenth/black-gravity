@@ -18,7 +18,7 @@ import {
 } from './agent-policy.js';
 import type { ProjectLimits } from './config.js';
 import { hasOwnedPrefix } from './state-migration.js';
-import { isOwnedWorkspacePath } from './workspace-paths.js';
+import { isOwnedWorkspacePath, movedLegacyWorkspaceCopy } from './workspace-paths.js';
 
 export const EXECUTION_POLICY_PATHS = [
   '.agents/hooks.json',
@@ -993,7 +993,7 @@ async function stageExecutionPolicyInternal(
     throw new BridgeError('UNSAFE_PROJECT_PATH', 'canonical stateDirectory cannot be a root directory');
   }
 
-  // Validate owned copy root: either canonical fixed workspace under stateDirectory/workspaces/<rootKey>/copy,
+  // Validate owned copy root: either canonical fixed workspace under stateDirectory/workspaces/<rootKey>,
   // or legacy temporary copy directly under os.tmpdir() with owned prefix.
   const canonicalTmp = await fsp.realpath(os.tmpdir());
   const absoluteCopy = path.resolve(copyDirectory);
@@ -1225,10 +1225,13 @@ async function stageExecutionPolicyInternal(
       }
       const expectedAgentsCanonical = path.join(canonicalCopy, '.agents');
       const expectedMcpCanonical = path.join(expectedAgentsCanonical, 'mcp_config.json');
+      const witnessCopy = pathsEqual(previousWitness.copyDirectory, canonicalCopy)
+        ? canonicalCopy : movedLegacyWorkspaceCopy(canonicalCopy, canonicalState);
       if (
-        !pathsEqual(previousWitness.copyDirectory, canonicalCopy) ||
-        !pathsEqual(previousWitness.agentsDirectory, expectedAgentsCanonical) ||
-        !pathsEqual(previousWitness.mcpConfigPath, expectedMcpCanonical) ||
+        !witnessCopy ||
+        !pathsEqual(previousWitness.copyDirectory, witnessCopy) ||
+        !pathsEqual(previousWitness.agentsDirectory, path.join(witnessCopy, '.agents')) ||
+        !pathsEqual(previousWitness.mcpConfigPath, path.join(witnessCopy, '.agents', 'mcp_config.json')) ||
         previousWitness.bytes !== mcpConfigBytes ||
         previousWitness.sha256 !== mcpConfigSha256
       ) {

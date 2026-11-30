@@ -28,6 +28,7 @@ import { BridgeError } from './types.js';
 import { criteriaSchema, reviewSchema, type AcceptanceCriterion, type ReviewEvidence, type VerificationRecord } from './verification.js';
 import {
   assertNoLinkAncestryAsync,
+  assertLegacyWorkspaceMoved,
   canonicalWorkspacePaths,
   computeScopeDigest,
   emptyDirectoryContents,
@@ -763,6 +764,7 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
   }
   const workspace = canonicalWorkspacePaths(params.stateDirectory, manifest.sourceDirectory);
 
+  assertLegacyWorkspaceMoved(workspace);
   await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
   await assertNoLinkAncestryAsync(workspace.gitDirectory, workspace.stateDirectory);
   const existingGit = await lstat(workspace.gitDirectory).catch(error => {

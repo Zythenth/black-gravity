@@ -19,7 +19,7 @@ import { parseSandboxPolicySnapshot, sandboxPolicyDigest, sandboxPolicySchema, t
 import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.js';
 import { validateStateDirectory, type ConfigurationIssue } from './config.js';
 import { readMigrationMarker, samePath } from './state-migration.js';
-import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath } from './workspace-paths.js';
+import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
 
 export { copyIdentity };
@@ -175,7 +175,7 @@ function extractCopyHints(raw: unknown): string[] {
 }
 
 export function copyLockName(copyDirectory: string, platform: NodeJS.Platform = process.platform): string {
-  return 'copy-' + createHash('sha256').update(copyIdentity(copyDirectory, platform)).digest('hex');
+  return 'copy-' + createHash('sha256').update(workspaceCopyLockPath(copyDirectory, platform)).digest('hex');
 }
 
 export interface StoredTask {

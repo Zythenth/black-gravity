@@ -69,6 +69,7 @@ export interface AgyExecutionHooks {
   readonly runOptions?: RunOptions;
   readonly spawnWorkingDirectory?: string;
   readonly beforeSpawn?: () => Parameters<CliAdapter['spawnTask']>[3];
+  readonly onProjectRegistration?: (required: boolean) => boolean;
   readonly signal?: AbortSignal;
   readonly deadlineAt?: () => number | undefined;
   readonly getTerminationReason?: () => 'cancelled' | 'timeout' | undefined;
@@ -527,6 +528,9 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     };
     const spawnCwd = hooks?.spawnWorkingDirectory ?? request.workingDirectory;
     const projectLaunch = hooks?.beforeSpawn?.();
+    if (projectLaunch?.mode === 'create' && !hooks?.onProjectRegistration) {
+      return { taskId: request.taskId, status: 'failed', error: { code: 'AGY_PROJECT_UNVERIFIED', message: 'Managed project creation requires registry verification' } };
+    }
 
     const spawnedAt = Date.now();
     let child: CliProcess;
@@ -548,6 +552,8 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     let uninspectedStdoutLoss = false;
     let uninspectedStderrLoss = false;
     let hookFailure: unknown;
+    let registrationTimer: NodeJS.Timeout | undefined;
+    let registrationPending = projectLaunch?.mode === 'create' && spawnedPid !== undefined;
     const stderrRedactor: RedactionState = {};
     let lastWasRedactedKey = false;
     let parseErrors = 0;
@@ -575,6 +581,14 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       }
     };
 
+    const checkRegistration = (required: boolean) => {
+      if (!registrationPending || hookFailure !== undefined || hooks?.signal?.aborted || standaloneTermination) return;
+      if (hooks!.onProjectRegistration!(required)) {
+        registrationPending = false;
+        if (registrationTimer) clearInterval(registrationTimer);
+      }
+    };
+
     const recordDenial = (candidate: BridgeError | undefined) => {
       observedDenial = pickHigherPriority(observedDenial, candidate);
     };
@@ -596,6 +610,9 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
         hooks?.onEvent?.('stream.unparsed', { line: redactDiagnostic(line).slice(0, 4000) });
         return;
       }
+      // Do not accept a conversation or process any model frames before registration is verified.
+      checkRegistration(true);
+      if (registrationPending) return;
       // Everything retained or returned derives from this bounded, redacted copy; the source frame is read only for receipts and response deltas.
       const sanitized = sanitizePayload(source);
       const raw = sanitized.value as Record<string, unknown>;
@@ -756,9 +773,17 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
           }, timeoutSeconds * 1000);
           standaloneTimer.unref();
         }
+        if (registrationPending) {
+          safeInvoke(() => checkRegistration(false));
+          if (registrationPending && hookFailure === undefined) {
+            registrationTimer = setInterval(() => safeInvoke(() => checkRegistration(false)), 50);
+            registrationTimer.unref();
+          }
+        }
       }
 
       exitCode = await closePromise;
+      safeInvoke(() => checkRegistration(true));
       if (child.pid !== undefined) {
         const listObserved = process.platform === 'win32' && this.options?.listProcesses
           ? async (): Promise<ObservedProcess[]> => {
@@ -824,6 +849,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
         recordHookFailure(error);
       }
     } finally {
+      if (registrationTimer) clearInterval(registrationTimer);
       if (standaloneTimer) clearTimeout(standaloneTimer);
       hooks?.signal?.removeEventListener('abort', onAbort);
       terminateSubprocess(child);

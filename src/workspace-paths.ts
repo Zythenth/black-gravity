@@ -25,6 +25,7 @@ export const TASK_ARCHIVES_DIR_NAME = 'task-archives';
 export const WORKSPACE_META_FILE_NAME = 'workspace.json';
 
 const ROOT_KEY_RE = /^[a-f0-9]{32}$/;
+const WORKSPACE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,47}-[a-f0-9]{16}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 
 export interface CanonicalWorkspacePaths {
@@ -94,6 +95,28 @@ export function workspaceKey(canonicalSourceDirectory: string, platform: NodeJS.
   return createHash('sha256').update(copyIdentity(canonicalSourceDirectory, platform)).digest('hex').slice(0, 32);
 }
 
+function workspaceName(source: string, key: string): string {
+  const basename = path.basename(source).replace(/[^A-Za-z0-9-]+/g, '-').toLowerCase()
+    .slice(0, 48).replace(/^-+|-+$/g, '');
+  return `${basename || 'repository'}-${key.slice(0, 16)}`;
+}
+
+export function legacyWorkspaceCopyPath(copyDirectory: string): string {
+  return path.join(path.dirname(copyDirectory), 'copy');
+}
+
+// Retain the lock identity that protected the old layout, including during upgrade.
+export function workspaceCopyLockPath(directory: string, platform: NodeJS.Platform = process.platform): string {
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  const copy = copyIdentity(directory, platform);
+  const parent = paths.dirname(copy);
+  const key = paths.basename(parent);
+  const name = paths.basename(copy);
+  return paths.basename(paths.dirname(parent)) === WORKSPACES_DIR_NAME &&
+    ROOT_KEY_RE.test(key) && WORKSPACE_NAME_RE.test(name) && name.endsWith(`-${key.slice(0, 16)}`)
+    ? paths.join(parent, 'copy') : copy;
+}
+
 export function assertNoLinkAncestrySync(targetPath: string, stopAt?: string): void {
   const resolved = path.resolve(targetPath);
   const stop = stopAt ? path.resolve(stopAt) : undefined;
@@ -145,7 +168,7 @@ export function canonicalWorkspacePaths(stateDirectory: string, canonicalSourceD
     stateDirectory: canonicalState,
     rootKey,
     workspaceDirectory,
-    copyDirectory: path.join(workspaceDirectory, 'copy'),
+    copyDirectory: path.join(workspaceDirectory, workspaceName(canonicalSourceDirectory, rootKey)),
     gitDirectory: path.join(workspaceDirectory, 'baseline'),
     metadataPath: path.join(workspaceDirectory, WORKSPACE_META_FILE_NAME),
   };
@@ -172,11 +195,14 @@ export function isOwnedWorkspacePath(
 ): boolean {
   if (!path.isAbsolute(directory)) return false;
   const resolved = path.resolve(directory);
-  if (path.basename(resolved) !== kind) return false;
+  const basename = path.basename(copyIdentity(resolved));
   const workspaceDir = path.dirname(resolved);
   const key = path.basename(workspaceDir);
   if (!ROOT_KEY_RE.test(key)) return false;
   if (expectedSourceDirectory && workspaceKey(expectedSourceDirectory) !== key) return false;
+  if (basename !== kind && (kind !== 'copy' || !WORKSPACE_NAME_RE.test(basename) ||
+    !basename.endsWith(`-${key.slice(0, 16)}`) ||
+    (expectedSourceDirectory && basename !== workspaceName(expectedSourceDirectory, key)))) return false;
   const workspacesParent = path.dirname(workspaceDir);
   if (path.basename(workspacesParent) !== WORKSPACES_DIR_NAME) return false;
   const stateRoot = path.dirname(workspacesParent);
@@ -189,6 +215,31 @@ export function isOwnedWorkspacePath(
       return false;
     }
   });
+}
+
+// Check both paths even when missing; do not let a dangling link masquerade as absence.
+export function workspaceDirectoryPresent(directory: string, stateDirectory: string): boolean {
+  assertNoLinkAncestrySync(directory, stateDirectory);
+  try {
+    if (lstatSync(directory).isDirectory()) return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  throw new BridgeError('UNSAFE_PROJECT_PATH', 'Fixed workspace path is not a directory');
+}
+
+export function assertLegacyWorkspaceMoved(workspace: CanonicalWorkspacePaths): void {
+  if (workspaceDirectoryPresent(legacyWorkspaceCopyPath(workspace.copyDirectory), workspace.stateDirectory)) {
+    throw new BridgeError('TASK_NOT_READY', 'The legacy fixed copy must be moved under its workspace lock before preparation');
+  }
+}
+
+export function movedLegacyWorkspaceCopy(copyDirectory: string, stateDirectory: string, sourceDirectory?: string): string | undefined {
+  const legacy = legacyWorkspaceCopyPath(copyDirectory);
+  if (samePath(legacy, copyDirectory) || !isOwnedWorkspacePath(copyDirectory, 'copy', [stateDirectory], sourceDirectory) ||
+      workspaceDirectoryPresent(legacy, stateDirectory)) return undefined;
+  return legacy;
 }
 
 export function readWorkspaceMetadata(metadataPath: string): WorkspaceMetadata | undefined {

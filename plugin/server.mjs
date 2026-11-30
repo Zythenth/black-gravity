@@ -29631,7 +29631,7 @@ var peerContextSchema = external_exports.object({
 }).strict();
 
 // dist/src/cli-adapter.js
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import { lstatSync as lstatSync6, mkdirSync as mkdirSync5, realpathSync as realpathSync6, unlinkSync, writeFileSync as writeFileSync6 } from "node:fs";
 import { access as access2 } from "node:fs/promises";
 import path17 from "node:path";
@@ -29641,7 +29641,7 @@ import path15 from "node:path";
 import { realpathSync as realpathSync5, statSync as statSync2 } from "node:fs";
 
 // dist/src/agy-projects.js
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { closeSync as closeSync2, constants as constants2, fstatSync as fstatSync2, lstatSync as lstatSync4, mkdirSync as mkdirSync4, openSync as openSync2, opendirSync, readSync as readSync2, readdirSync as readdirSync3, realpathSync as realpathSync3, renameSync as renameSync4, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import path5 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29650,7 +29650,1010 @@ import { fileURLToPath } from "node:url";
 import * as crypto from "node:crypto";
 import { createReadStream } from "node:fs";
 import * as fsp from "node:fs/promises";
-import * as path2 from "node:path";
+import * as path4 from "node:path";
+
+// dist/src/workspace-paths.js
+import { execFile } from "node:child_process";
+import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync3, realpathSync as realpathSync2, renameSync as renameSync3, rmSync as rmSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import os2 from "node:os";
+import path3 from "node:path";
+import { promisify } from "node:util";
+
+// dist/src/state-migration.js
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, fsyncSync, lstatSync as lstatSync2, mkdirSync as mkdirSync2, openSync, readFileSync as readFileSync2, readSync, readdirSync as readdirSync2, renameSync as renameSync2, rmSync as rmSync2, rmdirSync as rmdirSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+var MIGRATION_MARKER = "migrated-from-legacy.json";
+var OWNER_FILE = ".migration-owner.json";
+var STAGING_SUFFIX = ".migrating";
+var ADOPTABLE_ENTRIES = /* @__PURE__ */ new Set(["windows-runtimes"]);
+var ACTIVE_STATUSES = /* @__PURE__ */ new Set(["queued", "starting", "running", "streaming"]);
+var TASK_FILE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.json$/i;
+var MAX_LISTED_SKIPS = 200;
+var Blocked = class extends Error {
+  reason;
+  pendingLeases;
+  constructor(reason, detail, pendingLeases = false) {
+    super(detail);
+    this.reason = reason;
+    this.pendingLeases = pendingLeases;
+  }
+};
+function defaultProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error62) {
+    return error62.code !== "ESRCH";
+  }
+}
+function sleep(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+function kind(target) {
+  try {
+    const stat4 = lstatSync2(target);
+    return !stat4.isSymbolicLink() && stat4.isDirectory() ? "directory" : "other";
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      return "missing";
+    throw error62;
+  }
+}
+function readMigrationMarker(directory) {
+  const file3 = path2.join(directory, MIGRATION_MARKER);
+  try {
+    const stat4 = lstatSync2(file3);
+    if (stat4.isSymbolicLink() || !stat4.isFile() || stat4.size > 1e6)
+      return void 0;
+    const data = JSON.parse(readFileSync2(file3, "utf8"));
+    if (!data || typeof data !== "object" || data.version !== 1 || typeof data.source !== "string" || !path2.isAbsolute(data.source) || typeof data.completedAt !== "string" || typeof data.files !== "number" || typeof data.bytes !== "number" || typeof data.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(data.sha256) || !Array.isArray(data.skipped) || typeof data.skippedTotal !== "number" || data.kept !== void 0 && (!Array.isArray(data.kept) || data.kept.some((name) => typeof name !== "string" || !ADOPTABLE_ENTRIES.has(name))))
+      return void 0;
+    return data;
+  } catch {
+    return void 0;
+  }
+}
+function hasOwnedPrefix(name, role) {
+  return name.startsWith(`black-gravity-${role}-`) || name.startsWith(`agy-mcp-${role}-`);
+}
+function samePath(left, right) {
+  const a = path2.resolve(left), b = path2.resolve(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+function isLockName(name) {
+  return name.endsWith(".lock") || name.endsWith(".lock.recovery");
+}
+function ownerText(file3) {
+  try {
+    const stat4 = lstatSync2(file3);
+    if (stat4.isSymbolicLink() || !stat4.isFile() || stat4.size < 1 || stat4.size > 4096)
+      return void 0;
+    return readFileSync2(file3, "utf8");
+  } catch {
+    return void 0;
+  }
+}
+function ownerPid(text) {
+  if (text === void 0)
+    return void 0;
+  try {
+    const data = JSON.parse(text);
+    return data && typeof data === "object" && typeof data.pid === "number" && Number.isSafeInteger(data.pid) && data.pid > 0 ? data.pid : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function lockOwner(file3) {
+  return ownerPid(ownerText(file3));
+}
+function entries(directory) {
+  try {
+    return readdirSync2(directory).sort();
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      return [];
+    throw error62;
+  }
+}
+function lockDirectories(legacy) {
+  return [legacy, path2.join(legacy, "project-memory"), path2.join(legacy, "windows-runtimes")].filter((directory) => kind(directory) === "directory");
+}
+function assertLegacyIdle(legacy, alive) {
+  for (const directory of lockDirectories(legacy)) {
+    for (const name of entries(directory)) {
+      if (!isLockName(name))
+        continue;
+      const file3 = path2.join(directory, name);
+      if (kind(file3) === "missing")
+        continue;
+      const pid = lockOwner(file3);
+      if (pid === void 0)
+        throw new Blocked("legacy-state-busy", "Lock " + file3 + " has no verifiable owner");
+      if (alive(pid))
+        throw new Blocked("legacy-state-busy", "Lock " + file3 + " is held by live process " + pid);
+    }
+  }
+  const leases = path2.join(legacy, "windows-lpac-leases");
+  if (kind(leases) === "directory") {
+    const pending = entries(leases).filter((name) => name.endsWith(".json"));
+    if (pending.length > 0)
+      throw new Blocked("legacy-state-busy", "Windows execution lease " + path2.join(leases, pending[0]) + " is active or awaits recovery", true);
+  }
+  for (const name of entries(legacy)) {
+    if (!TASK_FILE.test(name))
+      continue;
+    let snapshot;
+    try {
+      snapshot = JSON.parse(readFileSync2(path2.join(legacy, name), "utf8"));
+    } catch {
+      continue;
+    }
+    const pid = snapshot?.ownerPid, status2 = snapshot?.record?.status;
+    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && typeof status2 === "string" && ACTIVE_STATUSES.has(status2) && alive(pid)) {
+      throw new Blocked("legacy-state-busy", "Task " + name.slice(0, -5) + " is still owned by live process " + pid + " of a previous server");
+    }
+  }
+}
+function digestFile(file3) {
+  const descriptor = openSync(file3, constants.O_RDONLY);
+  try {
+    const stat4 = fstatSync(descriptor);
+    if (!stat4.isFile())
+      throw new Blocked("legacy-state-migration-failed", "Not a regular file: " + file3);
+    const hash3 = createHash2("sha256"), buffer = Buffer.allocUnsafe(1024 * 1024);
+    let size = 0;
+    for (; ; ) {
+      const read = readSync(descriptor, buffer, 0, buffer.length, null);
+      if (read === 0)
+        break;
+      hash3.update(buffer.subarray(0, read));
+      size += read;
+    }
+    return { sha256: hash3.digest("hex"), size, mtimeMs: stat4.mtimeMs, mode: stat4.mode, atime: stat4.atime, mtime: stat4.mtime };
+  } finally {
+    closeSync(descriptor);
+  }
+}
+function skip(totals, relative2, reason) {
+  totals.skippedTotal++;
+  if (totals.skipped.length < MAX_LISTED_SKIPS)
+    totals.skipped.push({ path: relative2, reason });
+}
+function present(read, file3) {
+  try {
+    return read();
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      throw new Blocked("legacy-state-busy", "Entry " + file3 + " disappeared while it was being copied");
+    throw error62;
+  }
+}
+function flushFile(file3) {
+  let descriptor;
+  try {
+    descriptor = openSync(file3, process.platform === "win32" ? "r+" : "r");
+  } catch (error62) {
+    const code = error62.code;
+    if (process.platform === "win32" && (code === "EPERM" || code === "EACCES"))
+      return;
+    throw error62;
+  }
+  try {
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+}
+function sameEntry(file3, before, directory) {
+  let now;
+  try {
+    now = lstatSync2(file3, { bigint: true });
+  } catch {
+    return false;
+  }
+  return !now.isSymbolicLink() && (directory ? now.isDirectory() : now.isFile()) && now.dev === before.dev && now.ino === before.ino;
+}
+function copyTree(source, destination, relative2, excluded, totals, onFileCopied) {
+  const inLockDirectory = relative2 === "" || relative2 === "project-memory" || relative2 === "windows-runtimes";
+  for (const name of entries(source)) {
+    const child = relative2 === "" ? name : relative2 + "/" + name;
+    const from = path2.join(source, name), to = destination === void 0 ? void 0 : path2.join(destination, name);
+    if (excluded.has(child)) {
+      skip(totals, child, "kept-from-new-root");
+      continue;
+    }
+    if (relative2 === "" && (name === MIGRATION_MARKER || name === OWNER_FILE)) {
+      skip(totals, child, "reserved-name");
+      continue;
+    }
+    const stat4 = present(() => lstatSync2(from, { bigint: true }), from);
+    if (stat4.isSymbolicLink()) {
+      skip(totals, child, "link");
+      continue;
+    }
+    if (stat4.isDirectory()) {
+      if (to !== void 0)
+        mkdirSync2(to, { mode: 448 });
+      copyTree(from, to, child, excluded, totals, onFileCopied);
+      if (!sameEntry(from, stat4, true))
+        throw new Blocked("legacy-state-busy", "Directory " + from + " was replaced while it was being copied");
+      if (to !== void 0 && process.platform !== "win32")
+        chmodSync(to, Number(stat4.mode) & 511);
+      continue;
+    }
+    if (!stat4.isFile()) {
+      skip(totals, child, "not-a-regular-file");
+      continue;
+    }
+    if (inLockDirectory && isLockName(name)) {
+      skip(totals, child, "lock");
+      continue;
+    }
+    if ((inLockDirectory || relative2 === "windows-lpac-leases" || relative2.startsWith("project-memory/")) && name.endsWith(".tmp")) {
+      skip(totals, child, "temporary");
+      continue;
+    }
+    const before = present(() => digestFile(from), from);
+    if (to !== void 0) {
+      present(() => copyFileSync(from, to, constants.COPYFILE_EXCL), from);
+      flushFile(to);
+      const copied = digestFile(to), after = present(() => digestFile(from), from);
+      if (before.sha256 !== copied.sha256 || before.sha256 !== after.sha256 || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+        throw new Blocked("legacy-state-busy", "File " + from + " changed while it was being copied");
+      }
+      if (process.platform !== "win32")
+        chmodSync(to, before.mode & 511);
+      utimesSync(to, before.atime, before.mtime);
+    }
+    if (!sameEntry(from, stat4, false))
+      throw new Blocked("legacy-state-busy", "File " + from + " was replaced while it was being copied");
+    totals.files++;
+    totals.bytes += before.size;
+    totals.digest.update(child + "\0" + before.sha256 + "\n");
+    if (to !== void 0)
+      onFileCopied?.(child);
+  }
+}
+function newTotals() {
+  return { files: 0, bytes: 0, digest: createHash2("sha256"), skipped: [], skippedTotal: 0 };
+}
+function treeMatches(root, excluded, files, sha256) {
+  const totals = newTotals();
+  copyTree(root, void 0, "", excluded, totals);
+  return totals.files === files && totals.digest.digest("hex") === sha256;
+}
+function assertSameRoot(legacy, root) {
+  if (!sameEntry(legacy, root, true))
+    throw new Blocked("legacy-state-busy", "The previous state root " + legacy + " was replaced while it was being copied");
+}
+function removeTree(directory) {
+  rmSync2(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+function withStagingGate(staging, action) {
+  const gate = staging + ".takeover";
+  for (const deadline = Date.now() + 5e3; ; ) {
+    try {
+      writeFileSync2(gate, JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 384 });
+      break;
+    } catch (error62) {
+      if (error62.code !== "EEXIST")
+        throw error62;
+      if (Date.now() >= deadline) {
+        throw new Blocked("legacy-state-busy", "Another server holds " + gate + ". If no server is starting, remove that file and restart");
+      }
+      sleep(50);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    rmSync2(gate, { force: true });
+  }
+}
+function discardStaging(staging, observedOwner) {
+  const stale = staging + ".stale-" + randomUUID2();
+  const moved = withStagingGate(staging, () => {
+    if (kind(staging) === "missing" || ownerText(path2.join(staging, OWNER_FILE)) !== observedOwner)
+      return false;
+    renameSync2(staging, stale);
+    return true;
+  });
+  if (moved)
+    removeTree(stale);
+}
+function publish(staging, target, marker, owner, identity) {
+  return withStagingGate(staging, () => {
+    if (!sameEntry(staging, identity, true) || ownerText(path2.join(staging, OWNER_FILE)) !== owner)
+      return void 0;
+    return publishStaged(staging, target, marker);
+  });
+}
+function publishStaged(staging, target, marker) {
+  rmSync2(path2.join(staging, OWNER_FILE), { force: true });
+  if (kind(target) === "directory") {
+    for (const name of entries(target)) {
+      if (!ADOPTABLE_ENTRIES.has(name))
+        throw new Blocked("legacy-state-conflict", "The new state root " + target + " gained " + name + " during the migration");
+      if (kind(path2.join(staging, name)) === "missing")
+        renameSync2(path2.join(target, name), path2.join(staging, name));
+      else
+        throw new Blocked("legacy-state-conflict", "Both the staged copy and " + target + " hold " + name);
+    }
+    rmdirSync2(target);
+  }
+  try {
+    renameSync2(staging, target);
+  } catch (error62) {
+    const published = readMigrationMarker(target);
+    if (published)
+      return { status: "already-migrated", marker: published };
+    throw error62;
+  }
+  return { status: "migrated", marker };
+}
+function returnAdopted(staging, target, staged, owner, identity) {
+  if (!staged.kept?.length)
+    return;
+  withStagingGate(staging, () => {
+    if (!sameEntry(staging, identity, true) || ownerText(path2.join(staging, OWNER_FILE)) !== owner)
+      return;
+    for (const name of staged.kept) {
+      if (kind(path2.join(staging, name)) !== "directory" || kind(path2.join(target, name)) !== "missing")
+        continue;
+      mkdirSync2(target, { recursive: true, mode: 448 });
+      renameSync2(path2.join(staging, name), path2.join(target, name));
+    }
+  });
+}
+function waitForPeer(target, staging, waitMs) {
+  for (const deadline = Date.now() + waitMs; ; ) {
+    const marker = readMigrationMarker(target);
+    if (marker)
+      return marker;
+    if (kind(staging) === "missing")
+      return "gone";
+    if (Date.now() >= deadline)
+      return "still-there";
+    sleep(100);
+  }
+}
+function migrate(options) {
+  const { legacy, target } = options;
+  const alive = options.isProcessAlive ?? defaultProcessAlive, waitMs = options.waitMs ?? 3e4;
+  const staging = target + STAGING_SUFFIX;
+  const targetKind = kind(target);
+  if (targetKind === "other")
+    return { status: "not-needed" };
+  if (targetKind === "directory") {
+    const marker = readMigrationMarker(target);
+    if (marker)
+      return { status: "already-migrated", marker };
+  }
+  const legacyKind = kind(legacy);
+  if (legacyKind === "missing")
+    return { status: "not-needed" };
+  if (legacyKind === "other")
+    throw new Blocked("legacy-state-migration-failed", "The previous state root " + legacy + " is not a real directory");
+  const legacyRoot = lstatSync2(legacy, { bigint: true });
+  if (entries(legacy).length === 0)
+    return { status: "not-needed" };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const published = attempt > 0 ? readMigrationMarker(target) : void 0;
+    if (published)
+      return { status: "already-migrated", marker: published };
+    const kept = kind(target) === "directory" ? entries(target) : [];
+    const foreign = kept.find((name) => !ADOPTABLE_ENTRIES.has(name));
+    if (foreign !== void 0) {
+      throw new Blocked("legacy-state-conflict", "Both " + legacy + " and " + target + " hold state (" + foreign + ") and " + target + " was not produced by a migration");
+    }
+    const excluded = new Set(kept);
+    const token = randomUUID2(), ownRecord = JSON.stringify({ pid: process.pid, token });
+    const created = withStagingGate(staging, () => {
+      try {
+        mkdirSync2(staging, { mode: 448 });
+      } catch (error62) {
+        if (error62.code === "EEXIST")
+          return false;
+        throw error62;
+      }
+      writeFileSync2(path2.join(staging, OWNER_FILE), ownRecord, { flag: "wx", mode: 384, flush: true });
+      return true;
+    });
+    if (!created) {
+      if (kind(staging) !== "directory")
+        throw new Blocked("legacy-state-migration-failed", "The staging path " + staging + " is not a real directory");
+      const identity = lstatSync2(staging, { bigint: true });
+      const observed = ownerText(path2.join(staging, OWNER_FILE)), owner = ownerPid(observed);
+      const staged = readMigrationMarker(staging);
+      if (staged && samePath(staged.source, legacy)) {
+        const adopted = /* @__PURE__ */ new Set([...kept, ...staged.kept ?? []]);
+        assertLegacyIdle(legacy, alive);
+        const intact = treeMatches(staging, adopted, staged.files, staged.sha256) && treeMatches(legacy, adopted, staged.files, staged.sha256);
+        assertSameRoot(legacy, legacyRoot);
+        if (intact) {
+          options.onStagedValidated?.();
+          const outcome = publish(staging, target, staged, observed, identity);
+          if (outcome)
+            return outcome;
+          continue;
+        }
+        returnAdopted(staging, target, staged, observed, identity);
+      } else if (owner === void 0 || owner !== process.pid && alive(owner)) {
+        const peer = waitForPeer(target, staging, waitMs);
+        if (typeof peer === "object")
+          return { status: "already-migrated", marker: peer };
+        if (peer === "gone")
+          continue;
+        if (owner !== void 0 && alive(owner))
+          throw new Blocked("legacy-state-busy", "Process " + owner + " is still migrating into " + staging);
+      }
+      options.onStagingObserved?.();
+      discardStaging(staging, observed);
+      continue;
+    }
+    try {
+      assertLegacyIdle(legacy, alive);
+      const totals = newTotals();
+      copyTree(legacy, staging, "", excluded, totals, options.onFileCopied);
+      const sha256 = totals.digest.digest("hex");
+      assertLegacyIdle(legacy, alive);
+      if (!treeMatches(legacy, excluded, totals.files, sha256)) {
+        throw new Blocked("legacy-state-busy", "The previous state root " + legacy + " changed while it was being copied");
+      }
+      assertSameRoot(legacy, legacyRoot);
+      const marker = {
+        version: 1,
+        source: path2.resolve(legacy),
+        completedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        files: totals.files,
+        bytes: totals.bytes,
+        sha256,
+        skipped: totals.skipped,
+        skippedTotal: totals.skippedTotal,
+        ...kept.length > 0 ? { kept } : {}
+      };
+      const temporary = path2.join(staging, MIGRATION_MARKER + "." + token + ".tmp");
+      writeFileSync2(temporary, JSON.stringify(marker), { flag: "wx", mode: 384, flush: true });
+      renameSync2(temporary, path2.join(staging, MIGRATION_MARKER));
+      const outcome = publish(staging, target, marker, ownRecord, lstatSync2(staging, { bigint: true }));
+      if (!outcome)
+        throw new Blocked("legacy-state-busy", "The staging root " + staging + " was taken over by another server");
+      return outcome;
+    } catch (error62) {
+      if (!readMigrationMarker(staging)) {
+        try {
+          discardStaging(staging, ownRecord);
+        } catch {
+        }
+      }
+      throw error62;
+    }
+  }
+  throw new Blocked("legacy-state-busy", "Another server keeps restarting the migration into " + staging);
+}
+function migrateLegacyState(options) {
+  try {
+    return migrate(options);
+  } catch (error62) {
+    const published = readMigrationMarker(options.target);
+    if (published)
+      return { status: "already-migrated", marker: published };
+    if (error62 instanceof Blocked)
+      return { status: "blocked", reason: error62.reason, detail: error62.message, ...error62.pendingLeases ? { pendingLeases: true } : {} };
+    return { status: "blocked", reason: "legacy-state-migration-failed", detail: error62 instanceof Error ? error62.message : String(error62) };
+  }
+}
+function protectSource(config2, marker) {
+  if (!marker)
+    return config2;
+  let present2 = false;
+  try {
+    present2 = kind(marker.source) === "directory";
+  } catch {
+  }
+  if (!present2 || config2.forbiddenDirectories.some((entry2) => samePath(entry2, marker.source)))
+    return config2;
+  return { ...config2, forbiddenDirectories: [...config2.forbiddenDirectories, marker.source] };
+}
+function resolveDefaultState(config2, env, options) {
+  const home = options.home ?? os.homedir();
+  if (config2.stateDirectoryInvalid)
+    return { config: config2, lines: [] };
+  if (env.BRIDGE_STATE_DIRECTORY || !samePath(config2.stateDirectory, defaultStateDirectory(home))) {
+    return { config: protectSource(config2, readMigrationMarker(config2.stateDirectory)), lines: [] };
+  }
+  const legacy = legacyStateDirectory(home);
+  const outcome = migrateLegacyState({ legacy, target: config2.stateDirectory, isProcessAlive: options.isProcessAlive, waitMs: options.waitMs });
+  if (outcome.status === "not-needed")
+    return { config: config2, lines: [] };
+  if (outcome.status === "blocked") {
+    return {
+      config: { ...config2, stateDirectoryInvalid: true, configurationIssues: [{ variable: "BRIDGE_STATE_DIRECTORY", reason: outcome.reason }, ...config2.configurationIssues] },
+      lines: ["The previous state root " + legacy + " was not migrated to " + config2.stateDirectory + " (" + outcome.reason + "): " + outcome.detail + ". No state was copied. Resolve the cause and restart, or set BRIDGE_STATE_DIRECTORY to choose a root explicitly."],
+      legacy: outcome.pendingLeases ? legacy : void 0
+    };
+  }
+  const lines = outcome.status === "migrated" ? ["Migrated " + outcome.marker.files + " state files from " + legacy + " to " + config2.stateDirectory + ". The previous root was kept."] : [];
+  return { config: protectSource(config2, outcome.marker), lines };
+}
+function migrateDefaultState(config2, env, options = {}) {
+  const resolved = resolveDefaultState(config2, env, options);
+  for (const line of resolved.lines)
+    options.report?.(line);
+  return resolved.config;
+}
+async function migrateDefaultStateSettling(config2, env, settle2, options = {}) {
+  const first = resolveDefaultState(config2, env, options);
+  if (first.legacy === void 0) {
+    for (const line of first.lines)
+      options.report?.(line);
+    return first.config;
+  }
+  try {
+    await settle2(first.legacy);
+  } catch (error62) {
+    for (const line of first.lines)
+      options.report?.(line);
+    options.report?.("Unfinished executions of the previous root could not be settled: " + (error62 instanceof Error ? error62.message : String(error62)));
+    return first.config;
+  }
+  return migrateDefaultState(config2, env, options);
+}
+
+// dist/src/workspace-paths.js
+var execFileAsync = promisify(execFile);
+var WORKSPACES_DIR_NAME = "workspaces";
+var TASK_ARCHIVES_DIR_NAME = "task-archives";
+var WORKSPACE_META_FILE_NAME = "workspace.json";
+var ROOT_KEY_RE = /^[a-f0-9]{32}$/;
+var WORKSPACE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,47}-[a-f0-9]{16}$/;
+var SHA256_RE = /^[a-f0-9]{64}$/;
+var NAMED_CAPABILITY_SID_RE = /^S-1-15-3-1024(?:-\d+){8}$/;
+var windowsLpacStateSchema = external_exports.object({
+  version: external_exports.literal(1),
+  initializedAt: external_exports.string().datetime(),
+  dev: external_exports.string().min(1),
+  ino: external_exports.string().min(1),
+  birthtimeNs: external_exports.string().min(1),
+  daclSha256: external_exports.string().regex(SHA256_RE),
+  capabilityNonce: external_exports.string().uuid().optional(),
+  readCapabilitySid: external_exports.string().regex(NAMED_CAPABILITY_SID_RE).optional(),
+  modifyCapabilitySid: external_exports.string().regex(NAMED_CAPABILITY_SID_RE).optional(),
+  volume: external_exports.number().int().nonnegative().optional(),
+  fileIndexHigh: external_exports.number().int().nonnegative().optional(),
+  fileIndexLow: external_exports.number().int().nonnegative().optional(),
+  nativeDaclSha256: external_exports.string().regex(SHA256_RE).optional()
+}).strict();
+var workspaceMetadataSchema = external_exports.object({
+  version: external_exports.literal(1),
+  sourceDirectory: external_exports.string().min(1),
+  rootKey: external_exports.string().regex(ROOT_KEY_RE),
+  currentTaskId: external_exports.string().uuid().optional(),
+  currentLineageId: external_exports.string().uuid().optional(),
+  fencedAt: external_exports.string().datetime().optional(),
+  fencedReason: external_exports.enum(["prepare", "restore"]).optional(),
+  updatedAt: external_exports.string().datetime(),
+  lastPreparedDurationMs: external_exports.number().nonnegative().optional(),
+  windowsLpac: windowsLpacStateSchema.optional()
+}).strict();
+var defaultIcaclsRunner = async (args) => {
+  const icacls = path3.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const result = await execFileAsync(icacls, args, { windowsHide: true, timeout: 1e4, maxBuffer: 65536 });
+  return { stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
+};
+function copyIdentity(directory, platform = process.platform) {
+  if (platform === "win32") {
+    const backslash = directory.replaceAll("/", "\\");
+    const stripped = backslash.replace(/^(?:\\\\[?.]|\\\?\?)\\UNC\\/i, "\\\\").replace(/^(?:\\\\[?.]|\\\?\?)\\(?=[A-Za-z]:)/, "");
+    return path3.win32.resolve(stripped).toLowerCase();
+  }
+  return path3.posix.resolve(directory);
+}
+function workspaceKey(canonicalSourceDirectory, platform = process.platform) {
+  return createHash3("sha256").update(copyIdentity(canonicalSourceDirectory, platform)).digest("hex").slice(0, 32);
+}
+function workspaceName(source, key) {
+  const basename2 = path3.basename(source).replace(/[^A-Za-z0-9-]+/g, "-").toLowerCase().slice(0, 48).replace(/^-+|-+$/g, "");
+  return `${basename2 || "repository"}-${key.slice(0, 16)}`;
+}
+function legacyWorkspaceCopyPath(copyDirectory) {
+  return path3.join(path3.dirname(copyDirectory), "copy");
+}
+function workspaceCopyLockPath(directory, platform = process.platform) {
+  const paths2 = platform === "win32" ? path3.win32 : path3.posix;
+  const copy = copyIdentity(directory, platform);
+  const parent = paths2.dirname(copy);
+  const key = paths2.basename(parent);
+  const name = paths2.basename(copy);
+  return paths2.basename(paths2.dirname(parent)) === WORKSPACES_DIR_NAME && ROOT_KEY_RE.test(key) && WORKSPACE_NAME_RE.test(name) && name.endsWith(`-${key.slice(0, 16)}`) ? paths2.join(parent, "copy") : copy;
+}
+function assertNoLinkAncestrySync(targetPath, stopAt) {
+  const resolved = path3.resolve(targetPath);
+  const stop = stopAt ? path3.resolve(stopAt) : void 0;
+  let current = resolved;
+  for (; ; ) {
+    try {
+      const stat4 = lstatSync3(current);
+      if (stat4.isSymbolicLink()) {
+        throw new BridgeError("UNSAFE_PROJECT_PATH", "Refusing symbolic link in private workspace path");
+      }
+    } catch (error62) {
+      if (error62.code !== "ENOENT")
+        throw error62;
+    }
+    if (stop && samePath(current, stop))
+      break;
+    const parent = path3.dirname(current);
+    if (parent === current)
+      break;
+    current = parent;
+  }
+}
+async function assertNoLinkAncestryAsync(targetPath, stopAt) {
+  const resolved = path3.resolve(targetPath);
+  const stop = stopAt ? path3.resolve(stopAt) : void 0;
+  let current = resolved;
+  for (; ; ) {
+    try {
+      const stat4 = await lstat(current);
+      if (stat4.isSymbolicLink()) {
+        throw new BridgeError("UNSAFE_PROJECT_PATH", "Refusing symbolic link in private workspace path");
+      }
+    } catch (error62) {
+      if (error62.code !== "ENOENT")
+        throw error62;
+    }
+    if (stop && samePath(current, stop))
+      break;
+    const parent = path3.dirname(current);
+    if (parent === current)
+      break;
+    current = parent;
+  }
+}
+function canonicalWorkspacePaths(stateDirectory, canonicalSourceDirectory) {
+  if (!path3.isAbsolute(stateDirectory) || !path3.isAbsolute(canonicalSourceDirectory)) {
+    throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace and state directories must be absolute paths");
+  }
+  const canonicalState = realpathSync2.native(stateDirectory);
+  const rootKey = workspaceKey(canonicalSourceDirectory);
+  const workspaceDirectory = path3.join(canonicalState, WORKSPACES_DIR_NAME, rootKey);
+  return {
+    stateDirectory: canonicalState,
+    rootKey,
+    workspaceDirectory,
+    copyDirectory: path3.join(workspaceDirectory, workspaceName(canonicalSourceDirectory, rootKey)),
+    gitDirectory: path3.join(workspaceDirectory, "baseline"),
+    metadataPath: path3.join(workspaceDirectory, WORKSPACE_META_FILE_NAME)
+  };
+}
+function isLegacyTempCopyPath(directory, kind2) {
+  if (!path3.isAbsolute(directory))
+    return false;
+  const dirParent = path3.dirname(directory);
+  const base = path3.basename(directory);
+  if (!hasOwnedPrefix(base, kind2))
+    return false;
+  if (path3.relative(os2.tmpdir(), dirParent) === "")
+    return true;
+  try {
+    return path3.relative(realpathSync2.native(os2.tmpdir()), realpathSync2.native(dirParent)) === "";
+  } catch {
+    return false;
+  }
+}
+function isOwnedWorkspacePath(directory, kind2, stateDirectories, expectedSourceDirectory) {
+  if (!path3.isAbsolute(directory))
+    return false;
+  const resolved = path3.resolve(directory);
+  const basename2 = path3.basename(copyIdentity(resolved));
+  const workspaceDir = path3.dirname(resolved);
+  const key = path3.basename(workspaceDir);
+  if (!ROOT_KEY_RE.test(key))
+    return false;
+  if (expectedSourceDirectory && workspaceKey(expectedSourceDirectory) !== key)
+    return false;
+  if (basename2 !== kind2 && (kind2 !== "copy" || !WORKSPACE_NAME_RE.test(basename2) || !basename2.endsWith(`-${key.slice(0, 16)}`) || expectedSourceDirectory && basename2 !== workspaceName(expectedSourceDirectory, key)))
+    return false;
+  const workspacesParent = path3.dirname(workspaceDir);
+  if (path3.basename(workspacesParent) !== WORKSPACES_DIR_NAME)
+    return false;
+  const stateRoot = path3.dirname(workspacesParent);
+  return stateDirectories.some((candidate) => {
+    if (!candidate || !path3.isAbsolute(candidate))
+      return false;
+    if (samePath(stateRoot, candidate))
+      return true;
+    try {
+      return samePath(realpathSync2.native(stateRoot), realpathSync2.native(candidate));
+    } catch {
+      return false;
+    }
+  });
+}
+function workspaceDirectoryPresent(directory, stateDirectory) {
+  assertNoLinkAncestrySync(directory, stateDirectory);
+  try {
+    if (lstatSync3(directory).isDirectory())
+      return true;
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      return false;
+    throw error62;
+  }
+  throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace path is not a directory");
+}
+function assertLegacyWorkspaceMoved(workspace) {
+  if (workspaceDirectoryPresent(legacyWorkspaceCopyPath(workspace.copyDirectory), workspace.stateDirectory)) {
+    throw new BridgeError("TASK_NOT_READY", "The legacy fixed copy must be moved under its workspace lock before preparation");
+  }
+}
+function movedLegacyWorkspaceCopy(copyDirectory, stateDirectory, sourceDirectory) {
+  const legacy = legacyWorkspaceCopyPath(copyDirectory);
+  if (samePath(legacy, copyDirectory) || !isOwnedWorkspacePath(copyDirectory, "copy", [stateDirectory], sourceDirectory) || workspaceDirectoryPresent(legacy, stateDirectory))
+    return void 0;
+  return legacy;
+}
+function readWorkspaceMetadata(metadataPath) {
+  let info;
+  try {
+    info = lstatSync3(metadataPath);
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      return void 0;
+    throw new BridgeError("INVALID_STATE", "Unreadable workspace metadata");
+  }
+  if (!info.isFile() || info.isSymbolicLink() || info.size > 1e6) {
+    throw new BridgeError("INVALID_STATE", "Unsafe workspace metadata file");
+  }
+  try {
+    return workspaceMetadataSchema.parse(JSON.parse(readFileSync3(metadataPath, "utf8")));
+  } catch {
+    throw new BridgeError("INVALID_STATE", "Corrupted workspace metadata");
+  }
+}
+function writeWorkspaceMetadata(metadataPath, metadata) {
+  const validated = workspaceMetadataSchema.parse(metadata);
+  const dir = path3.dirname(metadataPath);
+  mkdirSync3(dir, { recursive: true, mode: 448 });
+  assertNoLinkAncestrySync(metadataPath, dir);
+  const temp = `${metadataPath}.${randomUUID3()}.tmp`;
+  try {
+    writeFileSync3(temp, JSON.stringify(validated) + "\n", { flag: "wx", mode: 384, flush: true });
+    renameSync3(temp, metadataPath);
+  } finally {
+    rmSync3(temp, { force: true });
+  }
+}
+function invalidateWorkspaceOccupant(workspace, sourceDirectory, reason) {
+  const existing = readWorkspaceMetadata(workspace.metadataPath);
+  if (!existing && !existsSync2(workspace.copyDirectory) && !existsSync2(workspace.gitDirectory)) {
+    return;
+  }
+  writeWorkspaceMetadata(workspace.metadataPath, {
+    version: 1,
+    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
+    rootKey: workspace.rootKey,
+    fencedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    fencedReason: reason,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
+    ...existing?.windowsLpac ? { windowsLpac: existing.windowsLpac } : {}
+  });
+}
+function normalizeIcaclsDacl(stdout, folderPath) {
+  const escaped = folderPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixRe = new RegExp(`^${escaped}\\s*`, "i");
+  const lines = stdout.split(/\r?\n/).map((line) => line.replace(prefixRe, "").trim()).filter((line) => line.length > 0 && !/^Successfully processed \d+ files/i.test(line));
+  const hasLingeringAppContainer = lines.some((line) => /S-1-15-2-\d/i.test(line) || /APPLICATION PACKAGE AUTHORITY\\(?:black-gravity\.test\.|agy\.test\.|ALL APPLICATION PACKAGES|ALL RESTRICTED APPLICATION PACKAGES)/i.test(line));
+  const canonical = lines.map((line) => line.toLowerCase()).sort().join("\n");
+  return {
+    digest: createHash3("sha256").update(canonical, "utf8").digest("hex"),
+    hasLingeringAppContainer
+  };
+}
+async function recordNativeWorkspaceLpacPin(workspace, sourceDirectory, pin, options) {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "Native Windows LPAC workspace pinning is only available on Windows");
+  }
+  const runner = options?.runIcacls ?? defaultIcaclsRunner;
+  await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
+  const stat4 = await lstat(workspace.copyDirectory, { bigint: true });
+  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
+    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
+  }
+  const existing = readWorkspaceMetadata(workspace.metadataPath);
+  const { stdout } = await runner([workspace.copyDirectory]);
+  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, workspace.copyDirectory);
+  if (hasLingeringAppContainer) {
+    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering or generic AppContainer ACEs");
+  }
+  const state = windowsLpacStateSchema.parse({
+    version: 1,
+    initializedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    dev: stat4.dev.toString(),
+    ino: stat4.ino.toString(),
+    birthtimeNs: stat4.birthtimeNs.toString(),
+    daclSha256: digest,
+    capabilityNonce: pin.capabilityNonce,
+    readCapabilitySid: pin.readCapabilitySid,
+    modifyCapabilitySid: pin.modifyCapabilitySid,
+    volume: pin.volume,
+    fileIndexHigh: pin.fileIndexHigh,
+    fileIndexLow: pin.fileIndexLow,
+    nativeDaclSha256: pin.nativeDaclSha256
+  });
+  writeWorkspaceMetadata(workspace.metadataPath, {
+    version: 1,
+    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
+    rootKey: workspace.rootKey,
+    ...existing?.currentTaskId ? { currentTaskId: existing.currentTaskId } : {},
+    ...existing?.currentLineageId ? { currentLineageId: existing.currentLineageId } : {},
+    ...existing?.fencedAt && existing?.fencedReason ? { fencedAt: existing.fencedAt, fencedReason: existing.fencedReason } : {},
+    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    windowsLpac: state
+  });
+  return state;
+}
+async function ensureFixedWorkspaceLpacPermissions(workspace, sourceDirectory, options) {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32")
+    return void 0;
+  const runner = options?.runIcacls ?? defaultIcaclsRunner;
+  await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
+  const stat4 = await lstat(workspace.copyDirectory, { bigint: true });
+  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
+    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
+  }
+  const existing = readWorkspaceMetadata(workspace.metadataPath);
+  const { stdout } = await runner([workspace.copyDirectory]);
+  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, workspace.copyDirectory);
+  if (hasLingeringAppContainer) {
+    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering AppContainer ACEs; recover before reuse");
+  }
+  const dev = stat4.dev.toString();
+  const ino = stat4.ino.toString();
+  const birthtimeNs = stat4.birthtimeNs.toString();
+  if (existing?.windowsLpac) {
+    const saved = existing.windowsLpac;
+    if (saved.dev !== dev || saved.ino !== ino || saved.birthtimeNs !== birthtimeNs) {
+      throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder identity changed since LPAC permission baseline was recorded");
+    }
+    if (saved.daclSha256 !== digest) {
+      throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder DACL changed since LPAC permission baseline was recorded");
+    }
+    return saved;
+  }
+  const state = {
+    version: 1,
+    initializedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    dev,
+    ino,
+    birthtimeNs,
+    daclSha256: digest
+  };
+  writeWorkspaceMetadata(workspace.metadataPath, {
+    version: 1,
+    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
+    rootKey: workspace.rootKey,
+    ...existing?.currentTaskId ? { currentTaskId: existing.currentTaskId } : {},
+    ...existing?.currentLineageId ? { currentLineageId: existing.currentLineageId } : {},
+    ...existing?.fencedAt && existing?.fencedReason ? { fencedAt: existing.fencedAt, fencedReason: existing.fencedReason } : {},
+    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    windowsLpac: state
+  });
+  return state;
+}
+async function verifyFixedWorkspaceLpacPermissions(copyDirectory, stateDirectory, options) {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32")
+    return;
+  const canonicalState = await realpath(stateDirectory);
+  if (!isOwnedWorkspacePath(copyDirectory, "copy", [canonicalState]))
+    return;
+  const workspaceDir = path3.dirname(path3.resolve(copyDirectory));
+  const metadataPath = path3.join(workspaceDir, WORKSPACE_META_FILE_NAME);
+  const existing = readWorkspaceMetadata(metadataPath);
+  if (!existing?.windowsLpac) {
+    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has no verified LPAC permission baseline");
+  }
+  const runner = options?.runIcacls ?? defaultIcaclsRunner;
+  await assertNoLinkAncestryAsync(copyDirectory, canonicalState);
+  const stat4 = await lstat(copyDirectory, { bigint: true });
+  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
+    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
+  }
+  const { stdout } = await runner([copyDirectory]);
+  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, copyDirectory);
+  if (hasLingeringAppContainer) {
+    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering AppContainer ACEs");
+  }
+  if (existing.windowsLpac.dev !== stat4.dev.toString() || existing.windowsLpac.ino !== stat4.ino.toString() || existing.windowsLpac.birthtimeNs !== stat4.birthtimeNs.toString() || existing.windowsLpac.daclSha256 !== digest) {
+    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder identity or DACL no longer matches its verified LPAC baseline");
+  }
+}
+async function emptyDirectoryContents(directory, stopAncestryAt) {
+  await assertNoLinkAncestryAsync(directory, stopAncestryAt);
+  const info = await lstat(directory).catch((error62) => {
+    if (error62.code === "ENOENT")
+      return void 0;
+    throw error62;
+  });
+  if (!info) {
+    await mkdir(directory, { recursive: true, mode: 448 });
+    return;
+  }
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace directory was replaced by a non-directory or link");
+  }
+  const entries2 = await readdir(directory);
+  for (const name of entries2) {
+    const child = path3.join(directory, name);
+    await rm(child, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+  const remaining = await readdir(directory);
+  if (remaining.length > 0) {
+    throw new BridgeError("WORKSPACE_RESET_FAILED", "Stale files remained after cleaning the workspace directory");
+  }
+}
+function computeScopeDigest(entries2) {
+  const hash3 = createHash3("sha256");
+  const keys2 = [...entries2.keys()].sort();
+  for (const key of keys2) {
+    hash3.update(key + "\0" + entries2.get(key) + "\0");
+  }
+  return hash3.digest("hex");
+}
+async function verifyPreparedScopeAgainstOriginal(copyDirectory, expectedOriginalHashes, managedAuxPaths) {
+  const observed = /* @__PURE__ */ new Map();
+  async function walk(dir, prefix) {
+    const entries2 = await readdir(dir, { withFileTypes: true });
+    entries2.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry2 of entries2) {
+      const rel = prefix ? `${prefix}/${entry2.name}` : entry2.name;
+      const full = path3.join(dir, entry2.name);
+      if (entry2.isSymbolicLink()) {
+        throw new BridgeError("UNSAFE_PROJECT_PATH", "Prepared workspace contains a symbolic link: " + rel);
+      }
+      if (entry2.isDirectory()) {
+        await walk(full, rel);
+      } else if (entry2.isFile()) {
+        if (managedAuxPaths.has(rel))
+          continue;
+        const data = await readFile(full);
+        observed.set(rel, createHash3("sha256").update(data).digest("hex"));
+      } else {
+        throw new BridgeError("UNSAFE_PROJECT_PATH", "Prepared workspace contains a non-regular file: " + rel);
+      }
+    }
+  }
+  await walk(copyDirectory, "");
+  if (observed.size !== expectedOriginalHashes.size) {
+    const extra = [...observed.keys()].filter((k) => !expectedOriginalHashes.has(k));
+    const missing = [...expectedOriginalHashes.keys()].filter((k) => !observed.has(k));
+    throw new BridgeError("WORKSPACE_VERIFICATION_FAILED", `Prepared scope differs from original (extra: ${extra.slice(0, 5).join(", ") || "none"}; missing: ${missing.slice(0, 5).join(", ") || "none"})`);
+  }
+  for (const [rel, expectedSha] of expectedOriginalHashes) {
+    if (observed.get(rel) !== expectedSha) {
+      throw new BridgeError("SOURCE_CHANGED", `Prepared file hash mismatch against original: ${rel}`);
+    }
+  }
+  const expectedDigest = computeScopeDigest(expectedOriginalHashes);
+  const observedDigest = computeScopeDigest(observed);
+  if (expectedDigest !== observedDigest) {
+    throw new BridgeError("SOURCE_CHANGED", "Prepared workspace scope digest does not match original source");
+  }
+  return { scopeSha256: observedDigest, verifiedFiles: observed.size };
+}
+
+// dist/src/agent-config.js
 var AGENT_GUARD_PATHS = [
   ".agents/hooks.json",
   ".agents/bridge-guard-hook.mjs"
@@ -29976,14 +30979,14 @@ async function ensureAgentGuard(project, mode) {
   if (project.executionPolicy)
     return;
   const copyDir = project.copyDirectory;
-  const agentsDir = path2.join(copyDir, ".agents");
+  const agentsDir = path4.join(copyDir, ".agents");
   const agentsStat = await lstatIfExists(agentsDir);
   if (agentsStat && (agentsStat.isSymbolicLink() || !agentsStat.isDirectory())) {
     throw new BridgeError("AGENT_CONFIG_IN_COPY", "The CLI was not started: .agents in the isolated copy is not a real directory");
   }
   if (agentsStat) {
     for (const name of NODE_SHADOW_NAMES) {
-      const stat4 = await lstatIfExists(path2.join(agentsDir, name));
+      const stat4 = await lstatIfExists(path4.join(agentsDir, name));
       if (stat4) {
         throw new BridgeError("CONFLICTING_EXECUTION_POLICY", "Project cannot shadow the trusted hook runtime");
       }
@@ -29991,9 +30994,10 @@ async function ensureAgentGuard(project, mode) {
   }
   const canonicalCopy = await fsp.realpath(copyDir);
   const expectedFiles = buildAgentGuardFiles(copyDir, canonicalCopy, mode);
+  const legacyCopy = project.workspaceStateDirectory && movedLegacyWorkspaceCopy(copyDir, project.workspaceStateDirectory, project.sourceDirectory);
   const states = [];
   for (const file3 of expectedFiles) {
-    const fullPath = path2.join(copyDir, ...file3.path.split("/"));
+    const fullPath = path4.join(copyDir, ...file3.path.split("/"));
     const st = await lstatIfExists(fullPath);
     if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) {
       throw new BridgeError("AGENT_CONFIG_IN_COPY", `The CLI was not started: ${file3.path} is not a regular single-link file`);
@@ -30012,11 +31016,26 @@ async function ensureAgentGuard(project, mode) {
     const missing = states.filter((state) => !state.existing).map((state) => state.file.path).join(", ");
     throw new BridgeError("AGENT_CONFIG_IN_COPY", `The CLI was not started: incomplete agent guard files in the isolated copy (${missing})`);
   }
-  for (const { file: file3, fullPath } of states) {
+  let upgrade;
+  for (const state of states) {
+    const { file: file3, fullPath } = state;
     const actual = await fsp.readFile(fullPath);
     const expected = Buffer.from(file3.content, "utf8");
     if (!actual.equals(expected)) {
+      if (legacyCopy && file3.path === AGENT_GUARD_PATHS[1] && actual.equals(Buffer.from(generateGuardHookSource(legacyCopy, legacyCopy, mode), "utf8"))) {
+        upgrade = state;
+        continue;
+      }
       throw new BridgeError("AGENT_CONFIG_IN_COPY", `The CLI was not started: agent guard file was modified: ${file3.path}`);
+    }
+  }
+  if (upgrade) {
+    const temp = `${upgrade.fullPath}.${crypto.randomUUID()}.tmp`;
+    await fsp.writeFile(temp, upgrade.file.content, { flag: "wx", mode: 384, flush: true });
+    try {
+      await fsp.rename(temp, upgrade.fullPath);
+    } finally {
+      await fsp.rm(temp, { force: true });
     }
   }
 }
@@ -30027,6 +31046,7 @@ async function assertNoAgentConfigInCopy(project, mode) {
     throw new BridgeError("AGENT_CONFIG_IN_COPY", "The CLI was not started: copy directory is missing or unsafe");
   }
   const allowedFiles = /* @__PURE__ */ new Map();
+  let legacyGuardSha;
   if (project.executionPolicy) {
     for (const file3 of project.executionPolicy.files) {
       allowedFiles.set(file3.path, file3.sha256.toLowerCase());
@@ -30036,6 +31056,9 @@ async function assertNoAgentConfigInCopy(project, mode) {
     for (const file3 of buildAgentGuardFiles(copyDir, canonicalCopy, mode)) {
       allowedFiles.set(file3.path, sha256String(file3.content));
     }
+    const legacyCopy = project.workspaceStateDirectory && movedLegacyWorkspaceCopy(copyDir, project.workspaceStateDirectory, project.sourceDirectory);
+    if (legacyCopy)
+      legacyGuardSha = sha256String(generateGuardHookSource(legacyCopy, legacyCopy, mode));
   }
   for (const skill of project.providedSkills ?? []) {
     for (const file3 of skill.files) {
@@ -30055,7 +31078,7 @@ async function assertNoAgentConfigInCopy(project, mode) {
   const walkNested = async (dirPath, relDir) => {
     const entries2 = await fsp.readdir(dirPath);
     for (const name of entries2) {
-      const fullPath = path2.join(dirPath, name);
+      const fullPath = path4.join(dirPath, name);
       const relPath = `${relDir}/${name}`;
       const st = await fsp.lstat(fullPath);
       if (name.toLowerCase() === ".agents" || isGeminiConfigSegment(name)) {
@@ -30068,7 +31091,7 @@ async function assertNoAgentConfigInCopy(project, mode) {
     }
   };
   for (const name of rootEntries) {
-    const fullPath = path2.join(copyDir, name);
+    const fullPath = path4.join(copyDir, name);
     const st = await fsp.lstat(fullPath);
     if (isGeminiConfigSegment(name)) {
       offending.push(name);
@@ -30088,7 +31111,7 @@ async function assertNoAgentConfigInCopy(project, mode) {
     const walk = async (dirPath, relDir) => {
       const entries2 = await fsp.readdir(dirPath);
       for (const name of entries2) {
-        const fullPath = path2.join(dirPath, name);
+        const fullPath = path4.join(dirPath, name);
         const relPath = `${relDir}/${name}`;
         const st = await fsp.lstat(fullPath);
         if (st.isSymbolicLink()) {
@@ -30108,7 +31131,7 @@ async function assertNoAgentConfigInCopy(project, mode) {
             continue;
           }
           const actualSha = await sha256File(fullPath);
-          if (actualSha !== expectedSha) {
+          if (actualSha !== expectedSha && !(relPath === AGENT_GUARD_PATHS[1] && actualSha === legacyGuardSha)) {
             offending.push(relPath);
           }
         } else {
@@ -30125,967 +31148,6 @@ async function assertNoAgentConfigInCopy(project, mode) {
   }
 }
 
-// dist/src/workspace-paths.js
-import { execFile } from "node:child_process";
-import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync3, realpathSync as realpathSync2, renameSync as renameSync3, rmSync as rmSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { lstat as lstat2, mkdir as mkdir2, readdir as readdir2, readFile as readFile2, realpath as realpath2, rm } from "node:fs/promises";
-import os2 from "node:os";
-import path4 from "node:path";
-import { promisify } from "node:util";
-
-// dist/src/state-migration.js
-import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, fstatSync, fsyncSync, lstatSync as lstatSync2, mkdirSync as mkdirSync2, openSync, readFileSync as readFileSync2, readSync, readdirSync as readdirSync2, renameSync as renameSync2, rmSync as rmSync2, rmdirSync as rmdirSync2, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
-import os from "node:os";
-import path3 from "node:path";
-var MIGRATION_MARKER = "migrated-from-legacy.json";
-var OWNER_FILE = ".migration-owner.json";
-var STAGING_SUFFIX = ".migrating";
-var ADOPTABLE_ENTRIES = /* @__PURE__ */ new Set(["windows-runtimes"]);
-var ACTIVE_STATUSES = /* @__PURE__ */ new Set(["queued", "starting", "running", "streaming"]);
-var TASK_FILE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.json$/i;
-var MAX_LISTED_SKIPS = 200;
-var Blocked = class extends Error {
-  reason;
-  pendingLeases;
-  constructor(reason, detail, pendingLeases = false) {
-    super(detail);
-    this.reason = reason;
-    this.pendingLeases = pendingLeases;
-  }
-};
-function defaultProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error62) {
-    return error62.code !== "ESRCH";
-  }
-}
-function sleep(milliseconds) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
-}
-function kind(target) {
-  try {
-    const stat4 = lstatSync2(target);
-    return !stat4.isSymbolicLink() && stat4.isDirectory() ? "directory" : "other";
-  } catch (error62) {
-    if (error62.code === "ENOENT")
-      return "missing";
-    throw error62;
-  }
-}
-function readMigrationMarker(directory) {
-  const file3 = path3.join(directory, MIGRATION_MARKER);
-  try {
-    const stat4 = lstatSync2(file3);
-    if (stat4.isSymbolicLink() || !stat4.isFile() || stat4.size > 1e6)
-      return void 0;
-    const data = JSON.parse(readFileSync2(file3, "utf8"));
-    if (!data || typeof data !== "object" || data.version !== 1 || typeof data.source !== "string" || !path3.isAbsolute(data.source) || typeof data.completedAt !== "string" || typeof data.files !== "number" || typeof data.bytes !== "number" || typeof data.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(data.sha256) || !Array.isArray(data.skipped) || typeof data.skippedTotal !== "number" || data.kept !== void 0 && (!Array.isArray(data.kept) || data.kept.some((name) => typeof name !== "string" || !ADOPTABLE_ENTRIES.has(name))))
-      return void 0;
-    return data;
-  } catch {
-    return void 0;
-  }
-}
-function hasOwnedPrefix(name, role) {
-  return name.startsWith(`black-gravity-${role}-`) || name.startsWith(`agy-mcp-${role}-`);
-}
-function samePath(left, right) {
-  const a = path3.resolve(left), b = path3.resolve(right);
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-function isLockName(name) {
-  return name.endsWith(".lock") || name.endsWith(".lock.recovery");
-}
-function ownerText(file3) {
-  try {
-    const stat4 = lstatSync2(file3);
-    if (stat4.isSymbolicLink() || !stat4.isFile() || stat4.size < 1 || stat4.size > 4096)
-      return void 0;
-    return readFileSync2(file3, "utf8");
-  } catch {
-    return void 0;
-  }
-}
-function ownerPid(text) {
-  if (text === void 0)
-    return void 0;
-  try {
-    const data = JSON.parse(text);
-    return data && typeof data === "object" && typeof data.pid === "number" && Number.isSafeInteger(data.pid) && data.pid > 0 ? data.pid : void 0;
-  } catch {
-    return void 0;
-  }
-}
-function lockOwner(file3) {
-  return ownerPid(ownerText(file3));
-}
-function entries(directory) {
-  try {
-    return readdirSync2(directory).sort();
-  } catch (error62) {
-    if (error62.code === "ENOENT")
-      return [];
-    throw error62;
-  }
-}
-function lockDirectories(legacy) {
-  return [legacy, path3.join(legacy, "project-memory"), path3.join(legacy, "windows-runtimes")].filter((directory) => kind(directory) === "directory");
-}
-function assertLegacyIdle(legacy, alive) {
-  for (const directory of lockDirectories(legacy)) {
-    for (const name of entries(directory)) {
-      if (!isLockName(name))
-        continue;
-      const file3 = path3.join(directory, name);
-      if (kind(file3) === "missing")
-        continue;
-      const pid = lockOwner(file3);
-      if (pid === void 0)
-        throw new Blocked("legacy-state-busy", "Lock " + file3 + " has no verifiable owner");
-      if (alive(pid))
-        throw new Blocked("legacy-state-busy", "Lock " + file3 + " is held by live process " + pid);
-    }
-  }
-  const leases = path3.join(legacy, "windows-lpac-leases");
-  if (kind(leases) === "directory") {
-    const pending = entries(leases).filter((name) => name.endsWith(".json"));
-    if (pending.length > 0)
-      throw new Blocked("legacy-state-busy", "Windows execution lease " + path3.join(leases, pending[0]) + " is active or awaits recovery", true);
-  }
-  for (const name of entries(legacy)) {
-    if (!TASK_FILE.test(name))
-      continue;
-    let snapshot;
-    try {
-      snapshot = JSON.parse(readFileSync2(path3.join(legacy, name), "utf8"));
-    } catch {
-      continue;
-    }
-    const pid = snapshot?.ownerPid, status2 = snapshot?.record?.status;
-    if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && typeof status2 === "string" && ACTIVE_STATUSES.has(status2) && alive(pid)) {
-      throw new Blocked("legacy-state-busy", "Task " + name.slice(0, -5) + " is still owned by live process " + pid + " of a previous server");
-    }
-  }
-}
-function digestFile(file3) {
-  const descriptor = openSync(file3, constants.O_RDONLY);
-  try {
-    const stat4 = fstatSync(descriptor);
-    if (!stat4.isFile())
-      throw new Blocked("legacy-state-migration-failed", "Not a regular file: " + file3);
-    const hash3 = createHash3("sha256"), buffer = Buffer.allocUnsafe(1024 * 1024);
-    let size = 0;
-    for (; ; ) {
-      const read = readSync(descriptor, buffer, 0, buffer.length, null);
-      if (read === 0)
-        break;
-      hash3.update(buffer.subarray(0, read));
-      size += read;
-    }
-    return { sha256: hash3.digest("hex"), size, mtimeMs: stat4.mtimeMs, mode: stat4.mode, atime: stat4.atime, mtime: stat4.mtime };
-  } finally {
-    closeSync(descriptor);
-  }
-}
-function skip(totals, relative2, reason) {
-  totals.skippedTotal++;
-  if (totals.skipped.length < MAX_LISTED_SKIPS)
-    totals.skipped.push({ path: relative2, reason });
-}
-function present(read, file3) {
-  try {
-    return read();
-  } catch (error62) {
-    if (error62.code === "ENOENT")
-      throw new Blocked("legacy-state-busy", "Entry " + file3 + " disappeared while it was being copied");
-    throw error62;
-  }
-}
-function flushFile(file3) {
-  let descriptor;
-  try {
-    descriptor = openSync(file3, process.platform === "win32" ? "r+" : "r");
-  } catch (error62) {
-    const code = error62.code;
-    if (process.platform === "win32" && (code === "EPERM" || code === "EACCES"))
-      return;
-    throw error62;
-  }
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-function sameEntry(file3, before, directory) {
-  let now;
-  try {
-    now = lstatSync2(file3, { bigint: true });
-  } catch {
-    return false;
-  }
-  return !now.isSymbolicLink() && (directory ? now.isDirectory() : now.isFile()) && now.dev === before.dev && now.ino === before.ino;
-}
-function copyTree(source, destination, relative2, excluded, totals, onFileCopied) {
-  const inLockDirectory = relative2 === "" || relative2 === "project-memory" || relative2 === "windows-runtimes";
-  for (const name of entries(source)) {
-    const child = relative2 === "" ? name : relative2 + "/" + name;
-    const from = path3.join(source, name), to = destination === void 0 ? void 0 : path3.join(destination, name);
-    if (excluded.has(child)) {
-      skip(totals, child, "kept-from-new-root");
-      continue;
-    }
-    if (relative2 === "" && (name === MIGRATION_MARKER || name === OWNER_FILE)) {
-      skip(totals, child, "reserved-name");
-      continue;
-    }
-    const stat4 = present(() => lstatSync2(from, { bigint: true }), from);
-    if (stat4.isSymbolicLink()) {
-      skip(totals, child, "link");
-      continue;
-    }
-    if (stat4.isDirectory()) {
-      if (to !== void 0)
-        mkdirSync2(to, { mode: 448 });
-      copyTree(from, to, child, excluded, totals, onFileCopied);
-      if (!sameEntry(from, stat4, true))
-        throw new Blocked("legacy-state-busy", "Directory " + from + " was replaced while it was being copied");
-      if (to !== void 0 && process.platform !== "win32")
-        chmodSync(to, Number(stat4.mode) & 511);
-      continue;
-    }
-    if (!stat4.isFile()) {
-      skip(totals, child, "not-a-regular-file");
-      continue;
-    }
-    if (inLockDirectory && isLockName(name)) {
-      skip(totals, child, "lock");
-      continue;
-    }
-    if ((inLockDirectory || relative2 === "windows-lpac-leases" || relative2.startsWith("project-memory/")) && name.endsWith(".tmp")) {
-      skip(totals, child, "temporary");
-      continue;
-    }
-    const before = present(() => digestFile(from), from);
-    if (to !== void 0) {
-      present(() => copyFileSync(from, to, constants.COPYFILE_EXCL), from);
-      flushFile(to);
-      const copied = digestFile(to), after = present(() => digestFile(from), from);
-      if (before.sha256 !== copied.sha256 || before.sha256 !== after.sha256 || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
-        throw new Blocked("legacy-state-busy", "File " + from + " changed while it was being copied");
-      }
-      if (process.platform !== "win32")
-        chmodSync(to, before.mode & 511);
-      utimesSync(to, before.atime, before.mtime);
-    }
-    if (!sameEntry(from, stat4, false))
-      throw new Blocked("legacy-state-busy", "File " + from + " was replaced while it was being copied");
-    totals.files++;
-    totals.bytes += before.size;
-    totals.digest.update(child + "\0" + before.sha256 + "\n");
-    if (to !== void 0)
-      onFileCopied?.(child);
-  }
-}
-function newTotals() {
-  return { files: 0, bytes: 0, digest: createHash3("sha256"), skipped: [], skippedTotal: 0 };
-}
-function treeMatches(root, excluded, files, sha256) {
-  const totals = newTotals();
-  copyTree(root, void 0, "", excluded, totals);
-  return totals.files === files && totals.digest.digest("hex") === sha256;
-}
-function assertSameRoot(legacy, root) {
-  if (!sameEntry(legacy, root, true))
-    throw new Blocked("legacy-state-busy", "The previous state root " + legacy + " was replaced while it was being copied");
-}
-function removeTree(directory) {
-  rmSync2(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-}
-function withStagingGate(staging, action) {
-  const gate = staging + ".takeover";
-  for (const deadline = Date.now() + 5e3; ; ) {
-    try {
-      writeFileSync2(gate, JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 384 });
-      break;
-    } catch (error62) {
-      if (error62.code !== "EEXIST")
-        throw error62;
-      if (Date.now() >= deadline) {
-        throw new Blocked("legacy-state-busy", "Another server holds " + gate + ". If no server is starting, remove that file and restart");
-      }
-      sleep(50);
-    }
-  }
-  try {
-    return action();
-  } finally {
-    rmSync2(gate, { force: true });
-  }
-}
-function discardStaging(staging, observedOwner) {
-  const stale = staging + ".stale-" + randomUUID2();
-  const moved = withStagingGate(staging, () => {
-    if (kind(staging) === "missing" || ownerText(path3.join(staging, OWNER_FILE)) !== observedOwner)
-      return false;
-    renameSync2(staging, stale);
-    return true;
-  });
-  if (moved)
-    removeTree(stale);
-}
-function publish(staging, target, marker, owner, identity) {
-  return withStagingGate(staging, () => {
-    if (!sameEntry(staging, identity, true) || ownerText(path3.join(staging, OWNER_FILE)) !== owner)
-      return void 0;
-    return publishStaged(staging, target, marker);
-  });
-}
-function publishStaged(staging, target, marker) {
-  rmSync2(path3.join(staging, OWNER_FILE), { force: true });
-  if (kind(target) === "directory") {
-    for (const name of entries(target)) {
-      if (!ADOPTABLE_ENTRIES.has(name))
-        throw new Blocked("legacy-state-conflict", "The new state root " + target + " gained " + name + " during the migration");
-      if (kind(path3.join(staging, name)) === "missing")
-        renameSync2(path3.join(target, name), path3.join(staging, name));
-      else
-        throw new Blocked("legacy-state-conflict", "Both the staged copy and " + target + " hold " + name);
-    }
-    rmdirSync2(target);
-  }
-  try {
-    renameSync2(staging, target);
-  } catch (error62) {
-    const published = readMigrationMarker(target);
-    if (published)
-      return { status: "already-migrated", marker: published };
-    throw error62;
-  }
-  return { status: "migrated", marker };
-}
-function returnAdopted(staging, target, staged, owner, identity) {
-  if (!staged.kept?.length)
-    return;
-  withStagingGate(staging, () => {
-    if (!sameEntry(staging, identity, true) || ownerText(path3.join(staging, OWNER_FILE)) !== owner)
-      return;
-    for (const name of staged.kept) {
-      if (kind(path3.join(staging, name)) !== "directory" || kind(path3.join(target, name)) !== "missing")
-        continue;
-      mkdirSync2(target, { recursive: true, mode: 448 });
-      renameSync2(path3.join(staging, name), path3.join(target, name));
-    }
-  });
-}
-function waitForPeer(target, staging, waitMs) {
-  for (const deadline = Date.now() + waitMs; ; ) {
-    const marker = readMigrationMarker(target);
-    if (marker)
-      return marker;
-    if (kind(staging) === "missing")
-      return "gone";
-    if (Date.now() >= deadline)
-      return "still-there";
-    sleep(100);
-  }
-}
-function migrate(options) {
-  const { legacy, target } = options;
-  const alive = options.isProcessAlive ?? defaultProcessAlive, waitMs = options.waitMs ?? 3e4;
-  const staging = target + STAGING_SUFFIX;
-  const targetKind = kind(target);
-  if (targetKind === "other")
-    return { status: "not-needed" };
-  if (targetKind === "directory") {
-    const marker = readMigrationMarker(target);
-    if (marker)
-      return { status: "already-migrated", marker };
-  }
-  const legacyKind = kind(legacy);
-  if (legacyKind === "missing")
-    return { status: "not-needed" };
-  if (legacyKind === "other")
-    throw new Blocked("legacy-state-migration-failed", "The previous state root " + legacy + " is not a real directory");
-  const legacyRoot = lstatSync2(legacy, { bigint: true });
-  if (entries(legacy).length === 0)
-    return { status: "not-needed" };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const published = attempt > 0 ? readMigrationMarker(target) : void 0;
-    if (published)
-      return { status: "already-migrated", marker: published };
-    const kept = kind(target) === "directory" ? entries(target) : [];
-    const foreign = kept.find((name) => !ADOPTABLE_ENTRIES.has(name));
-    if (foreign !== void 0) {
-      throw new Blocked("legacy-state-conflict", "Both " + legacy + " and " + target + " hold state (" + foreign + ") and " + target + " was not produced by a migration");
-    }
-    const excluded = new Set(kept);
-    const token = randomUUID2(), ownRecord = JSON.stringify({ pid: process.pid, token });
-    const created = withStagingGate(staging, () => {
-      try {
-        mkdirSync2(staging, { mode: 448 });
-      } catch (error62) {
-        if (error62.code === "EEXIST")
-          return false;
-        throw error62;
-      }
-      writeFileSync2(path3.join(staging, OWNER_FILE), ownRecord, { flag: "wx", mode: 384, flush: true });
-      return true;
-    });
-    if (!created) {
-      if (kind(staging) !== "directory")
-        throw new Blocked("legacy-state-migration-failed", "The staging path " + staging + " is not a real directory");
-      const identity = lstatSync2(staging, { bigint: true });
-      const observed = ownerText(path3.join(staging, OWNER_FILE)), owner = ownerPid(observed);
-      const staged = readMigrationMarker(staging);
-      if (staged && samePath(staged.source, legacy)) {
-        const adopted = /* @__PURE__ */ new Set([...kept, ...staged.kept ?? []]);
-        assertLegacyIdle(legacy, alive);
-        const intact = treeMatches(staging, adopted, staged.files, staged.sha256) && treeMatches(legacy, adopted, staged.files, staged.sha256);
-        assertSameRoot(legacy, legacyRoot);
-        if (intact) {
-          options.onStagedValidated?.();
-          const outcome = publish(staging, target, staged, observed, identity);
-          if (outcome)
-            return outcome;
-          continue;
-        }
-        returnAdopted(staging, target, staged, observed, identity);
-      } else if (owner === void 0 || owner !== process.pid && alive(owner)) {
-        const peer = waitForPeer(target, staging, waitMs);
-        if (typeof peer === "object")
-          return { status: "already-migrated", marker: peer };
-        if (peer === "gone")
-          continue;
-        if (owner !== void 0 && alive(owner))
-          throw new Blocked("legacy-state-busy", "Process " + owner + " is still migrating into " + staging);
-      }
-      options.onStagingObserved?.();
-      discardStaging(staging, observed);
-      continue;
-    }
-    try {
-      assertLegacyIdle(legacy, alive);
-      const totals = newTotals();
-      copyTree(legacy, staging, "", excluded, totals, options.onFileCopied);
-      const sha256 = totals.digest.digest("hex");
-      assertLegacyIdle(legacy, alive);
-      if (!treeMatches(legacy, excluded, totals.files, sha256)) {
-        throw new Blocked("legacy-state-busy", "The previous state root " + legacy + " changed while it was being copied");
-      }
-      assertSameRoot(legacy, legacyRoot);
-      const marker = {
-        version: 1,
-        source: path3.resolve(legacy),
-        completedAt: (/* @__PURE__ */ new Date()).toISOString(),
-        files: totals.files,
-        bytes: totals.bytes,
-        sha256,
-        skipped: totals.skipped,
-        skippedTotal: totals.skippedTotal,
-        ...kept.length > 0 ? { kept } : {}
-      };
-      const temporary = path3.join(staging, MIGRATION_MARKER + "." + token + ".tmp");
-      writeFileSync2(temporary, JSON.stringify(marker), { flag: "wx", mode: 384, flush: true });
-      renameSync2(temporary, path3.join(staging, MIGRATION_MARKER));
-      const outcome = publish(staging, target, marker, ownRecord, lstatSync2(staging, { bigint: true }));
-      if (!outcome)
-        throw new Blocked("legacy-state-busy", "The staging root " + staging + " was taken over by another server");
-      return outcome;
-    } catch (error62) {
-      if (!readMigrationMarker(staging)) {
-        try {
-          discardStaging(staging, ownRecord);
-        } catch {
-        }
-      }
-      throw error62;
-    }
-  }
-  throw new Blocked("legacy-state-busy", "Another server keeps restarting the migration into " + staging);
-}
-function migrateLegacyState(options) {
-  try {
-    return migrate(options);
-  } catch (error62) {
-    const published = readMigrationMarker(options.target);
-    if (published)
-      return { status: "already-migrated", marker: published };
-    if (error62 instanceof Blocked)
-      return { status: "blocked", reason: error62.reason, detail: error62.message, ...error62.pendingLeases ? { pendingLeases: true } : {} };
-    return { status: "blocked", reason: "legacy-state-migration-failed", detail: error62 instanceof Error ? error62.message : String(error62) };
-  }
-}
-function protectSource(config2, marker) {
-  if (!marker)
-    return config2;
-  let present2 = false;
-  try {
-    present2 = kind(marker.source) === "directory";
-  } catch {
-  }
-  if (!present2 || config2.forbiddenDirectories.some((entry2) => samePath(entry2, marker.source)))
-    return config2;
-  return { ...config2, forbiddenDirectories: [...config2.forbiddenDirectories, marker.source] };
-}
-function resolveDefaultState(config2, env, options) {
-  const home = options.home ?? os.homedir();
-  if (config2.stateDirectoryInvalid)
-    return { config: config2, lines: [] };
-  if (env.BRIDGE_STATE_DIRECTORY || !samePath(config2.stateDirectory, defaultStateDirectory(home))) {
-    return { config: protectSource(config2, readMigrationMarker(config2.stateDirectory)), lines: [] };
-  }
-  const legacy = legacyStateDirectory(home);
-  const outcome = migrateLegacyState({ legacy, target: config2.stateDirectory, isProcessAlive: options.isProcessAlive, waitMs: options.waitMs });
-  if (outcome.status === "not-needed")
-    return { config: config2, lines: [] };
-  if (outcome.status === "blocked") {
-    return {
-      config: { ...config2, stateDirectoryInvalid: true, configurationIssues: [{ variable: "BRIDGE_STATE_DIRECTORY", reason: outcome.reason }, ...config2.configurationIssues] },
-      lines: ["The previous state root " + legacy + " was not migrated to " + config2.stateDirectory + " (" + outcome.reason + "): " + outcome.detail + ". No state was copied. Resolve the cause and restart, or set BRIDGE_STATE_DIRECTORY to choose a root explicitly."],
-      legacy: outcome.pendingLeases ? legacy : void 0
-    };
-  }
-  const lines = outcome.status === "migrated" ? ["Migrated " + outcome.marker.files + " state files from " + legacy + " to " + config2.stateDirectory + ". The previous root was kept."] : [];
-  return { config: protectSource(config2, outcome.marker), lines };
-}
-function migrateDefaultState(config2, env, options = {}) {
-  const resolved = resolveDefaultState(config2, env, options);
-  for (const line of resolved.lines)
-    options.report?.(line);
-  return resolved.config;
-}
-async function migrateDefaultStateSettling(config2, env, settle2, options = {}) {
-  const first = resolveDefaultState(config2, env, options);
-  if (first.legacy === void 0) {
-    for (const line of first.lines)
-      options.report?.(line);
-    return first.config;
-  }
-  try {
-    await settle2(first.legacy);
-  } catch (error62) {
-    for (const line of first.lines)
-      options.report?.(line);
-    options.report?.("Unfinished executions of the previous root could not be settled: " + (error62 instanceof Error ? error62.message : String(error62)));
-    return first.config;
-  }
-  return migrateDefaultState(config2, env, options);
-}
-
-// dist/src/workspace-paths.js
-var execFileAsync = promisify(execFile);
-var WORKSPACES_DIR_NAME = "workspaces";
-var TASK_ARCHIVES_DIR_NAME = "task-archives";
-var WORKSPACE_META_FILE_NAME = "workspace.json";
-var ROOT_KEY_RE = /^[a-f0-9]{32}$/;
-var SHA256_RE = /^[a-f0-9]{64}$/;
-var NAMED_CAPABILITY_SID_RE = /^S-1-15-3-1024(?:-\d+){8}$/;
-var windowsLpacStateSchema = external_exports.object({
-  version: external_exports.literal(1),
-  initializedAt: external_exports.string().datetime(),
-  dev: external_exports.string().min(1),
-  ino: external_exports.string().min(1),
-  birthtimeNs: external_exports.string().min(1),
-  daclSha256: external_exports.string().regex(SHA256_RE),
-  capabilityNonce: external_exports.string().uuid().optional(),
-  readCapabilitySid: external_exports.string().regex(NAMED_CAPABILITY_SID_RE).optional(),
-  modifyCapabilitySid: external_exports.string().regex(NAMED_CAPABILITY_SID_RE).optional(),
-  volume: external_exports.number().int().nonnegative().optional(),
-  fileIndexHigh: external_exports.number().int().nonnegative().optional(),
-  fileIndexLow: external_exports.number().int().nonnegative().optional(),
-  nativeDaclSha256: external_exports.string().regex(SHA256_RE).optional()
-}).strict();
-var workspaceMetadataSchema = external_exports.object({
-  version: external_exports.literal(1),
-  sourceDirectory: external_exports.string().min(1),
-  rootKey: external_exports.string().regex(ROOT_KEY_RE),
-  currentTaskId: external_exports.string().uuid().optional(),
-  currentLineageId: external_exports.string().uuid().optional(),
-  fencedAt: external_exports.string().datetime().optional(),
-  fencedReason: external_exports.enum(["prepare", "restore"]).optional(),
-  updatedAt: external_exports.string().datetime(),
-  lastPreparedDurationMs: external_exports.number().nonnegative().optional(),
-  windowsLpac: windowsLpacStateSchema.optional()
-}).strict();
-var defaultIcaclsRunner = async (args) => {
-  const icacls = path4.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
-  const result = await execFileAsync(icacls, args, { windowsHide: true, timeout: 1e4, maxBuffer: 65536 });
-  return { stdout: String(result.stdout ?? ""), stderr: String(result.stderr ?? "") };
-};
-function copyIdentity(directory, platform = process.platform) {
-  if (platform === "win32") {
-    const backslash = directory.replaceAll("/", "\\");
-    const stripped = backslash.replace(/^(?:\\\\[?.]|\\\?\?)\\UNC\\/i, "\\\\").replace(/^(?:\\\\[?.]|\\\?\?)\\(?=[A-Za-z]:)/, "");
-    return path4.win32.resolve(stripped).toLowerCase();
-  }
-  return path4.posix.resolve(directory);
-}
-function workspaceKey(canonicalSourceDirectory, platform = process.platform) {
-  return createHash4("sha256").update(copyIdentity(canonicalSourceDirectory, platform)).digest("hex").slice(0, 32);
-}
-function assertNoLinkAncestrySync(targetPath, stopAt) {
-  const resolved = path4.resolve(targetPath);
-  const stop = stopAt ? path4.resolve(stopAt) : void 0;
-  let current = resolved;
-  for (; ; ) {
-    try {
-      const stat4 = lstatSync3(current);
-      if (stat4.isSymbolicLink()) {
-        throw new BridgeError("UNSAFE_PROJECT_PATH", "Refusing symbolic link in private workspace path");
-      }
-    } catch (error62) {
-      if (error62.code !== "ENOENT")
-        throw error62;
-    }
-    if (stop && samePath(current, stop))
-      break;
-    const parent = path4.dirname(current);
-    if (parent === current)
-      break;
-    current = parent;
-  }
-}
-async function assertNoLinkAncestryAsync(targetPath, stopAt) {
-  const resolved = path4.resolve(targetPath);
-  const stop = stopAt ? path4.resolve(stopAt) : void 0;
-  let current = resolved;
-  for (; ; ) {
-    try {
-      const stat4 = await lstat2(current);
-      if (stat4.isSymbolicLink()) {
-        throw new BridgeError("UNSAFE_PROJECT_PATH", "Refusing symbolic link in private workspace path");
-      }
-    } catch (error62) {
-      if (error62.code !== "ENOENT")
-        throw error62;
-    }
-    if (stop && samePath(current, stop))
-      break;
-    const parent = path4.dirname(current);
-    if (parent === current)
-      break;
-    current = parent;
-  }
-}
-function canonicalWorkspacePaths(stateDirectory, canonicalSourceDirectory) {
-  if (!path4.isAbsolute(stateDirectory) || !path4.isAbsolute(canonicalSourceDirectory)) {
-    throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace and state directories must be absolute paths");
-  }
-  const canonicalState = realpathSync2.native(stateDirectory);
-  const rootKey = workspaceKey(canonicalSourceDirectory);
-  const workspaceDirectory = path4.join(canonicalState, WORKSPACES_DIR_NAME, rootKey);
-  return {
-    stateDirectory: canonicalState,
-    rootKey,
-    workspaceDirectory,
-    copyDirectory: path4.join(workspaceDirectory, "copy"),
-    gitDirectory: path4.join(workspaceDirectory, "baseline"),
-    metadataPath: path4.join(workspaceDirectory, WORKSPACE_META_FILE_NAME)
-  };
-}
-function isLegacyTempCopyPath(directory, kind2) {
-  if (!path4.isAbsolute(directory))
-    return false;
-  const dirParent = path4.dirname(directory);
-  const base = path4.basename(directory);
-  if (!hasOwnedPrefix(base, kind2))
-    return false;
-  if (path4.relative(os2.tmpdir(), dirParent) === "")
-    return true;
-  try {
-    return path4.relative(realpathSync2.native(os2.tmpdir()), realpathSync2.native(dirParent)) === "";
-  } catch {
-    return false;
-  }
-}
-function isOwnedWorkspacePath(directory, kind2, stateDirectories, expectedSourceDirectory) {
-  if (!path4.isAbsolute(directory))
-    return false;
-  const resolved = path4.resolve(directory);
-  if (path4.basename(resolved) !== kind2)
-    return false;
-  const workspaceDir = path4.dirname(resolved);
-  const key = path4.basename(workspaceDir);
-  if (!ROOT_KEY_RE.test(key))
-    return false;
-  if (expectedSourceDirectory && workspaceKey(expectedSourceDirectory) !== key)
-    return false;
-  const workspacesParent = path4.dirname(workspaceDir);
-  if (path4.basename(workspacesParent) !== WORKSPACES_DIR_NAME)
-    return false;
-  const stateRoot = path4.dirname(workspacesParent);
-  return stateDirectories.some((candidate) => {
-    if (!candidate || !path4.isAbsolute(candidate))
-      return false;
-    if (samePath(stateRoot, candidate))
-      return true;
-    try {
-      return samePath(realpathSync2.native(stateRoot), realpathSync2.native(candidate));
-    } catch {
-      return false;
-    }
-  });
-}
-function readWorkspaceMetadata(metadataPath) {
-  let info;
-  try {
-    info = lstatSync3(metadataPath);
-  } catch (error62) {
-    if (error62.code === "ENOENT")
-      return void 0;
-    throw new BridgeError("INVALID_STATE", "Unreadable workspace metadata");
-  }
-  if (!info.isFile() || info.isSymbolicLink() || info.size > 1e6) {
-    throw new BridgeError("INVALID_STATE", "Unsafe workspace metadata file");
-  }
-  try {
-    return workspaceMetadataSchema.parse(JSON.parse(readFileSync3(metadataPath, "utf8")));
-  } catch {
-    throw new BridgeError("INVALID_STATE", "Corrupted workspace metadata");
-  }
-}
-function writeWorkspaceMetadata(metadataPath, metadata) {
-  const validated = workspaceMetadataSchema.parse(metadata);
-  const dir = path4.dirname(metadataPath);
-  mkdirSync3(dir, { recursive: true, mode: 448 });
-  assertNoLinkAncestrySync(metadataPath, dir);
-  const temp = `${metadataPath}.${randomUUID3()}.tmp`;
-  try {
-    writeFileSync3(temp, JSON.stringify(validated) + "\n", { flag: "wx", mode: 384, flush: true });
-    renameSync3(temp, metadataPath);
-  } finally {
-    rmSync3(temp, { force: true });
-  }
-}
-function invalidateWorkspaceOccupant(workspace, sourceDirectory, reason) {
-  const existing = readWorkspaceMetadata(workspace.metadataPath);
-  if (!existing && !existsSync2(workspace.copyDirectory) && !existsSync2(workspace.gitDirectory)) {
-    return;
-  }
-  writeWorkspaceMetadata(workspace.metadataPath, {
-    version: 1,
-    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
-    rootKey: workspace.rootKey,
-    fencedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    fencedReason: reason,
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
-    ...existing?.windowsLpac ? { windowsLpac: existing.windowsLpac } : {}
-  });
-}
-function normalizeIcaclsDacl(stdout, folderPath) {
-  const escaped = folderPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const prefixRe = new RegExp(`^${escaped}\\s*`, "i");
-  const lines = stdout.split(/\r?\n/).map((line) => line.replace(prefixRe, "").trim()).filter((line) => line.length > 0 && !/^Successfully processed \d+ files/i.test(line));
-  const hasLingeringAppContainer = lines.some((line) => /S-1-15-2-\d/i.test(line) || /APPLICATION PACKAGE AUTHORITY\\(?:black-gravity\.test\.|agy\.test\.|ALL APPLICATION PACKAGES|ALL RESTRICTED APPLICATION PACKAGES)/i.test(line));
-  const canonical = lines.map((line) => line.toLowerCase()).sort().join("\n");
-  return {
-    digest: createHash4("sha256").update(canonical, "utf8").digest("hex"),
-    hasLingeringAppContainer
-  };
-}
-async function recordNativeWorkspaceLpacPin(workspace, sourceDirectory, pin, options) {
-  const platform = options?.platform ?? process.platform;
-  if (platform !== "win32") {
-    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "Native Windows LPAC workspace pinning is only available on Windows");
-  }
-  const runner = options?.runIcacls ?? defaultIcaclsRunner;
-  await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
-  const stat4 = await lstat2(workspace.copyDirectory, { bigint: true });
-  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
-    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
-  }
-  const existing = readWorkspaceMetadata(workspace.metadataPath);
-  const { stdout } = await runner([workspace.copyDirectory]);
-  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, workspace.copyDirectory);
-  if (hasLingeringAppContainer) {
-    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering or generic AppContainer ACEs");
-  }
-  const state = windowsLpacStateSchema.parse({
-    version: 1,
-    initializedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    dev: stat4.dev.toString(),
-    ino: stat4.ino.toString(),
-    birthtimeNs: stat4.birthtimeNs.toString(),
-    daclSha256: digest,
-    capabilityNonce: pin.capabilityNonce,
-    readCapabilitySid: pin.readCapabilitySid,
-    modifyCapabilitySid: pin.modifyCapabilitySid,
-    volume: pin.volume,
-    fileIndexHigh: pin.fileIndexHigh,
-    fileIndexLow: pin.fileIndexLow,
-    nativeDaclSha256: pin.nativeDaclSha256
-  });
-  writeWorkspaceMetadata(workspace.metadataPath, {
-    version: 1,
-    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
-    rootKey: workspace.rootKey,
-    ...existing?.currentTaskId ? { currentTaskId: existing.currentTaskId } : {},
-    ...existing?.currentLineageId ? { currentLineageId: existing.currentLineageId } : {},
-    ...existing?.fencedAt && existing?.fencedReason ? { fencedAt: existing.fencedAt, fencedReason: existing.fencedReason } : {},
-    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    windowsLpac: state
-  });
-  return state;
-}
-async function ensureFixedWorkspaceLpacPermissions(workspace, sourceDirectory, options) {
-  const platform = options?.platform ?? process.platform;
-  if (platform !== "win32")
-    return void 0;
-  const runner = options?.runIcacls ?? defaultIcaclsRunner;
-  await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
-  const stat4 = await lstat2(workspace.copyDirectory, { bigint: true });
-  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
-    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
-  }
-  const existing = readWorkspaceMetadata(workspace.metadataPath);
-  const { stdout } = await runner([workspace.copyDirectory]);
-  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, workspace.copyDirectory);
-  if (hasLingeringAppContainer) {
-    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering AppContainer ACEs; recover before reuse");
-  }
-  const dev = stat4.dev.toString();
-  const ino = stat4.ino.toString();
-  const birthtimeNs = stat4.birthtimeNs.toString();
-  if (existing?.windowsLpac) {
-    const saved = existing.windowsLpac;
-    if (saved.dev !== dev || saved.ino !== ino || saved.birthtimeNs !== birthtimeNs) {
-      throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder identity changed since LPAC permission baseline was recorded");
-    }
-    if (saved.daclSha256 !== digest) {
-      throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder DACL changed since LPAC permission baseline was recorded");
-    }
-    return saved;
-  }
-  const state = {
-    version: 1,
-    initializedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    dev,
-    ino,
-    birthtimeNs,
-    daclSha256: digest
-  };
-  writeWorkspaceMetadata(workspace.metadataPath, {
-    version: 1,
-    sourceDirectory: existing?.sourceDirectory ?? sourceDirectory,
-    rootKey: workspace.rootKey,
-    ...existing?.currentTaskId ? { currentTaskId: existing.currentTaskId } : {},
-    ...existing?.currentLineageId ? { currentLineageId: existing.currentLineageId } : {},
-    ...existing?.fencedAt && existing?.fencedReason ? { fencedAt: existing.fencedAt, fencedReason: existing.fencedReason } : {},
-    ...existing?.lastPreparedDurationMs !== void 0 ? { lastPreparedDurationMs: existing.lastPreparedDurationMs } : {},
-    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    windowsLpac: state
-  });
-  return state;
-}
-async function verifyFixedWorkspaceLpacPermissions(copyDirectory, stateDirectory, options) {
-  const platform = options?.platform ?? process.platform;
-  if (platform !== "win32")
-    return;
-  const canonicalState = await realpath2(stateDirectory);
-  if (!isOwnedWorkspacePath(copyDirectory, "copy", [canonicalState]))
-    return;
-  const workspaceDir = path4.dirname(path4.resolve(copyDirectory));
-  const metadataPath = path4.join(workspaceDir, WORKSPACE_META_FILE_NAME);
-  const existing = readWorkspaceMetadata(metadataPath);
-  if (!existing?.windowsLpac) {
-    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has no verified LPAC permission baseline");
-  }
-  const runner = options?.runIcacls ?? defaultIcaclsRunner;
-  await assertNoLinkAncestryAsync(copyDirectory, canonicalState);
-  const stat4 = await lstat2(copyDirectory, { bigint: true });
-  if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
-    throw new BridgeError("UNSAFE_PROJECT_PATH", "Fixed workspace directory was replaced or linked");
-  }
-  const { stdout } = await runner([copyDirectory]);
-  const { digest, hasLingeringAppContainer } = normalizeIcaclsDacl(stdout, copyDirectory);
-  if (hasLingeringAppContainer) {
-    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder has lingering AppContainer ACEs");
-  }
-  if (existing.windowsLpac.dev !== stat4.dev.toString() || existing.windowsLpac.ino !== stat4.ino.toString() || existing.windowsLpac.birthtimeNs !== stat4.birthtimeNs.toString() || existing.windowsLpac.daclSha256 !== digest) {
-    throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Fixed workspace folder identity or DACL no longer matches its verified LPAC baseline");
-  }
-}
-async function emptyDirectoryContents(directory, stopAncestryAt) {
-  await assertNoLinkAncestryAsync(directory, stopAncestryAt);
-  const info = await lstat2(directory).catch((error62) => {
-    if (error62.code === "ENOENT")
-      return void 0;
-    throw error62;
-  });
-  if (!info) {
-    await mkdir2(directory, { recursive: true, mode: 448 });
-    return;
-  }
-  if (!info.isDirectory() || info.isSymbolicLink()) {
-    throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace directory was replaced by a non-directory or link");
-  }
-  const entries2 = await readdir2(directory);
-  for (const name of entries2) {
-    const child = path4.join(directory, name);
-    await rm(child, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-  const remaining = await readdir2(directory);
-  if (remaining.length > 0) {
-    throw new BridgeError("WORKSPACE_RESET_FAILED", "Stale files remained after cleaning the workspace directory");
-  }
-}
-function computeScopeDigest(entries2) {
-  const hash3 = createHash4("sha256");
-  const keys2 = [...entries2.keys()].sort();
-  for (const key of keys2) {
-    hash3.update(key + "\0" + entries2.get(key) + "\0");
-  }
-  return hash3.digest("hex");
-}
-async function verifyPreparedScopeAgainstOriginal(copyDirectory, expectedOriginalHashes, managedAuxPaths) {
-  const observed = /* @__PURE__ */ new Map();
-  async function walk(dir, prefix) {
-    const entries2 = await readdir2(dir, { withFileTypes: true });
-    entries2.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry2 of entries2) {
-      const rel = prefix ? `${prefix}/${entry2.name}` : entry2.name;
-      const full = path4.join(dir, entry2.name);
-      if (entry2.isSymbolicLink()) {
-        throw new BridgeError("UNSAFE_PROJECT_PATH", "Prepared workspace contains a symbolic link: " + rel);
-      }
-      if (entry2.isDirectory()) {
-        await walk(full, rel);
-      } else if (entry2.isFile()) {
-        if (managedAuxPaths.has(rel))
-          continue;
-        const data = await readFile2(full);
-        observed.set(rel, createHash4("sha256").update(data).digest("hex"));
-      } else {
-        throw new BridgeError("UNSAFE_PROJECT_PATH", "Prepared workspace contains a non-regular file: " + rel);
-      }
-    }
-  }
-  await walk(copyDirectory, "");
-  if (observed.size !== expectedOriginalHashes.size) {
-    const extra = [...observed.keys()].filter((k) => !expectedOriginalHashes.has(k));
-    const missing = [...expectedOriginalHashes.keys()].filter((k) => !observed.has(k));
-    throw new BridgeError("WORKSPACE_VERIFICATION_FAILED", `Prepared scope differs from original (extra: ${extra.slice(0, 5).join(", ") || "none"}; missing: ${missing.slice(0, 5).join(", ") || "none"})`);
-  }
-  for (const [rel, expectedSha] of expectedOriginalHashes) {
-    if (observed.get(rel) !== expectedSha) {
-      throw new BridgeError("SOURCE_CHANGED", `Prepared file hash mismatch against original: ${rel}`);
-    }
-  }
-  const expectedDigest = computeScopeDigest(expectedOriginalHashes);
-  const observedDigest = computeScopeDigest(observed);
-  if (expectedDigest !== observedDigest) {
-    throw new BridgeError("SOURCE_CHANGED", "Prepared workspace scope digest does not match original source");
-  }
-  return { scopeSha256: observedDigest, verifiedFiles: observed.size };
-}
-
 // dist/src/agy-projects.js
 function validAgyProjectName(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && value === value.trim() && !/[\\/\p{Cc}]/u.test(value) && value !== "." && value !== "..";
@@ -31096,7 +31158,8 @@ function selectableAgyProjectName(value) {
 var agyProjectBindingSchema = external_exports.object({
   id: external_exports.string().refine(validAgyProjectName),
   name: external_exports.string().refine(selectableAgyProjectName),
-  folderUri: external_exports.string().min(1).max(32768)
+  folderUri: external_exports.string().min(1).max(32768),
+  automatic: external_exports.literal(true).optional()
 }).strict();
 function parseAgyVersion(version2) {
   const match = version2?.trim().match(/^(?:\S+\s+(?:version\s+)?)?v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w.-]+))?(?:\+[\w.-]+)?$/i);
@@ -31169,7 +31232,7 @@ function readBoundedJson(file3, limit) {
     closeSync2(fd);
   }
 }
-function inspectAgyProjectsRegistry(directory) {
+function inspectAgyProjectsRegistry(directory, forCreation = false) {
   try {
     const parent = path5.dirname(directory);
     assertNoLinkAncestrySync(directory, path5.dirname(parent));
@@ -31177,7 +31240,10 @@ function inspectAgyProjectsRegistry(directory) {
     try {
       if (!lstatSync4(directory).isDirectory())
         throw new Error("Unsafe registry directory");
-      entries2 = readdirSync3(directory).filter((name) => /\.json$/i.test(name));
+      const names = readdirSync3(directory);
+      entries2 = names.filter((name) => /\.json$/i.test(name));
+      if (forCreation && entries2.length !== names.length)
+        throw new Error("Unrecognized registry entries");
     } catch (error62) {
       if (isMissing(error62))
         return [];
@@ -31190,6 +31256,16 @@ function inspectAgyProjectsRegistry(directory) {
       const raw = readBoundedJson(path5.join(directory, file3), 1024 * 1024);
       if (!isObject2(raw) || !validAgyProjectName(raw.id) || !validAgyProjectName(raw.name) || file3 !== `${raw.id}.json` || ids.has(raw.id.toLowerCase()))
         throw new Error("Invalid project metadata");
+      if (forCreation) {
+        const project = raw.projectResources;
+        if (!isObject2(project) || Object.keys(project).length !== 0 && (Object.keys(project).length !== 1 || !Array.isArray(project.resources) || !project.resources.every((resource) => {
+          if (!isObject2(resource))
+            return false;
+          const uri = Object.hasOwn(resource, "gitFolder") ? gitResourceFolderUri(resource) : resource.folderUri;
+          return typeof uri === "string" && referencesResolvableFolder(uri);
+        })))
+          throw new Error("Unrecognized project resources");
+      }
       ids.add(raw.id.toLowerCase());
       return { id: raw.id, name: raw.name, raw };
     });
@@ -31260,15 +31336,38 @@ function canonicalFolder(folder) {
     }
   }
 }
+function referencesResolvableFolder(folderUri) {
+  try {
+    const uri = new URL(folderUri);
+    if (uri.protocol !== "file:")
+      return false;
+    if (uri.hostname && uri.hostname.toLowerCase() !== "localhost")
+      return uri.pathname.startsWith("/");
+    canonicalFolder(fileURLToPath(uri));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function gitResourceFolderUri(resource) {
+  const git2 = resource.gitFolder;
+  if (Object.keys(resource).length === 1 && isObject2(git2) && Object.keys(git2).length === 2 && typeof git2.defaultBranch === "string" && git2.defaultBranch.trim() && typeof git2.folderUri === "string") {
+    return git2.folderUri;
+  }
+  return void 0;
+}
 function referencesCopy(record2, expected) {
   const project = record2.raw.projectResources;
   if (!isObject2(project) || !Array.isArray(project.resources))
     return false;
   return project.resources.some((resource) => {
-    if (!isObject2(resource) || typeof resource.folderUri !== "string")
+    if (!isObject2(resource))
+      return false;
+    const folderUri = typeof resource.folderUri === "string" ? resource.folderUri : gitResourceFolderUri(resource);
+    if (folderUri === void 0)
       return false;
     try {
-      const uri = new URL(resource.folderUri);
+      const uri = new URL(folderUri);
       if (uri.protocol !== "file:" || uri.hostname !== "" && uri.hostname.toLowerCase() !== "localhost")
         return false;
       const folder = fileURLToPath(uri);
@@ -31309,7 +31408,12 @@ function validateManagedProjectRecord(record2, expected, sourceDirectory, pinned
   if (canonical !== expected || insideSource) {
     throw pinned ? replaced() : unverified("The Antigravity project must point exclusively to the fixed copy, not the source repository.");
   }
-  return { id: record2.id, name: record2.name, folderUri: resource.folderUri };
+  return {
+    id: record2.id,
+    name: record2.name,
+    folderUri: resource.folderUri,
+    ...pinned?.automatic ? { automatic: true } : {}
+  };
 }
 var AgyProjectStore = class {
   directory;
@@ -31328,14 +31432,13 @@ var AgyProjectStore = class {
       throw unverified("The private Antigravity project binding is unsafe or unreadable.");
     }
   }
-  persist(binding) {
+  persist(binding, previous) {
     const current = this.read();
-    if (current) {
-      if (!sameBinding(current, binding))
-        throw replaced();
+    if (current && sameBinding(current, binding))
       return;
-    }
-    const temp = `${this.file}.${randomUUID4()}.tmp`;
+    if (current ? !previous || !sameBinding(current, previous) : previous)
+      throw replaced();
+    const temp = `${this.file}.${randomUUID5()}.tmp`;
     try {
       mkdirSync4(this.directory, { recursive: true, mode: 448 });
       writeFileSync4(temp, JSON.stringify(binding) + "\n", { flag: "wx", mode: 384, flush: true });
@@ -31346,9 +31449,18 @@ var AgyProjectStore = class {
   }
 };
 function sameBinding(a, b) {
+  return sameProject(a, b) && a.automatic === b.automatic;
+}
+function sameProject(a, b) {
   return a.id === b.id && a.name === b.name && a.folderUri === b.folderUri;
 }
-function verifyProject({ registryDirectory, workspace, sourceDirectory, configuredName, binding, copyConfigCheck }) {
+function registrationGuide({ workspace, sourceDirectory }, name) {
+  return `In interactive agy, use /projects to register ${name ? `project "${name}"` : "a project with a unique name"} pointing exclusively to "${workspace.copyDirectory}" (no extra folders or custom settings), then set BRIDGE_AGY_PROJECTS to map "${sourceDirectory}" to that exact project name.`;
+}
+function creationRequired(check2, reason) {
+  return new BridgeError("AGY_PROJECT_REQUIRED", `${reason} ${registrationGuide(check2)}`);
+}
+function checkCopy({ workspace, copyConfigCheck }) {
   const { copyDirectory, stateDirectory } = workspace;
   try {
     assertNoLinkAncestrySync(copyDirectory, stateDirectory);
@@ -31357,14 +31469,30 @@ function verifyProject({ registryDirectory, workspace, sourceDirectory, configur
   }
   if (copyConfigCheck !== "skip")
     assertNoCopyProjectConfig(copyDirectory, copyConfigCheck === "if-present");
-  const expected = copyIdentity(copyDirectory);
+  const legacy = legacyWorkspaceCopyPath(copyDirectory);
+  if (copyConfigCheck === "if-present") {
+    try {
+      assertNoLinkAncestrySync(legacy, stateDirectory);
+    } catch {
+      throw unverified("The legacy fixed copy path has unsafe ancestry.");
+    }
+    assertNoCopyProjectConfig(legacy, true);
+  }
+}
+function legacyPinMatches(old, current, workspace) {
+  if (old.automatic || current.automatic || old.id !== current.id || old.name !== current.name)
+    return false;
+  const from = localFolderPath(old.folderUri);
+  const to = localFolderPath(current.folderUri);
+  return from !== void 0 && to !== void 0 && copyIdentity(from) === copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory)) && copyIdentity(to) === copyIdentity(workspace.copyDirectory);
+}
+function verifyProject(check2, records) {
+  const { workspace, sourceDirectory, configuredName, binding } = check2;
+  const expected = copyIdentity(workspace.copyDirectory);
   if (binding && configuredName !== void 0 && binding.name !== configuredName)
     throw replaced();
   const targetName = binding?.name ?? configuredName;
-  const registration = `In interactive agy, use /projects to register ${targetName ? `project "${targetName}"` : "a project with a unique name"} pointing exclusively to "${copyDirectory}" (no extra folders or custom settings), then set BRIDGE_AGY_PROJECTS to map "${sourceDirectory}" to ${targetName ? `"${targetName}"` : "that exact project name"}.`;
-  if (!targetName)
-    throw new BridgeError("AGY_PROJECT_REQUIRED", registration);
-  const records = inspectAgyProjectsRegistry(registryDirectory);
+  records ??= binding?.automatic && configuredName === void 0 ? creationRegistry(check2) : inspectAgyProjectsRegistry(check2.registryDirectory);
   const targetKey = targetName.toLowerCase();
   const names = records.filter((record3) => record3.name.toLowerCase() === targetKey);
   const ambiguous = () => new BridgeError("AGY_PROJECT_AMBIGUOUS", "Antigravity project selection is ambiguous by name, ID, or fixed copy.");
@@ -31374,16 +31502,32 @@ function verifyProject({ registryDirectory, workspace, sourceDirectory, configur
   if (records.some((candidate) => candidate !== record2 && candidate.id.toLowerCase() === targetKey))
     throw ambiguous();
   if (!record2) {
-    if (names.length || records.some((candidate) => referencesCopy(candidate, expected)))
+    if (names.length || records.some((candidate) => binding && candidate.id.toLowerCase() === binding.id.toLowerCase() || referencesCopy(candidate, expected)))
       throw binding ? replaced() : ambiguous();
-    throw new BridgeError("AGY_PROJECT_MISSING", `${binding ? "The pinned Antigravity project is missing. A replacement cannot continue this binding. " : ""}${registration}`);
+    throw new BridgeError("AGY_PROJECT_MISSING", `${binding ? "The pinned Antigravity project is missing. A replacement cannot continue this binding. " : ""}${registrationGuide(check2, targetName)}`);
   }
   if (record2.name !== targetName)
     throw binding ? replaced() : ambiguous();
-  const verified = validateManagedProjectRecord(record2, expected, sourceDirectory, binding);
+  const resource = record2.raw.projectResources;
+  const entry2 = isObject2(resource) && Array.isArray(resource.resources) ? resource.resources[0] : void 0;
+  const folder = isObject2(entry2) ? entry2.folderUri : void 0;
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory));
+  const resolved = localFolderPath(folder);
+  if (resolved && copyIdentity(resolved) === legacy) {
+    throw new BridgeError(binding ? "AGY_PROJECT_REPLACED" : "AGY_PROJECT_UNVERIFIED", `The Antigravity project still points at the old fixed copy. Use interactive agy /projects to move the existing project to "${workspace.copyDirectory}" without changing its identity.`);
+  }
+  const upgrading = binding && typeof folder === "string" && legacyPinMatches(binding, { ...binding, folderUri: folder }, workspace);
+  const verified = validateManagedProjectRecord(record2, expected, sourceDirectory, upgrading ? void 0 : binding);
   if (records.some((candidate) => candidate !== record2 && referencesCopy(candidate, expected)))
     throw ambiguous();
   return verified;
+}
+function creationRegistry(check2) {
+  try {
+    return inspectAgyProjectsRegistry(check2.registryDirectory, true);
+  } catch {
+    throw creationRequired(check2, "The Antigravity project registry format or contents could not be verified.");
+  }
 }
 function planAgyProjectLaunch(options) {
   const persisted = options.store.read();
@@ -31397,15 +31541,73 @@ function planAgyProjectLaunch(options) {
   }
   if (options.continuation && !options.binding)
     throw unverified("This continuation has no verified Antigravity project binding; start a new task.");
-  if (options.binding && persisted && !sameBinding(options.binding, persisted))
+  if (!options.continuation && persisted?.automatic && options.configuredName !== void 0) {
+    checkCopy(options);
+    const records2 = inspectAgyProjectsRegistry(options.registryDirectory);
+    const keepOldPin = persisted.name === options.configuredName && records2.some((record2) => record2.id.toLowerCase() === persisted.id.toLowerCase());
+    const binding2 = keepOldPin ? persisted : options.binding;
+    if (binding2 && options.binding && !sameProject(binding2, options.binding))
+      throw replaced();
+    const { id: id2, name: name2, folderUri } = verifyProject({ ...options, binding: binding2 }, records2);
+    return { mode: "reuse", binding: { id: id2, name: name2, folderUri }, previous: persisted };
+  }
+  if (options.binding && persisted && !sameProject(options.binding, persisted) && !legacyPinMatches(options.binding, persisted, options.workspace) && !(!options.continuation && legacyPinMatches(persisted, options.binding, options.workspace)))
     throw replaced();
-  return verifyProject({ ...options, binding: options.binding ?? persisted });
+  checkCopy(options);
+  const binding = options.binding && persisted && sameProject(options.binding, persisted) ? persisted : options.binding ?? persisted;
+  const auto = !options.continuation && options.configuredName === void 0;
+  if (binding || options.configuredName !== void 0) {
+    try {
+      const verified = verifyProject({ ...options, binding });
+      return { mode: "reuse", binding: verified, previous: persisted };
+    } catch (error62) {
+      if (!auto || options.binding || !binding?.automatic || !(error62 instanceof BridgeError && error62.code === "AGY_PROJECT_MISSING"))
+        throw error62;
+    }
+  }
+  if (!options.cli.supportsNewProjectFlag())
+    throw creationRequired(options, "Installed agy does not advertise --new-project.");
+  const records = creationRegistry(options);
+  const name = path5.basename(options.workspace.copyDirectory);
+  const nameKey = name.toLowerCase();
+  const expected = copyIdentity(options.workspace.copyDirectory);
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(options.workspace.copyDirectory));
+  if (records.some((record2) => record2.name.toLowerCase() === nameKey || record2.id.toLowerCase() === nameKey || referencesCopy(record2, expected) || referencesCopy(record2, legacy))) {
+    throw creationRequired(options, "An existing Antigravity project conflicts with the fixed copy or its project name.");
+  }
+  if (persisted && records.some((record2) => record2.id.toLowerCase() === persisted.id.toLowerCase()))
+    throw replaced();
+  return { mode: "create", name, priorIds: new Set(records.map((record2) => record2.id.toLowerCase())), previous: persisted };
+}
+function verifyAgyProjectCreation(check2, plan, allowPending) {
+  const records = creationRegistry(check2);
+  const expected = copyIdentity(check2.workspace.copyDirectory);
+  const legacy = copyIdentity(legacyWorkspaceCopyPath(check2.workspace.copyDirectory));
+  const candidates = records.filter((record2) => record2.name.toLowerCase() === plan.name.toLowerCase() || record2.id.toLowerCase() === plan.name.toLowerCase() || referencesCopy(record2, expected) || referencesCopy(record2, legacy));
+  if (!candidates.length && allowPending && !records.some((record2) => !plan.priorIds.has(record2.id.toLowerCase())))
+    return void 0;
+  if (candidates.length !== 1 || candidates[0].name !== plan.name || plan.priorIds.has(candidates[0].id.toLowerCase()) || candidates[0].id.toLowerCase() === plan.previous?.id.toLowerCase()) {
+    throw creationRequired(check2, "agy did not register one new, uniquely named project for the fixed copy.");
+  }
+  try {
+    checkCopy(check2);
+    const binding = validateManagedProjectRecord(candidates[0], expected, check2.sourceDirectory);
+    if (copyIdentity(localFolderPath(binding.folderUri)) !== expected)
+      throw unverified("New project folder is not canonical.");
+    return { ...binding, automatic: true };
+  } catch (error62) {
+    if (error62 instanceof BridgeError && error62.code === "AGENT_CONFIG_IN_COPY")
+      throw error62;
+    throw creationRequired(check2, "The project registered by agy does not have the required canonical folder and clean settings.");
+  }
 }
 function verifyAgyProjectPostLaunch(options) {
   const current = options.store.read();
-  if (!current || !sameBinding(current, options.binding))
+  if (!current || !sameProject(current, options.binding))
     throw replaced();
-  verifyProject(options);
+  checkCopy(options);
+  if (!sameProject(verifyProject({ ...options, binding: current }), options.binding))
+    throw replaced();
 }
 
 // dist/src/agent-policy.js
@@ -31795,7 +31997,7 @@ import { createHash as createHash15 } from "node:crypto";
 import { readFile as readFile6, stat as stat2 } from "node:fs/promises";
 
 // dist/src/isolation.js
-import { createHash as createHash11, randomUUID as randomUUID6 } from "node:crypto";
+import { createHash as createHash11, randomUUID as randomUUID7 } from "node:crypto";
 
 // dist/src/host-git.js
 import { spawn as spawn2 } from "node:child_process";
@@ -32524,7 +32726,7 @@ async function git(cwd, args, input2, allowedCodes = [0], options) {
 // dist/src/isolation.js
 import { isUtf8 } from "node:buffer";
 import { createReadStream as createReadStream3, lstatSync as lstatSync5, readFileSync as readFileSync4, renameSync as renameSync5, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "node:fs";
-import { link, lstat as lstat7, mkdir as mkdir5, mkdtemp, open as open4, readdir as readdir5, readFile as readFile5, realpath as realpath6, rename as rename2, rm as rm3, unlink as unlink3, writeFile as writeFile5 } from "node:fs/promises";
+import { link, lstat as lstat7, mkdir as mkdir5, mkdtemp, open as open4, readdir as readdir5, readFile as readFile5, realpath as realpath6, rename as rename3, rm as rm4, unlink as unlink3, writeFile as writeFile5 } from "node:fs/promises";
 import os5 from "node:os";
 import path13 from "node:path";
 
@@ -33062,8 +33264,8 @@ async function verifyProvidedSkills(copyDirectory, manifest) {
 }
 
 // dist/src/line-endings.js
-import { createHash as createHash8, randomUUID as randomUUID5 } from "node:crypto";
-import { chmod, lstat as lstat4, readdir as readdir4, readFile as readFile3, realpath as realpath4, rename, unlink, writeFile as writeFile3 } from "node:fs/promises";
+import { createHash as createHash8, randomUUID as randomUUID6 } from "node:crypto";
+import { chmod, lstat as lstat4, readdir as readdir4, readFile as readFile3, realpath as realpath4, rename as rename2, unlink, writeFile as writeFile3 } from "node:fs/promises";
 import { dirname, isAbsolute as isAbsolute2, join as join2, relative as relativePath, sep } from "node:path";
 var MAX_FILE_SIZE = 16 * 1024 * 1024;
 var BOM = Buffer.from([239, 187, 191]);
@@ -33150,14 +33352,14 @@ async function replaceInsideRoot(canonicalRoot, absolutePath, content, mode) {
   if (!await directoryInside(canonicalRoot, directory)) {
     throw new BridgeError("UNSAFE_PROJECT_PATH", "A file moved outside its project before it was rewritten");
   }
-  const tempPath = join2(directory, randomUUID5());
+  const tempPath = join2(directory, randomUUID6());
   try {
     await writeFile3(tempPath, content, { encoding: "utf8", flag: "wx", mode: 384 });
     await chmod(tempPath, mode);
     if (!await directoryInside(canonicalRoot, directory)) {
       throw new BridgeError("UNSAFE_PROJECT_PATH", "A file moved outside its project before it was rewritten");
     }
-    await rename(tempPath, absolutePath);
+    await rename2(tempPath, absolutePath);
   } catch (error62) {
     await unlink(tempPath).catch(() => {
     });
@@ -34359,7 +34561,8 @@ async function stageExecutionPolicyInternal(copyDirectory, setup, remaining, han
       }
       const expectedAgentsCanonical = path11.join(canonicalCopy, ".agents");
       const expectedMcpCanonical = path11.join(expectedAgentsCanonical, "mcp_config.json");
-      if (!pathsEqual(previousWitness.copyDirectory, canonicalCopy) || !pathsEqual(previousWitness.agentsDirectory, expectedAgentsCanonical) || !pathsEqual(previousWitness.mcpConfigPath, expectedMcpCanonical) || previousWitness.bytes !== mcpConfigBytes || previousWitness.sha256 !== mcpConfigSha256) {
+      const witnessCopy = pathsEqual(previousWitness.copyDirectory, canonicalCopy) ? canonicalCopy : movedLegacyWorkspaceCopy(canonicalCopy, canonicalState);
+      if (!witnessCopy || !pathsEqual(previousWitness.copyDirectory, witnessCopy) || !pathsEqual(previousWitness.agentsDirectory, path11.join(witnessCopy, ".agents")) || !pathsEqual(previousWitness.mcpConfigPath, path11.join(witnessCopy, ".agents", "mcp_config.json")) || previousWitness.bytes !== mcpConfigBytes || previousWitness.sha256 !== mcpConfigSha256) {
         throw new BridgeError("EXECUTION_POLICY_VERIFICATION_FAILED", "Managed MCP config staging witness does not match copy or digest");
       }
       const [copyStat, agentsStat, mcpLstat] = await Promise.all([
@@ -35425,7 +35628,7 @@ async function assertLineEndingsRestored(project) {
   }
 }
 async function clearLineEndingConversions(project) {
-  await rm3(path13.join(project.gitDirectory, LINE_ENDINGS_MARKER_NAME), { force: true });
+  await rm4(path13.join(project.gitDirectory, LINE_ENDINGS_MARKER_NAME), { force: true });
 }
 var PROCESS_CLEANUP_MARKER_NAME = "PROCESS_CLEANUP_UNVERIFIED";
 function isPlainObject2(value) {
@@ -35433,7 +35636,7 @@ function isPlainObject2(value) {
 }
 function writeProcessCleanupMarkerSync(project, marker) {
   const target = path13.join(project.gitDirectory, PROCESS_CLEANUP_MARKER_NAME);
-  const temporary = path13.join(project.gitDirectory, `${PROCESS_CLEANUP_MARKER_NAME}.${randomUUID6()}.tmp`);
+  const temporary = path13.join(project.gitDirectory, `${PROCESS_CLEANUP_MARKER_NAME}.${randomUUID7()}.tmp`);
   try {
     writeFileSync5(temporary, JSON.stringify(marker) + "\n", { encoding: "utf8", flag: "wx", mode: 384, flush: true });
     renameSync5(temporary, target);
@@ -35633,13 +35836,13 @@ async function discardProjectCopy(project) {
     }
   }
   for (const [directory] of targets)
-    await rm3(path13.resolve(directory), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm4(path13.resolve(directory), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   if (ownedWorkspaceDir) {
-    await rm3(path13.join(ownedWorkspaceDir, "workspace.json"), { force: true }).catch(() => {
+    await rm4(path13.join(ownedWorkspaceDir, "workspace.json"), { force: true }).catch(() => {
     });
     const remaining = await readdir5(ownedWorkspaceDir).catch(() => []);
     if (remaining.length === 0) {
-      await rm3(ownedWorkspaceDir, { recursive: true, force: true }).catch(() => {
+      await rm4(ownedWorkspaceDir, { recursive: true, force: true }).catch(() => {
       });
     }
   }
@@ -35902,6 +36105,7 @@ async function createProjectCopy(sourceDirectory, includePaths, onCreated, limit
   let gitDirectory;
   let existingCopy;
   if (fixedWorkspace) {
+    assertLegacyWorkspaceMoved(fixedWorkspace);
     await assertNoLinkAncestryAsync(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory);
     await assertNoLinkAncestryAsync(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory);
     const existingGit = await lstat7(fixedWorkspace.gitDirectory).catch((error62) => {
@@ -36390,7 +36594,7 @@ async function removeVerifiedWorktree(project, directory, identity) {
   if (!info.isDirectory() || info.isSymbolicLink() || path13.dirname(actual) !== parent || !path13.basename(actual).startsWith("verified-worktree-") || info.ino !== identity.ino || info.dev !== identity.dev) {
     throw new BridgeError("GIT_CLEANUP_UNVERIFIED", "Verified worktree ownership changed");
   }
-  await rm3(actual, { recursive: true, force: true });
+  await rm4(actual, { recursive: true, force: true });
 }
 function computeTreeSha256(checked) {
   const digest = createHash11("sha256");
@@ -36830,8 +37034,8 @@ async function writeIntegration(project, files, before, after) {
         throw new BridgeError("SOURCE_CHANGED", "Source changed during integration: " + file3.path);
       }
       if (file3.status === "D") {
-        const aside = path13.join(path13.dirname(target), "." + randomUUID6() + ".deleted");
-        await rename2(target, aside);
+        const aside = path13.join(path13.dirname(target), "." + randomUUID7() + ".deleted");
+        await rename3(target, aside);
         movedAside.set(file3.path, aside);
       } else {
         await mkdir5(path13.dirname(target), { recursive: true });
@@ -36912,7 +37116,7 @@ async function integrateProjectCopy(project, expectedSha256, limits = DEFAULT_PR
 }
 
 // dist/src/messages.js
-import { createHash as createHash12, randomUUID as randomUUID7 } from "node:crypto";
+import { createHash as createHash12, randomUUID as randomUUID8 } from "node:crypto";
 var deliveryModeSchema = external_exports.enum(["messages", "events"]);
 var MAX_MESSAGE_CHARS = 2e3;
 var MAX_TASK_MESSAGES = 100;
@@ -36943,7 +37147,7 @@ var persistedBridgeMessageSchema = external_exports.object({
 function appendMessage(record2, kind2, source, text, reference) {
   const sequence = (record2.messageCursor ?? 0) + 1;
   const message = bridgeMessageSchema.parse({
-    messageId: randomUUID7(),
+    messageId: randomUUID8(),
     taskId: record2.taskId,
     sequence,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -38996,7 +39200,7 @@ function stageSchemaFile(stateDirectory, content) {
     throw new BridgeError("INVALID_STATE_DIRECTORY", "Schema storage cannot be a link");
   const root = realpathSync6.native(stateDirectory);
   const identity = lstatSync6(root);
-  const file3 = path17.join(root, "cli-schema-" + randomUUID8() + ".json");
+  const file3 = path17.join(root, "cli-schema-" + randomUUID9() + ".json");
   writeFileSync6(file3, content, { flag: "wx", mode: 384 });
   let cleaned = false;
   return { file: file3, cleanup() {
@@ -39261,6 +39465,9 @@ var CliAdapter = class {
   supportsProjectFlag() {
     return /(?:^|[\s,|])--project(?=$|[\s,=<|])/.test(this.help);
   }
+  supportsNewProjectFlag() {
+    return /(?:^|[\s,|])--new-project(?=$|[\s,=<|])/.test(this.help);
+  }
   spawnTask(options, model, cwd, agyProjectLaunch) {
     assertAgyPathUsable(this.config);
     if (!this.installed)
@@ -39283,6 +39490,11 @@ var CliAdapter = class {
       if (!selectableAgyProjectName(agyProjectLaunch.name))
         throw new BridgeError("AGY_PROJECT_UNVERIFIED", "Invalid managed project name");
       args.push("--project", agyProjectLaunch.name);
+    } else if (agyProjectLaunch?.mode === "create") {
+      if (!supportsManagedAgyProjects(this) || !this.supportsNewProjectFlag() || options.sessionId) {
+        throw new BridgeError("AGY_PROJECT_UNVERIFIED", "Managed project creation requires --new-project and a fresh conversation");
+      }
+      args.push("--new-project");
     } else if (isManagedAgyProjectContract(this, false, false)) {
       throw new BridgeError("AGY_PROJECT_UNVERIFIED", "A managed agy launch requires a verified project");
     } else if (!options.sessionId && this.help.includes("--new-project"))
@@ -39475,8 +39687,8 @@ var EventStore = class {
 };
 
 // dist/src/native-tests.js
-import { createHash as createHash16, randomUUID as randomUUID9 } from "node:crypto";
-import { appendFile, mkdir as mkdir6, readFile as readFile7, rm as rm4, writeFile as writeFile6 } from "node:fs/promises";
+import { createHash as createHash16, randomUUID as randomUUID10 } from "node:crypto";
+import { appendFile, mkdir as mkdir6, readFile as readFile7, rm as rm5, writeFile as writeFile6 } from "node:fs/promises";
 import path18 from "node:path";
 var testCommandSchema = external_exports.object({
   executable: external_exports.string().min(1).max(1e3),
@@ -39582,7 +39794,7 @@ async function nativeRunner(load, settings) {
 }
 async function prepareNativeTest(project, request, settings) {
   testCommandSchema.parse({ executable: request.executable, args: request.args });
-  const nonce = randomUUID9();
+  const nonce = randomUUID10();
   const file3 = ".black-gravity-test-" + nonce + ".cjs";
   const absolute = path18.join(project.copyDirectory, file3);
   const excludedPaths = project.executionPolicy ? [] : [...AGENT_GUARD_PATHS];
@@ -39608,7 +39820,7 @@ async function prepareNativeTest(project, request, settings) {
     commandLine,
     prompt: "Execute this exact CommandLine with run_command in the current copy, inside the native sandbox: " + JSON.stringify(commandLine) + ". Do not replace, edit or summarize its execution. The runner prints the actual command output and a receipt. Maximum attempts: " + request.maxAttempts + ". Only after a nonzero command receipt, make relevant fixes and retry the same CommandLine if attempts remain. Do not run outside the sandbox, change the runner, weaken tests, or claim success without the receipt. Stop when the command passes or attempts are exhausted.\n<bridge-test-command>" + JSON.stringify({ commandLine, maxAttempts: request.maxAttempts }) + "</bridge-test-command>",
     async cleanup() {
-      await rm4(absolute, { force: true });
+      await rm5(absolute, { force: true });
       const content = await readFile7(exclude, "utf8");
       await writeFile6(exclude, content.split(/\r?\n/).filter((line) => line !== "/" + file3).join("\n"));
     }
@@ -41005,6 +41217,9 @@ var AgyExecutionAdapter = class {
     };
     const spawnCwd = hooks?.spawnWorkingDirectory ?? request.workingDirectory;
     const projectLaunch = hooks?.beforeSpawn?.();
+    if (projectLaunch?.mode === "create" && !hooks?.onProjectRegistration) {
+      return { taskId: request.taskId, status: "failed", error: { code: "AGY_PROJECT_UNVERIFIED", message: "Managed project creation requires registry verification" } };
+    }
     const spawnedAt = Date.now();
     let child;
     try {
@@ -41022,6 +41237,8 @@ var AgyExecutionAdapter = class {
     let uninspectedStdoutLoss = false;
     let uninspectedStderrLoss = false;
     let hookFailure;
+    let registrationTimer;
+    let registrationPending = projectLaunch?.mode === "create" && spawnedPid !== void 0;
     const stderrRedactor = {};
     let lastWasRedactedKey = false;
     let parseErrors = 0;
@@ -41047,6 +41264,15 @@ var AgyExecutionAdapter = class {
         recordHookFailure(error62);
       }
     };
+    const checkRegistration = (required2) => {
+      if (!registrationPending || hookFailure !== void 0 || hooks?.signal?.aborted || standaloneTermination)
+        return;
+      if (hooks.onProjectRegistration(required2)) {
+        registrationPending = false;
+        if (registrationTimer)
+          clearInterval(registrationTimer);
+      }
+    };
     const recordDenial = (candidate) => {
       observedDenial = pickHigherPriority(observedDenial, candidate);
     };
@@ -41067,6 +41293,9 @@ var AgyExecutionAdapter = class {
         hooks?.onEvent?.("stream.unparsed", { line: redactDiagnostic(line).slice(0, 4e3) });
         return;
       }
+      checkRegistration(true);
+      if (registrationPending)
+        return;
       const sanitized = sanitizePayload(source);
       const raw = sanitized.value;
       if (sanitized.truncated) {
@@ -41224,8 +41453,16 @@ var AgyExecutionAdapter = class {
           }, timeoutSeconds * 1e3);
           standaloneTimer.unref();
         }
+        if (registrationPending) {
+          safeInvoke(() => checkRegistration(false));
+          if (registrationPending && hookFailure === void 0) {
+            registrationTimer = setInterval(() => safeInvoke(() => checkRegistration(false)), 50);
+            registrationTimer.unref();
+          }
+        }
       }
       exitCode = await closePromise;
+      safeInvoke(() => checkRegistration(true));
       if (child.pid !== void 0) {
         const listObserved = process.platform === "win32" && this.options?.listProcesses ? async () => {
           const identities = await this.options.listProcesses();
@@ -41282,6 +41519,8 @@ var AgyExecutionAdapter = class {
         recordHookFailure(error62);
       }
     } finally {
+      if (registrationTimer)
+        clearInterval(registrationTimer);
       if (standaloneTimer)
         clearTimeout(standaloneTimer);
       hooks?.signal?.removeEventListener("abort", onAbort);
@@ -41564,17 +41803,17 @@ import path24 from "node:path";
 
 // dist/src/linux-executor.js
 import { accessSync, constants as constants6, realpathSync as realpathSync7, statSync as statSync3 } from "node:fs";
-import { access as access3, chmod as chmod3, lstat as lstat13, mkdtemp as mkdtemp4, readdir as readdir11, readlink, realpath as realpath10, rm as rm7 } from "node:fs/promises";
+import { access as access3, chmod as chmod3, lstat as lstat13, mkdtemp as mkdtemp4, readdir as readdir11, readlink, realpath as realpath10, rm as rm8 } from "node:fs/promises";
 import { spawn as spawn7, spawnSync } from "node:child_process";
-import { randomUUID as randomUUID12 } from "node:crypto";
+import { randomUUID as randomUUID13 } from "node:crypto";
 import os9 from "node:os";
 import path23 from "node:path";
 
 // dist/src/windows-executor.js
 import { spawn as spawn6 } from "node:child_process";
-import { lstat as lstat12, mkdir as mkdir9, mkdtemp as mkdtemp3, open as open8, readdir as readdir10, realpath as realpath9, rm as rm6, writeFile as writeFile8 } from "node:fs/promises";
+import { lstat as lstat12, mkdir as mkdir9, mkdtemp as mkdtemp3, open as open8, readdir as readdir10, realpath as realpath9, rm as rm7, writeFile as writeFile8 } from "node:fs/promises";
 import { constants as fsConstants2 } from "node:fs";
-import { randomUUID as randomUUID11 } from "node:crypto";
+import { randomUUID as randomUUID12 } from "node:crypto";
 import path22 from "node:path";
 import os8 from "node:os";
 
@@ -41788,6 +42027,7 @@ internal static class WindowsTestRunner
         public uint fileIndexHigh;
         public uint fileIndexLow;
         internal DriveGate gate;
+        internal bool workspaceTree;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int length; public IntPtr descriptor; public int inherit; }
@@ -41824,11 +42064,20 @@ internal static class WindowsTestRunner
         public uint attributes; public FileTime created, accessed, written; public uint volume, sizeHigh, sizeLow, links, indexHigh, indexLow;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData
+    {
+        public uint attributes; public FileTime created, accessed, written; public uint sizeHigh, sizeLow, reserved0, reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string alternateName;
+    }
+
     sealed class PinnedTarget : IDisposable
     {
         public Grant grant;
         public int maxFiles;
         public bool revokeLeaf;
+        public bool workspaceTree;
         readonly List<IntPtr> handles = new List<IntPtr>();
         public void Add(IntPtr value) { handles.Add(value); }
         public void Dispose() { for (int index = handles.Count - 1; index >= 0; index--) if (handles[index] != IntPtr.Zero) CloseHandle(handles[index]); handles.Clear(); }
@@ -41876,6 +42125,9 @@ internal static class WindowsTestRunner
     [StructLayout(LayoutKind.Sequential)] struct FileAttributeTagInfo { public uint attributes, tag; }
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandleEx(IntPtr handle, int kind, out FileAttributeTagInfo info, uint size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFileAttributes(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] static extern bool FindNextFileW(IntPtr search, out FindData data);
+    [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr search);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DefineDosDevice(uint flags, string name, string target);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint QueryDosDevice(string name, char[] target, uint max);
     [DllImport("secur32.dll")] static extern int LsaEnumerateLogonSessions(out uint count, out IntPtr sessions);
@@ -42066,7 +42318,7 @@ internal static class WindowsTestRunner
                     if (!root.directory) throw new Exception("Owned DOS alias root is not a directory");
                     string custom = "BLACK_GRAVITY.TEST." + nonce.ToString("D").ToUpperInvariant() + "." + kinds[selected].ToUpperInvariant();
                     RequireDosAbsent(custom);
-                    aliases[selected] = new AliasPlan { kind = kinds[selected], physicalRoot = root.path, customName = custom, drive = drive, aliasRoot = drive + "\\\\", customTarget = RawDosTarget(root.path), driveTarget = RawDosTarget(custom), volume = root.volume, fileIndexHigh = root.fileIndexHigh, fileIndexLow = root.fileIndexLow, gate = gate };
+                    aliases[selected] = new AliasPlan { kind = kinds[selected], physicalRoot = root.path, customName = custom, drive = drive, aliasRoot = drive + "\\\\", customTarget = RawDosTarget(root.path), driveTarget = RawDosTarget(custom), volume = root.volume, fileIndexHigh = root.fileIndexHigh, fileIndexLow = root.fileIndexLow, gate = gate, workspaceTree = roots[selected].workspaceTree };
                     gate = null; selected++;
                 }
                 finally { if (gate != null) { gate.ReleaseMutex(); gate.Close(); } }
@@ -42264,7 +42516,7 @@ internal static class WindowsTestRunner
             if (copyMaxFiles < 1) throw new Exception("Invalid repository discovery file limit");
             string copyPhysicalRoot = Path.GetFullPath(copyAlias.physicalRoot);
             var nestedRepos = new List<string>();
-            DiscoverNestedGitRepositories(copyPhysicalRoot, copyPhysicalRoot, copyMaxFiles, new int[] { 0 }, nestedRepos);
+            DiscoverNestedGitRepositories(copyPhysicalRoot, copyPhysicalRoot, copyMaxFiles, new int[] { 0 }, nestedRepos, copyAlias.workspaceTree);
             nestedRepos.Sort(StringComparer.OrdinalIgnoreCase);
             foreach (string nestedRepo in nestedRepos)
             {
@@ -42379,6 +42631,26 @@ internal static class WindowsTestRunner
         return ComputeSha256Hex(bytes).Substring(0, 32);
     }
 
+    static bool IsWorkspaceCopyName(string name, string rootKey)
+    {
+        if (String.Equals(name, "copy", StringComparison.OrdinalIgnoreCase)) return true;
+        string suffix = "-" + rootKey.Substring(0, 16);
+        if (name.Length <= suffix.Length || name.Length > 48 + suffix.Length ||
+            !name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return false;
+        string stem = name.Substring(0, name.Length - suffix.Length);
+        return System.Text.RegularExpressions.Regex.IsMatch(stem, @"\\A[A-Za-z0-9][A-Za-z0-9-]*\\z");
+    }
+
+    static bool WorkspaceCopyMatchesSource(string copy, string sourceDirectory, string rootKey)
+    {
+        string name = Path.GetFileName(copy);
+        if (String.Equals(name, "copy", StringComparison.OrdinalIgnoreCase)) return true;
+        string stem = System.Text.RegularExpressions.Regex.Replace(Path.GetFileName(sourceDirectory), @"[^A-Za-z0-9-]+", "-");
+        stem = stem.Substring(0, Math.Min(48, stem.Length)).Trim('-');
+        if (stem.Length == 0) stem = "repository";
+        return String.Equals(name, stem + "-" + rootKey.Substring(0, 16), StringComparison.OrdinalIgnoreCase);
+    }
+
     static bool OverlapsPath(string left, string right)
     {
         if (String.IsNullOrEmpty(left) || String.IsNullOrEmpty(right)) return false;
@@ -42402,11 +42674,10 @@ internal static class WindowsTestRunner
         catch { return false; }
         string copy = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar);
         string state = Path.GetFullPath(stateDirectory).TrimEnd(Path.DirectorySeparatorChar);
-        if (!String.Equals(Path.GetFileName(copy), "copy", StringComparison.OrdinalIgnoreCase)) return false;
         string workspaceDir = Path.GetDirectoryName(copy);
         if (String.IsNullOrEmpty(workspaceDir)) return false;
         string key = Path.GetFileName(workspaceDir);
-        if (!IsLowerHex(key, 32)) return false;
+        if (!IsLowerHex(key, 32) || !IsWorkspaceCopyName(Path.GetFileName(copy), key)) return false;
         string workspacesDir = Path.GetDirectoryName(workspaceDir);
         if (String.IsNullOrEmpty(workspacesDir) || !String.Equals(Path.GetFileName(workspacesDir), "workspaces", StringComparison.OrdinalIgnoreCase)) return false;
         string parentState = Path.GetDirectoryName(workspacesDir);
@@ -42482,7 +42753,8 @@ internal static class WindowsTestRunner
         {
             throw new Exception("Canonical workspace metadata identity mismatch");
         }
-        if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+        if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+            !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
         {
             throw new Exception("Canonical workspace rootKey does not match sourceDirectory");
         }
@@ -42530,7 +42802,7 @@ internal static class WindowsTestRunner
         bool requireBoth,
         int maxFiles)
     {
-        RawSecurityDescriptor rootDescriptor = ReadDacl(rootPin.grant.path);
+        RawSecurityDescriptor rootDescriptor = ReadDacl(rootPin);
         string actualDigest = DaclSha256(rootDescriptor);
         if (expectedNativeDaclSha256 != null && !String.Equals(actualDigest, expectedNativeDaclSha256, StringComparison.Ordinal))
         {
@@ -42614,13 +42886,13 @@ internal static class WindowsTestRunner
         int maxFiles,
         int[] count)
     {
-        foreach (string child in Directory.EnumerateFileSystemEntries(directory))
+        foreach (string child in PermissionChildren(directory, true))
         {
             if (++count[0] > maxFiles) throw new Exception("Canonical workspace exceeds the configured file limit");
-            using (var pin = new PinnedTarget { grant = new Grant { rights = "read" }, maxFiles = maxFiles })
+            using (var pin = new PinnedTarget { grant = new Grant { rights = "read" }, maxFiles = maxFiles, workspaceTree = true })
             {
-                ValidatePathComponents(child, pin, false, maxFiles);
-                CheckWorkspaceEntryDacl(ReadDacl(pin.grant.path), false, pin.grant.directory, allowedRead, allowedModify, requireBoth);
+                ValidatePathComponents(child, pin, false, maxFiles, enumeratedChild: true);
+                CheckWorkspaceEntryDacl(ReadDacl(pin), false, pin.grant.directory, allowedRead, allowedModify, requireBoth);
                 if (pin.grant.directory)
                 {
                     ValidateCanonicalWorkspaceChildren(pin.grant.path, allowedRead, allowedModify, requireBoth, maxFiles, count);
@@ -43590,7 +43862,15 @@ internal static class WindowsTestRunner
             uint copyAttrs = GetFileAttributes(fullCopy);
             if (copyAttrs == InvalidFileAttributes)
             {
-                return Marshal.GetLastWin32Error() == 2;
+                if (Marshal.GetLastWin32Error() != 2) return false;
+                // A stale lease must not treat a renamed fixed workspace as deleted.
+                try
+                {
+                    foreach (string sibling in Directory.EnumerateFileSystemEntries(workspaceDir))
+                        if (IsWorkspaceCopyName(Path.GetFileName(sibling), rootKey)) return false;
+                }
+                catch { return false; }
+                return true;
             }
             return false;
         }
@@ -43654,7 +43934,8 @@ internal static class WindowsTestRunner
         WorkspaceMeta meta = serializer.Deserialize<WorkspaceMeta>(File.ReadAllText(metadataPath, Encoding.UTF8));
         if (meta == null || meta.version != 1 || String.IsNullOrEmpty(meta.sourceDirectory) ||
             !String.Equals(meta.rootKey, rootKey, StringComparison.Ordinal) ||
-            !String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+            !String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+            !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
         {
             throw new Exception("Committed canonical workspace metadata identity mismatch");
         }
@@ -44091,8 +44372,8 @@ internal static class WindowsTestRunner
         bool readApplied = false, modifyApplied = false, holdCreated = false, leaseWritten = false;
         try
         {
-            readPin = PinGrant(new Grant { path = ws.copyPath, rights = "read" }, request.maxFiles);
-            modifyPin = PinGrant(new Grant { path = ws.copyPath, rights = "modify" }, request.maxFiles);
+            readPin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "read" }, request.maxFiles, true);
+            modifyPin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "modify" }, request.maxFiles, true);
             if (!SameIdentity(readPin.grant, modifyPin.grant)) throw new Exception("Canonical workspace identity changed during initialization");
 
             lease = new Lease
@@ -44371,7 +44652,8 @@ internal static class WindowsTestRunner
         }
         try
         {
-            if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+            if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+                !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
             {
                 reason = "Canonical workspace rootKey does not match sourceDirectory";
                 return WorkspaceInitCommitState.Inconclusive;
@@ -44410,7 +44692,7 @@ internal static class WindowsTestRunner
         try
         {
             CanonicalWorkspaceInfo ws = ValidateCommittedWorkspaceMetadata(lease, stateDirectory, serializer);
-            using (PinnedTarget pin = PinGrant(new Grant { path = ws.copyPath, rights = "read" }, RevokeFileBudget))
+            using (PinnedTarget pin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "read" }, RevokeFileBudget, true))
             {
                 if (!SameIdentity(lease.grants[0], pin.grant))
                 {
@@ -44509,18 +44791,79 @@ internal static class WindowsTestRunner
     // Cloud Files placeholders keep their path identity; links and unknown tags remain forbidden.
     static bool IsCloudTag(uint tag) { return (tag & 0xFFFF0FFF) == 0x9000001A; }
 
-    static void ValidatePathComponents(string full, PinnedTarget target, bool walkTree, int maxFiles, bool isRevoke = false)
+    // Keep extended paths local to permission-tree syscalls, not requests, identity
+    // records, or child-process paths. Bound the depth/handles of the recursive walk.
+    const int MaxWorkspacePermissionPath = 512;
+    const int LegacyDirectoryPathLimit = 248;
+    static readonly char[] InvalidPermissionLeafChars = Path.GetInvalidFileNameChars();
+    static readonly System.Text.RegularExpressions.Regex DeviceLeaf = new System.Text.RegularExpressions.Regex(
+        @"\\A(?:CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|(?:COM|LPT)[0-9\\u00B9\\u00B2\\u00B3]) *(?:\\.|\\z)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    static string PermissionWin32Path(string path, bool workspaceTree)
+    {
+        return workspaceTree && path.Length >= LegacyDirectoryPathLimit ? @"\\\\?\\" + path : path;
+    }
+
+    static string PermissionLeafName(string path)
+    {
+        return path.Substring(path.LastIndexOf('\\\\') + 1);
+    }
+
+    static IEnumerable<string> PermissionChildren(string directory, bool workspaceTree)
+    {
+        if (!workspaceTree)
+        {
+            foreach (string child in Directory.EnumerateFileSystemEntries(directory)) yield return child;
+            yield break;
+        }
+        // .NET Framework can reject either the enumerated full file path or the
+        // directory search. Use Unicode Win32 enumeration under the pinned local root.
+        FindData data;
+        IntPtr search = FindFirstFileW(@"\\\\?\\" + directory + @"\\*", out data);
+        if (search == InvalidHandle)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2) yield break; // No matching entries.
+            throw new Win32Exception(error, "Enumerate workspace permission directory");
+        }
+        try
+        {
+            do
+            {
+                string name = data.name;
+                if (name == "." || name == "..") continue;
+                if (String.IsNullOrEmpty(name) || name.Length > 255 || name.IndexOfAny(InvalidPermissionLeafChars) >= 0 ||
+                    name.EndsWith(".", StringComparison.Ordinal) || name.EndsWith(" ", StringComparison.Ordinal) || DeviceLeaf.IsMatch(name))
+                {
+                    throw new Exception("Workspace permission entry is not a canonical Windows filename");
+                }
+                string child = directory + "\\\\" + name;
+                if (child.Length > MaxWorkspacePermissionPath) throw new Exception("Workspace permission path exceeds the 512-character limit");
+                yield return child;
+            } while (FindNextFileW(search, out data));
+            int error = Marshal.GetLastWin32Error();
+            if (error != 18) throw new Win32Exception(error, "Continue workspace permission enumeration");
+        }
+        finally { FindClose(search); }
+    }
+
+    static void ValidatePathComponents(string full, PinnedTarget target, bool walkTree, int maxFiles, bool isRevoke = false, bool enumeratedChild = false)
     {
         RequireLocalAbsolutePath(full, "Permission target");
-        string canonical = Path.GetFullPath(full).TrimEnd(Path.DirectorySeparatorChar);
-        if (String.Equals(canonical + Path.DirectorySeparatorChar, Path.GetPathRoot(canonical), StringComparison.OrdinalIgnoreCase)) throw new Exception("Permission target cannot be a volume root");
-        string root = Path.GetPathRoot(canonical), tail = canonical.Substring(root.Length), current = root;
+        // Only names enumerated beneath an already pinned canonical workspace
+        // skip legacy Path normalization; caller-supplied roots never do.
+        bool extendedChild = target.workspaceTree && enumeratedChild && full.Length >= LegacyDirectoryPathLimit;
+        string canonical = extendedChild ? full : Path.GetFullPath(full).TrimEnd(Path.DirectorySeparatorChar);
+        string root = extendedChild ? canonical.Substring(0, 3) : Path.GetPathRoot(canonical);
+        if (String.Equals(canonical + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase)) throw new Exception("Permission target cannot be a volume root");
+        string tail = canonical.Substring(root.Length), current = root;
         if (tail.Length == 0) throw new Exception("Permission target cannot be a volume root");
         string[] pieces = tail.Split(new char[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
         for (int index = 0; index < pieces.Length; index++)
         {
-            current = Path.Combine(current, pieces[index]);
-            IntPtr handle = CreateFile(current, 0, FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+            current = extendedChild ? (index == 0 ? root : current + "\\\\") + pieces[index] : Path.Combine(current, pieces[index]);
+            IntPtr handle = CreateFile(PermissionWin32Path(current, target.workspaceTree), 0, FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
             if (handle == InvalidHandle) throw new Win32Exception(Marshal.GetLastWin32Error(), "Open permission target");
             try
             {
@@ -44552,32 +44895,32 @@ internal static class WindowsTestRunner
             }
             finally { if (handle != IntPtr.Zero && handle != InvalidHandle) CloseHandle(handle); }
         }
-        if (walkTree && target.grant.directory) ScanTree(canonical, maxFiles, new int[] { 0 });
+        if (walkTree && target.grant.directory) ScanTree(canonical, maxFiles, new int[] { 0 }, target.workspaceTree);
     }
 
-    static void ScanTree(string directory, int maxFiles, int[] count)
+    static void ScanTree(string directory, int maxFiles, int[] count, bool workspaceTree)
     {
-        foreach (string child in Directory.GetFileSystemEntries(directory))
+        foreach (string child in PermissionChildren(directory, workspaceTree))
         {
             if (++count[0] > maxFiles) throw new Exception("Permission directory exceeds the configured file limit");
-            var temporary = new PinnedTarget { grant = new Grant { rights = "read" } };
-            try { ValidatePathComponents(child, temporary, false, maxFiles); if (temporary.grant.directory) ScanTree(child, maxFiles, count); }
+            var temporary = new PinnedTarget { grant = new Grant { rights = "read" }, workspaceTree = workspaceTree };
+            try { ValidatePathComponents(child, temporary, false, maxFiles, enumeratedChild: true); if (temporary.grant.directory) ScanTree(child, maxFiles, count, workspaceTree); }
             finally { temporary.Dispose(); }
         }
     }
 
-    static void DiscoverNestedGitRepositories(string rootDirectory, string currentDirectory, int maxFiles, int[] count, List<string> discovered)
+    static void DiscoverNestedGitRepositories(string rootDirectory, string currentDirectory, int maxFiles, int[] count, List<string> discovered, bool workspaceTree)
     {
-        foreach (string child in Directory.GetFileSystemEntries(currentDirectory))
+        foreach (string child in PermissionChildren(currentDirectory, workspaceTree))
         {
             if (++count[0] > maxFiles) throw new Exception("Copy directory exceeds the configured file limit during repository discovery");
-            var temporary = new PinnedTarget { grant = new Grant { rights = "read" } };
+            var temporary = new PinnedTarget { grant = new Grant { rights = "read" }, workspaceTree = workspaceTree };
             try
             {
-                ValidatePathComponents(child, temporary, false, maxFiles);
+                ValidatePathComponents(child, temporary, false, maxFiles, enumeratedChild: true);
                 if (temporary.grant.directory)
                 {
-                    string name = Path.GetFileName(child);
+                    string name = PermissionLeafName(child);
                     if (String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase))
                     {
                         if (!String.Equals(currentDirectory, rootDirectory, StringComparison.OrdinalIgnoreCase))
@@ -44587,7 +44930,7 @@ internal static class WindowsTestRunner
                     }
                     else
                     {
-                        DiscoverNestedGitRepositories(rootDirectory, child, maxFiles, count, discovered);
+                        DiscoverNestedGitRepositories(rootDirectory, child, maxFiles, count, discovered, workspaceTree);
                     }
                 }
             }
@@ -44597,16 +44940,21 @@ internal static class WindowsTestRunner
 
     static PinnedTarget PinGrant(Grant supplied, int maxFiles)
     {
+        return PinPermissionGrant(supplied, maxFiles, false);
+    }
+
+    static PinnedTarget PinPermissionGrant(Grant supplied, int maxFiles, bool workspaceTree)
+    {
         if (supplied == null || (supplied.rights != "read" && supplied.rights != "modify")) throw new Exception("Invalid permission grant");
-        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles };
+        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles, workspaceTree = workspaceTree };
         try { ValidatePathComponents(supplied.path, target, Directory.Exists(supplied.path), maxFiles); return target; }
         catch { target.Dispose(); throw; }
     }
 
-    static PinnedTarget PinRevokeTarget(Grant supplied, int maxFiles)
+    static PinnedTarget PinRevokeTarget(Grant supplied, int maxFiles, bool workspaceTree)
     {
         if (supplied == null || (supplied.rights != "read" && supplied.rights != "modify")) throw new Exception("Invalid permission grant");
-        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles };
+        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles, workspaceTree = workspaceTree };
         try { ValidatePathComponents(supplied.path, target, false, maxFiles, true); return target; }
         catch { target.Dispose(); throw; }
     }
@@ -44618,8 +44966,9 @@ internal static class WindowsTestRunner
 
     static FileSystemRights RightsFor(Grant grant) { return grant.rights == "modify" ? FileSystemRights.Modify | FileSystemRights.Synchronize : FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize; }
 
-    static RawSecurityDescriptor ReadDacl(string path)
+    static RawSecurityDescriptor ReadDacl(PinnedTarget target)
     {
+        string path = PermissionWin32Path(target.grant.path, target.workspaceTree);
         uint needed;
         if (!GetFileSecurity(path, 4, null, 0, out needed) && Marshal.GetLastWin32Error() != 122) Check(false, "Measure target DACL");
         if (needed == 0 || needed > 1024 * 1024) throw new Exception("Invalid target DACL size");
@@ -44656,7 +45005,7 @@ internal static class WindowsTestRunner
     {
         if (!grant)
         {
-            using (PinnedTarget fresh = PinRevokeTarget(target.grant, RevokeFileBudget))
+            using (PinnedTarget fresh = PinRevokeTarget(target.grant, RevokeFileBudget, target.workspaceTree))
             {
                 if (!SameIdentity(target.grant, fresh.grant)) throw new Exception("Granted target identity changed");
                 AccessTree(fresh, identity, false, true, RevokeFileBudget, new int[] { 0 });
@@ -44672,7 +45021,7 @@ internal static class WindowsTestRunner
         try
         {
             // Read the stored descriptor: GetAccessControl infers inherited flags on legacy DACLs.
-            RawSecurityDescriptor descriptor = ReadDacl(target.grant.path);
+            RawSecurityDescriptor descriptor = ReadDacl(target);
             if (grant && !root && (descriptor.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0) return;
             RawAcl acl = descriptor.DiscretionaryAcl;
             bool changed = false;
@@ -44707,16 +45056,16 @@ internal static class WindowsTestRunner
                     // AR preserves AI in this non-propagating write; Windows consumes AR.
                     if ((storedFlags & ControlFlags.DiscretionaryAclAutoInherited) != 0) descriptor.SetFlags(storedFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
                     var data = new byte[descriptor.BinaryLength]; descriptor.GetBinaryForm(data, 0);
-                    Check(SetFileSecurity(target.grant.path, 4, data), "Write target DACL");
+                    Check(SetFileSecurity(PermissionWin32Path(target.grant.path, target.workspaceTree), 4, data), "Write target DACL");
                     descriptor.SetFlags(storedFlags);
-                    if (!SameDacl(descriptor, ReadDacl(target.grant.path))) throw new Exception("Target DACL update was not preserved exactly");
+                    if (!SameDacl(descriptor, ReadDacl(target))) throw new Exception("Target DACL update was not preserved exactly");
                 }
             }
         }
         catch (Exception error)
         {
             if (grant) throw;
-            rootFailure = Path.GetFileName(target.grant.path) + " DACL: " + error.Message;
+            rootFailure = PermissionLeafName(target.grant.path) + " DACL: " + error.Message;
         }
 
         // SetFileSecurity preserves stored ACEs but does not propagate to existing children.
@@ -44729,7 +45078,7 @@ internal static class WindowsTestRunner
         List<string> childFailures = null;
         try
         {
-            foreach (string child in Directory.EnumerateFileSystemEntries(target.grant.path))
+            foreach (string child in PermissionChildren(target.grant.path, target.workspaceTree))
             {
                 if (++count[0] > maxFiles)
                 {
@@ -44738,18 +45087,18 @@ internal static class WindowsTestRunner
                     AddCleanupFailure(childFailures, "Permission directory exceeds cleanup file limit");
                     break;
                 }
-                using (var pin = new PinnedTarget { grant = new Grant { rights = target.grant.rights }, maxFiles = maxFiles })
+                using (var pin = new PinnedTarget { grant = new Grant { rights = target.grant.rights }, maxFiles = maxFiles, workspaceTree = target.workspaceTree })
                 {
                     try
                     {
-                        ValidatePathComponents(child, pin, false, maxFiles, !grant);
+                        ValidatePathComponents(child, pin, false, maxFiles, !grant, enumeratedChild: true);
                         AccessTree(pin, identity, grant, false, maxFiles, count);
                     }
                     catch (Exception error)
                     {
                         if (grant) throw;
                         if (childFailures == null) childFailures = new List<string>();
-                        AddCleanupFailure(childFailures, Path.GetFileName(child) + ": " + error.Message);
+                        AddCleanupFailure(childFailures, PermissionLeafName(child) + ": " + error.Message);
                     }
                 }
             }
@@ -45473,9 +45822,9 @@ internal static class WindowsTestRunner
                     var initFailures = new List<string>();
                     if (!IsMissingOwnedTemporaryGrant(lease, lease.grants[0], stateDirectory))
                     {
-                        try { Access(new PinnedTarget { grant = lease.grants[0] }, new SecurityIdentifier(lease.modifyCapabilitySid), false); }
+                        try { Access(new PinnedTarget { grant = lease.grants[0], workspaceTree = true }, new SecurityIdentifier(lease.modifyCapabilitySid), false); }
                         catch (Exception error) { initFailures.Add("Modify capability ACL: " + error.Message); }
-                        try { Access(new PinnedTarget { grant = lease.grants[0] }, new SecurityIdentifier(lease.readCapabilitySid), false); }
+                        try { Access(new PinnedTarget { grant = lease.grants[0], workspaceTree = true }, new SecurityIdentifier(lease.readCapabilitySid), false); }
                         catch (Exception error) { initFailures.Add("Read capability ACL: " + error.Message); }
                     }
                     if (initFailures.Count == 0 && lease.mcpCustody != null)
@@ -45683,7 +46032,10 @@ internal static class WindowsTestRunner
                 AddGrant(requestedGrants, grant.path, grant.rights);
             }
             if (requestedGrants.Count > 23) throw new Exception("Too many permission grants");
-            foreach (Grant grant in requestedGrants) pins.Add(PinGrant(grant, request.maxFiles));
+            foreach (Grant grant in requestedGrants)
+                pins.Add(canonicalWorkspace != null && String.Equals(grant.path, cwd, StringComparison.OrdinalIgnoreCase)
+                    ? PinPermissionGrant(grant, request.maxFiles, true)
+                    : PinGrant(grant, request.maxFiles));
             profile = request.profile; leaseFile = Path.Combine(state, nonce.ToString("N") + ".json");
             controller = CurrentControllerIdentity(); aliases = CreateAliasPlan(nonce, controller, new PinnedTarget[] { pins[0], pins[1], pins[2] });
             result["pathMappings"] = PathMappings(aliases);
@@ -45999,10 +46351,10 @@ import { chmod as chmod2, lstat as lstat11, mkdir as mkdir8, open as open7, read
 import path21 from "node:path";
 
 // dist/src/portable-node.js
-import { createHash as createHash17, randomUUID as randomUUID10 } from "node:crypto";
+import { createHash as createHash17, randomUUID as randomUUID11 } from "node:crypto";
 import { spawn as spawn5 } from "node:child_process";
 import { constants as constants4 } from "node:fs";
-import { lstat as lstat10, mkdir as mkdir7, mkdtemp as mkdtemp2, open as open6, readdir as readdir8, realpath as realpath8, rename as rename3, rm as rm5, unlink as unlink4, writeFile as writeFile7 } from "node:fs/promises";
+import { lstat as lstat10, mkdir as mkdir7, mkdtemp as mkdtemp2, open as open6, readdir as readdir8, realpath as realpath8, rename as rename4, rm as rm6, unlink as unlink4, writeFile as writeFile7 } from "node:fs/promises";
 import os7 from "node:os";
 import path20 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -46135,7 +46487,7 @@ async function removeOwnedDirectory(directory, tempRoot, prefix, expected) {
   if (path20.dirname(canonical) !== tempRoot || !path20.basename(canonical).startsWith(prefix) || !current.isDirectory() || current.isSymbolicLink() || current.dev !== expected.dev || current.ino !== expected.ino) {
     fail("UNSAFE_PORTABLE_NODE_CACHE", "Temporary cleanup path escaped its intended location");
   }
-  await rm5(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  await rm6(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
 async function inspectReparsePoints(paths2) {
   if (process.platform !== "win32" || paths2.length === 0)
@@ -46448,7 +46800,7 @@ async function removeOwnedTemporary(root, temporary) {
     return;
   if (!info.isDirectory() || info.isSymbolicLink())
     fail("UNSAFE_PORTABLE_NODE_CACHE", "Portable Node temporary directory was replaced");
-  await rm5(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  await rm6(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
 function processAlive2(pid) {
   try {
@@ -46563,7 +46915,7 @@ async function acquirePreparationLock(root, descriptor) {
   const file3 = path20.join(root, ".portable-node-" + descriptor.buildId + "-" + descriptor.assets.node.sha256 + ".lock");
   for (let attempt = 0; attempt < 120; attempt++) {
     try {
-      const nonce = randomUUID10();
+      const nonce = randomUUID11();
       const record2 = { v: lockRecordVersion, pid: process.pid, nonce };
       const lockPayload = JSON.stringify(record2);
       const expectedSize = Buffer.byteLength(lockPayload, "utf8");
@@ -46643,7 +46995,7 @@ async function preparePortableNodeRuntime(options) {
       throw error62;
   }
   const release = await acquirePreparationLock(root, descriptor);
-  const temporary = path20.join(root, ".portable-node-" + randomUUID10());
+  const temporary = path20.join(root, ".portable-node-" + randomUUID11());
   try {
     try {
       return await resolvePortableNodeRuntime(root, descriptor);
@@ -46659,7 +47011,7 @@ async function preparePortableNodeRuntime(options) {
     }
     const final = path20.join(root, cacheLeafName(descriptor));
     try {
-      await rename3(temporary, final);
+      await rename4(temporary, final);
     } catch (error62) {
       if (error62.code !== "EEXIST" && error62.code !== "EPERM")
         throw error62;
@@ -47422,7 +47774,7 @@ async function compileController(temp, options) {
   }
 }
 async function writeRequest(directory, request) {
-  const file3 = path22.join(directory, "request-" + randomUUID11() + ".json");
+  const file3 = path22.join(directory, "request-" + randomUUID12() + ".json");
   await writeFile8(file3, JSON.stringify(request), { flag: "wx", mode: 384 });
   return file3;
 }
@@ -47472,7 +47824,7 @@ async function removeOwned(directories, temp) {
       if (stat4.dev !== expectedStat.dev || stat4.ino !== expectedStat.ino || stat4.birthtimeNs !== expectedStat.birthtimeNs) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage identity changed");
       }
-      await rm6(canonical, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm7(canonical, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch (error62) {
       failures.push(error62 instanceof Error ? error62.message : String(error62));
     }
@@ -47828,15 +48180,15 @@ async function executeWindowsTest(command2, copyDirectory, options) {
         if (existingMeta.windowsLpac) {
           await verifyFixedWorkspaceLpacPermissions(cwd, canonicalState);
         }
-        const initNonce = randomUUID11();
-        const capabilityNonce = randomUUID11();
+        const initNonce = randomUUID12();
+        const capabilityNonce = randomUUID12();
         const initHoldPath = path22.join(canonicalState, "windows-lpac-leases", initNonce.replaceAll("-", "") + ".hold");
         let initHoldReleased = false;
         const releaseInitHold = async () => {
           if (initHoldReleased)
             return;
           await assertNoLinkAncestryAsync(initHoldPath, canonicalState);
-          await rm6(initHoldPath, { force: true, maxRetries: 5, retryDelay: 100 });
+          await rm7(initHoldPath, { force: true, maxRetries: 5, retryDelay: 100 });
           initHoldReleased = true;
         };
         const recoverFailedInit = async () => {
@@ -47935,7 +48287,7 @@ async function executeWindowsTest(command2, copyDirectory, options) {
     scratchStat = await lstat12(scratch, { bigint: true });
     const staged = await stageWindowsCommand(command2, runtime, { maxBytes: options.maxRuntimeBytes, maxFiles: options.maxRuntimeFiles ?? maxFiles }, runtimeSelection);
     const grants = await grantPaths(selection, [...options.protectedPaths ?? [], canonicalState, ...runtimeSelection.portableNodeCacheDirectory ? [runtimeSelection.portableNodeCacheDirectory] : []], maxFiles);
-    const nonce = randomUUID11(), systemRoot = process.env.SystemRoot || "C:\\Windows";
+    const nonce = randomUUID12(), systemRoot = process.env.SystemRoot || "C:\\Windows";
     const environment = {
       SystemRoot: systemRoot,
       WINDIR: systemRoot,
@@ -48505,7 +48857,7 @@ async function removeOwnedScratch(directory, expectedStat, temp, restorePermissi
   if (restorePermissions) {
     await restoreScratchDirectoryPermissions(canonical);
   }
-  await rm7(canonical, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await rm8(canonical, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 function isProcessGroupGone(pgid) {
   try {
@@ -48643,7 +48995,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
   const sortedDirs = [...protectedDirSet].sort((a, b) => a.length - b.length || a.localeCompare(b));
   const protectedDirs = sortedDirs.filter((dir) => !sortedDirs.some((parent) => parent !== dir && contains2(parent, dir)));
   const protectedFiles = [...protectedFileSet].sort();
-  const nonce = randomUUID12();
+  const nonce = randomUUID13();
   const preSpawnFailure = (errorMessage) => ({
     nonce,
     sandbox: "linux-bwrap",
@@ -59186,7 +59538,7 @@ var EMPTY_COMPLETION_RESULT = {
 };
 
 // dist/src/state-store.js
-import { createHash as createHash23, randomUUID as randomUUID13 } from "node:crypto";
+import { createHash as createHash23, randomUUID as randomUUID14 } from "node:crypto";
 import { closeSync as closeSync4, lstatSync as lstatSync7, mkdirSync as mkdirSync6, openSync as openSync4, readFileSync as readFileSync6, readdirSync as readdirSync5, realpathSync as realpathSync9, renameSync as renameSync6, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "node:fs";
 import path27 from "node:path";
 
@@ -59635,7 +59987,7 @@ function extractCopyHints(raw) {
   return hints;
 }
 function copyLockName(copyDirectory, platform = process.platform) {
-  return "copy-" + createHash23("sha256").update(copyIdentity(copyDirectory, platform)).digest("hex");
+  return "copy-" + createHash23("sha256").update(workspaceCopyLockPath(copyDirectory, platform)).digest("hex");
 }
 function processAlive3(pid) {
   try {
@@ -59741,7 +60093,7 @@ var StateStore = class {
   }
   probeWritable() {
     readdirSync5(this.directory);
-    const probeFile = path27.join(this.directory, ".startup-probe-" + randomUUID13());
+    const probeFile = path27.join(this.directory, ".startup-probe-" + randomUUID14());
     writeFileSync7(probeFile, "", { flag: "wx", mode: 384 });
     rmSync6(probeFile);
   }
@@ -59812,7 +60164,7 @@ var StateStore = class {
     const canonical = preauthorizedIntegrationRoots(JSON.stringify([directory]))[0];
     const release = this.acquire("integration-approvals");
     const target = path27.join(this.directory, "integration-approvals.json");
-    const temporary = target + "." + randomUUID13() + ".tmp";
+    const temporary = target + "." + randomUUID14() + ".tmp";
     try {
       const roots = this.loadIntegrationRoots();
       if (roots.includes(canonical))
@@ -59878,7 +60230,7 @@ var StateStore = class {
       throw new BridgeError("INVALID_STATE", "Invalid sandbox policy snapshot");
     }
     const target = path27.join(this.directory, "sandbox-policy.json");
-    const temporary = target + "." + randomUUID13() + ".tmp";
+    const temporary = target + "." + randomUUID14() + ".tmp";
     try {
       this.loadSandboxPolicy();
       writeFileSync7(temporary, JSON.stringify(validated), { flag: "wx", mode: 384, flush: true });
@@ -59891,7 +60243,7 @@ var StateStore = class {
     const { file: file3, lock, schema } = this.modelSelectionTarget(provider);
     const selection = schema.parse({ version: 1, model });
     const release = this.acquire(lock);
-    const temporary = file3 + "." + randomUUID13() + ".tmp";
+    const temporary = file3 + "." + randomUUID14() + ".tmp";
     try {
       this.loadModel(provider);
       writeFileSync7(temporary, JSON.stringify(selection), { flag: "wx", mode: 384, flush: true });
@@ -59929,7 +60281,7 @@ var StateStore = class {
       const staged = [];
       for (let i = 0; i < entries2.length; i++) {
         const target = targets[i];
-        const temporary = target + "." + randomUUID13() + ".tmp";
+        const temporary = target + "." + randomUUID14() + ".tmp";
         temporaries.push(temporary);
         writeFileSync7(temporary, entries2[i].content, { flag: "wx", mode: 384, flush: true });
         staged.push({ temporary, target, taskId: entries2[i].taskId });
@@ -59948,7 +60300,7 @@ var StateStore = class {
     }
   }
   writeSnapshot(target, task2, preserveRedacted = false) {
-    const temporary = target + "." + randomUUID13() + ".tmp";
+    const temporary = target + "." + randomUUID14() + ".tmp";
     try {
       writeFileSync7(temporary, this.formatSnapshot(task2, preserveRedacted), { flag: "wx", mode: 384, flush: true });
       replaceStateFile2(temporary, target);
@@ -60252,7 +60604,7 @@ var StateStore = class {
   acquire(name) {
     if (!/^[a-zA-Z0-9-]+$/.test(name))
       throw new BridgeError("INVALID_STATE", "Invalid lock name");
-    const file3 = path27.join(this.directory, name + ".lock"), token = randomUUID13();
+    const file3 = path27.join(this.directory, name + ".lock"), token = randomUUID14();
     const root = lstatSync7(this.directory, { bigint: true });
     const busy = () => new BridgeError("STATE_BUSY", "Another operation owns this task or copy, or its lock cannot be verified");
     const checkRoot = () => {
@@ -60308,7 +60660,7 @@ var StateStore = class {
       const observed = inspect(file3);
       if (processAlive3(observed.pid))
         throw busy();
-      const gate = file3 + ".recovery", gateToken = randomUUID13();
+      const gate = file3 + ".recovery", gateToken = randomUUID14();
       try {
         writeFileSync7(gate, JSON.stringify({ pid: process.pid, token: gateToken }), { flag: "wx", mode: 384, flush: true });
       } catch {
@@ -62358,7 +62710,7 @@ Integration modifies the original. Confirm only after reviewing the patch and th
 
 // dist/src/group-store.js
 import { lstatSync as lstatSync9, readdirSync as readdirSync6, readFileSync as readFileSync8, realpathSync as realpathSync10, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "node:fs";
-import { randomUUID as randomUUID14 } from "node:crypto";
+import { randomUUID as randomUUID15 } from "node:crypto";
 import path29 from "node:path";
 var GroupStore = class {
   state;
@@ -62414,11 +62766,11 @@ var GroupStore = class {
     }
   }
   list() {
-    this.file(randomUUID14());
+    this.file(randomUUID15());
     return readdirSync6(this.root).filter((name) => /^group-[a-f0-9-]{36}\.json$/.test(name)).map((name) => this.read(name.slice(6, -5)));
   }
   write(record2) {
-    const validated = groupRecordSchema.parse(record2), file3 = this.file(record2.groupId), temporary = file3 + "." + randomUUID14() + ".tmp";
+    const validated = groupRecordSchema.parse(record2), file3 = this.file(record2.groupId), temporary = file3 + "." + randomUUID15() + ".tmp";
     try {
       try {
         this.read(record2.groupId);
@@ -62435,7 +62787,7 @@ var GroupStore = class {
 };
 
 // dist/src/group-manager.js
-import { createHash as createHash24, randomUUID as randomUUID15 } from "node:crypto";
+import { createHash as createHash24, randomUUID as randomUUID16 } from "node:crypto";
 import { setTimeout as delay2 } from "node:timers/promises";
 import path30 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -62497,7 +62849,7 @@ var GroupManager = class {
   tasks;
   config;
   store;
-  ownerId = randomUUID15();
+  ownerId = randomUUID16();
   loops = /* @__PURE__ */ new Map();
   stopped = false;
   waiting = 0;
@@ -62599,7 +62951,7 @@ var GroupManager = class {
           toNode: input2.toNode,
           text: input2.text,
           sha256: createHash24("sha256").update(input2.text).digest("hex"),
-          transportId: randomUUID15(),
+          transportId: randomUUID16(),
           state: allowed ? "pending" : "failed",
           ...!allowed ? { error: { code: "PEER_ROUTE_DENIED", message: "This directed peer route was not selected" } } : {}
         });
@@ -63146,16 +63498,16 @@ var GroupManager = class {
 };
 
 // dist/src/task-manager.js
-import { createHash as createHash28, randomUUID as randomUUID18 } from "node:crypto";
-import { createReadStream as createReadStream6, existsSync as existsSync4, rmSync as rmSync8 } from "node:fs";
+import { createHash as createHash28, randomUUID as randomUUID19 } from "node:crypto";
+import { createReadStream as createReadStream6, existsSync as existsSync4, renameSync as renameSync8, rmSync as rmSync8 } from "node:fs";
 import { lstat as lstat18, readdir as readdir15 } from "node:fs/promises";
 import path34 from "node:path";
 import os12 from "node:os";
 
 // dist/src/craft.js
-import { randomUUID as randomUUID16 } from "node:crypto";
+import { randomUUID as randomUUID17 } from "node:crypto";
 import { existsSync as existsSync3 } from "node:fs";
-import { cp, lstat as lstat16, mkdir as mkdir10, readFile as readFile10, rename as rename4, rm as rm8 } from "node:fs/promises";
+import { cp, lstat as lstat16, mkdir as mkdir10, readFile as readFile10, rename as rename5, rm as rm9 } from "node:fs/promises";
 import path32 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
@@ -63517,23 +63869,23 @@ async function cachedSnapshot(source, stateDirectory) {
         return cached2;
     } catch {
     }
-    await rm8(target, { recursive: true, force: true });
+    await rm9(target, { recursive: true, force: true });
   }
   await mkdir10(parent, { recursive: true, mode: 448 });
-  const temporary = path32.join(parent, `.tmp-${randomUUID16()}`);
+  const temporary = path32.join(parent, `.tmp-${randomUUID17()}`);
   try {
     await cp(source.root, temporary, { recursive: true, errorOnExist: true, force: false });
     const copied = await verifyCraftSnapshot(temporary);
     if (copied.manifestSha256 !== source.manifestSha256)
       throw new BridgeError("CRAFT_SNAPSHOT_INVALID", "Cached manifest differs from the installed snapshot");
     try {
-      await rename4(temporary, target);
+      await rename5(temporary, target);
     } catch (error62) {
       if (!existsSync3(target))
         throw error62;
     }
   } finally {
-    await rm8(temporary, { recursive: true, force: true });
+    await rm9(temporary, { recursive: true, force: true });
   }
   return verifyCraftSnapshot(target);
 }
@@ -63672,9 +64024,9 @@ function mergePermanentSkills(permanent, supplied) {
 }
 
 // dist/src/workspace-archive.js
-import { createHash as createHash26, randomUUID as randomUUID17 } from "node:crypto";
+import { createHash as createHash26, randomUUID as randomUUID18 } from "node:crypto";
 import { lstatSync as lstatSync10, realpathSync as realpathSync11, renameSync as renameSync7 } from "node:fs";
-import { chmod as chmod4, lstat as lstat17, mkdir as mkdir11, open as open9, readdir as readdir14, readFile as readFile11, realpath as realpath12, rm as rm9, writeFile as writeFile9 } from "node:fs/promises";
+import { chmod as chmod4, lstat as lstat17, mkdir as mkdir11, open as open9, readdir as readdir14, readFile as readFile11, realpath as realpath12, rm as rm10, writeFile as writeFile9 } from "node:fs/promises";
 import path33 from "node:path";
 var ARCHIVE_MANIFEST_FILE_NAME = "manifest.json";
 var ARCHIVE_PATCH_FILE_NAME = "patch.diff";
@@ -63787,12 +64139,12 @@ async function writeImmutableBlob(blobsDir, sha256, bytes) {
     if (error62.code !== "ENOENT")
       throw error62;
   }
-  const temp = path33.join(blobsDir, `${sha256}.${randomUUID17()}.tmp`);
+  const temp = path33.join(blobsDir, `${sha256}.${randomUUID18()}.tmp`);
   try {
     await writeFile9(temp, bytes, { flag: "wx", mode: 384 });
     renameSync7(temp, target);
   } finally {
-    await rm9(temp, { force: true }).catch(() => {
+    await rm10(temp, { force: true }).catch(() => {
     });
   }
 }
@@ -63937,22 +64289,22 @@ async function archiveTaskCheckpoint(params) {
     throw new BridgeError("CHECKPOINT_INVALID", "Preview patch digest mismatch while archiving");
   }
   const patchPath = path33.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
-  const patchTmp = `${patchPath}.${randomUUID17()}.tmp`;
+  const patchTmp = `${patchPath}.${randomUUID18()}.tmp`;
   try {
     await writeFile9(patchTmp, patchBytes, { flag: "wx", mode: 384 });
     renameSync7(patchTmp, patchPath);
   } finally {
-    await rm9(patchTmp, { force: true }).catch(() => {
+    await rm10(patchTmp, { force: true }).catch(() => {
     });
   }
   if (receiptBytes) {
     const receiptArchivePath = path33.join(archiveDir, ARCHIVE_RECEIPT_FILE_NAME);
-    const receiptTmp = `${receiptArchivePath}.${randomUUID17()}.tmp`;
+    const receiptTmp = `${receiptArchivePath}.${randomUUID18()}.tmp`;
     try {
       await writeFile9(receiptTmp, receiptBytes, { flag: "wx", mode: 384 });
       renameSync7(receiptTmp, receiptArchivePath);
     } finally {
-      await rm9(receiptTmp, { force: true }).catch(() => {
+      await rm10(receiptTmp, { force: true }).catch(() => {
       });
     }
   }
@@ -63992,12 +64344,12 @@ async function archiveTaskCheckpoint(params) {
     manifestSha256: computeManifestDigest(payload)
   });
   const manifestPath = path33.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
-  const manifestTmp = `${manifestPath}.${randomUUID17()}.tmp`;
+  const manifestTmp = `${manifestPath}.${randomUUID18()}.tmp`;
   try {
     await writeFile9(manifestTmp, JSON.stringify(manifest) + "\n", { flag: "wx", mode: 384 });
     renameSync7(manifestTmp, manifestPath);
   } finally {
-    await rm9(manifestTmp, { force: true }).catch(() => {
+    await rm10(manifestTmp, { force: true }).catch(() => {
     });
   }
   await loadVerifiedTaskArchive(params.stateDirectory, taskId, {
@@ -64140,7 +64492,7 @@ async function removeTaskArchive(stateDirectory, taskId) {
   const canonicalState = await realpath12(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   await assertNoLinkAncestryAsync(archiveDir, canonicalState);
-  await rm9(archiveDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await rm10(archiveDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 function previewFromArchive(archive) {
   return {
@@ -64308,6 +64660,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       validRelative(file3.path);
   }
   const workspace = canonicalWorkspacePaths(params.stateDirectory, manifest.sourceDirectory);
+  assertLegacyWorkspaceMoved(workspace);
   await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
   await assertNoLinkAncestryAsync(workspace.gitDirectory, workspace.stateDirectory);
   const existingGit = await lstat17(workspace.gitDirectory).catch((error62) => {
@@ -64365,7 +64718,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
     await copyGit(restoredProject, ["-c", "init.templateDir=", "init", "--bare", "--quiet", workspace.gitDirectory]);
     await mkdir11(path33.join(workspace.gitDirectory, "info"), { recursive: true });
     await writeFile9(path33.join(workspace.gitDirectory, "info", "attributes"), "* -text !working-tree-encoding -ident\n", { flag: "wx", mode: 384 });
-    const baselineWorktree = path33.join(workspace.gitDirectory, "restore-baseline-" + randomUUID17());
+    const baselineWorktree = path33.join(workspace.gitDirectory, "restore-baseline-" + randomUUID18());
     await mkdir11(baselineWorktree, { mode: 448 });
     try {
       for (const entry2 of manifest.baseline) {
@@ -64395,7 +64748,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
         "baseline"
       ]);
     } finally {
-      await rm9(baselineWorktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm10(baselineWorktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     for (const entry2 of manifest.files) {
       const target = path33.join(workspace.copyDirectory, ...validRelative(entry2.path).split("/"));
@@ -64527,6 +64880,7 @@ var NON_RESUMABLE_ERROR_CODES = /* @__PURE__ */ new Set([
   "AGY_PROJECT_SETTINGS_UNSUPPORTED",
   "AGY_PROJECT_UNVERIFIED",
   "AGY_PROJECT_MISSING",
+  "AGY_PROJECT_REQUIRED",
   "READ_ONLY_VIOLATION",
   "CHANGE_LIMIT_EXCEEDED",
   "BLOCKED_FILE_DETECTED",
@@ -64581,7 +64935,7 @@ var TaskManager = class {
   waiting = 0;
   batching = 0;
   stopped = false;
-  inboxOwnerId = randomUUID18();
+  inboxOwnerId = randomUUID19();
   flushingInboxes = /* @__PURE__ */ new Set();
   claimingMessages = /* @__PURE__ */ new Set();
   busyProjects = /* @__PURE__ */ new Set();
@@ -64639,6 +64993,7 @@ var TaskManager = class {
   }
   linuxBwrapStatus;
   agyProjectsDirectory;
+  creatingAgyProjects = /* @__PURE__ */ new Set();
   constructor(adapter, config2, executor, runtimeOptions) {
     this.adapter = adapter;
     this.config = config2;
@@ -64754,13 +65109,18 @@ var TaskManager = class {
     const cli = executor.cliAdapter;
     if (!cli.getDiscovery())
       await cli.discover();
-    return this.withAgyProjectLock(sourceDirectory, () => planAgyProjectLaunch({
-      ...this.agyProjectCheck(sourceDirectory),
-      cli,
-      continuation,
-      binding,
-      copyConfigCheck: continuation ? "if-present" : "skip"
-    }));
+    const plan = this.withAgyProjectLock(sourceDirectory, () => {
+      if (!continuation && this.creatingAgyProjects.has(copyIdentity(sourceDirectory)))
+        return void 0;
+      return planAgyProjectLaunch({
+        ...this.agyProjectCheck(sourceDirectory),
+        cli,
+        continuation,
+        binding,
+        copyConfigCheck: continuation ? "if-present" : "skip"
+      });
+    });
+    return plan?.mode === "reuse" ? binding ?? plan.binding : void 0;
   }
   async verifyLaunchedAgyProject(sourceDirectory, binding) {
     for (let attempt = 0; ; attempt++) {
@@ -64903,19 +65263,93 @@ var TaskManager = class {
     return copyLockName(project.copyDirectory);
   }
   projectKey(project) {
-    return copyIdentity(project.copyDirectory);
+    return workspaceCopyLockPath(project.copyDirectory);
   }
   isProjectBusy(project) {
     return this.busyProjects.has(this.projectKey(project));
   }
   sameCanonicalCopy(a, b) {
-    return copyIdentity(a.copyDirectory) === copyIdentity(b.copyDirectory);
+    return this.projectKey(a) === this.projectKey(b);
+  }
+  archiveCopyMatches(directory, project) {
+    if (copyIdentity(directory) === copyIdentity(project.copyDirectory))
+      return true;
+    return Boolean(project.workspaceStateDirectory) && copyIdentity(directory) === copyIdentity(legacyWorkspaceCopyPath(project.copyDirectory)) && isOwnedWorkspacePath(project.copyDirectory, "copy", [project.workspaceStateDirectory], project.sourceDirectory);
+  }
+  rebaseFixedCopy(task2, from, to) {
+    if (!task2.project?.workspaceStateDirectory || copyIdentity(task2.project.copyDirectory) !== copyIdentity(from))
+      return;
+    task2.project.copyDirectory = to;
+    if (task2.record.copyDirectory && copyIdentity(task2.record.copyDirectory) === copyIdentity(from)) {
+      task2.record.copyDirectory = to;
+    }
+  }
+  // Run under the existing per-copy lock. The directory rename is the only layout change;
+  // snapshots, archive manifests and receipts can still contain their original paths.
+  async moveLegacyWorkspace(source, task2) {
+    const workspace = canonicalWorkspacePaths(this.config.stateDirectory, source);
+    const from = legacyWorkspaceCopyPath(workspace.copyDirectory);
+    const to = workspace.copyDirectory;
+    const legacyExists = workspaceDirectoryPresent(from, workspace.stateDirectory);
+    const namedExists = workspaceDirectoryPresent(to, workspace.stateDirectory);
+    if (!legacyExists) {
+      if (namedExists && task2)
+        this.rebaseFixedCopy(task2, from, to);
+      return;
+    }
+    if (namedExists)
+      throw new BridgeError("TASK_NOT_READY", "Both fixed copy layouts exist; refusing to move or overwrite either directory");
+    const legacy = { ...workspace, copyDirectory: from };
+    this.refresh();
+    if (this.hasQuarantinedCopySibling(legacy) || this.hasQuarantinedCopySibling(workspace) || [...this.tasks.values()].some((other) => other !== task2 && copyIdentity(other.record.workingDirectory) === copyIdentity(source) && !terminal3.has(other.record.status) && other.record.status !== "queued")) {
+      throw new BridgeError("TASK_NOT_READY", "Another snapshot or operation blocks moving the fixed copy");
+    }
+    const hasBaseline = workspaceDirectoryPresent(workspace.gitDirectory, workspace.stateDirectory);
+    assertNoLinkAncestrySync(workspace.metadataPath, workspace.stateDirectory);
+    const meta3 = readWorkspaceMetadata(workspace.metadataPath);
+    if (meta3 ? meta3.rootKey !== workspace.rootKey || copyIdentity(meta3.sourceDirectory) !== copyIdentity(source) : hasBaseline || (await readdir15(from)).length > 0) {
+      throw new BridgeError("INVALID_STATE", "Legacy fixed copy does not have matching workspace metadata");
+    }
+    if (process.platform === "win32") {
+      await this.nativeRecovery;
+      await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true });
+    }
+    await this.assertNoPendingMcpCustody(from);
+    const executionStates = new Set([...this.tasks.values()].flatMap((other) => other.project?.executionStateDirectory && copyIdentity(other.project.copyDirectory) === copyIdentity(from) ? [other.project.executionStateDirectory] : []));
+    for (const state of executionStates)
+      await assertNoPendingMcpCustodyForCopy(state, from);
+    if (hasBaseline) {
+      await checkFenceMarker(legacy);
+      if (await readLineEndingConversionsMarker(legacy)) {
+        const owner = meta3?.currentTaskId && this.tasks.get(meta3.currentTaskId);
+        if (!owner || owner.record.error?.code !== "SERVER_RESTARTED" || !owner.project || copyIdentity(owner.project.copyDirectory) !== copyIdentity(from)) {
+          throw new BridgeError("LINE_ENDINGS_UNRESTORED", "Confirm cleanup and restore line endings before moving the fixed copy");
+        }
+        await this.recoverInterruptedCheckpointUnderLock(owner);
+      }
+    }
+    const cleanup = await this.confirmRootCleanupForRelease(legacy);
+    if (!cleanup.confirmed)
+      throw this.unverifiedCleanupError(cleanup.blockingTaskIds);
+    if (meta3?.windowsLpac)
+      await verifyFixedWorkspaceLpacPermissions(from, workspace.stateDirectory);
+    else if (process.platform === "win32" && meta3) {
+      throw new BridgeError("WINDOWS_LPAC_PERMISSIONS_INVALID", "Legacy fixed copy has no verified Windows LPAC baseline");
+    }
+    if (!workspaceDirectoryPresent(from, workspace.stateDirectory) || workspaceDirectoryPresent(to, workspace.stateDirectory)) {
+      throw new BridgeError("TASK_NOT_READY", "Fixed copy layout changed during migration");
+    }
+    renameSync8(from, to);
+    for (const related of this.tasks.values())
+      this.rebaseFixedCopy(related, from, to);
+    if (meta3?.windowsLpac)
+      await verifyFixedWorkspaceLpacPermissions(to, workspace.stateDirectory);
   }
   lineageKey(task2) {
     if (task2.project?.lineageId)
       return task2.project.lineageId;
     if (task2.project)
-      return copyIdentity(task2.project.copyDirectory);
+      return this.projectKey(task2.project);
     return task2.record.taskId;
   }
   sameLineage(a, b) {
@@ -65070,7 +65504,6 @@ var TaskManager = class {
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");
     }
-    const copyKey = copyIdentity(project.copyDirectory);
     for (const other of this.tasks.values()) {
       if (excludeTaskId && other.record.taskId === excludeTaskId)
         continue;
@@ -65081,7 +65514,7 @@ var TaskManager = class {
         if (other.record.processCleanup?.verified === false) {
           throw this.unverifiedCleanupError([other.record.taskId]);
         }
-      } else if (!other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey && terminal3.has(other.record.status) && this.recordBlocksCleanup(other.record)) {
+      } else if (!other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project) && terminal3.has(other.record.status) && this.recordBlocksCleanup(other.record)) {
         throw this.unverifiedCleanupError([other.record.taskId]);
       }
     }
@@ -65123,7 +65556,7 @@ var TaskManager = class {
       expectedManifestSha256: task2.project.archiveSha256,
       verifyAllBlobs
     });
-    if (archive.manifest.sourceDirectory !== task2.project.sourceDirectory || copyIdentity(archive.manifest.copyDirectory) !== copyIdentity(task2.project.copyDirectory)) {
+    if (archive.manifest.sourceDirectory !== task2.project.sourceDirectory || !this.archiveCopyMatches(archive.manifest.copyDirectory, task2.project)) {
       throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint workspace identity mismatch for task ${task2.record.taskId}`);
     }
     return archive;
@@ -65149,12 +65582,12 @@ var TaskManager = class {
     throw new BridgeError("TASK_NOT_FOUND", notFoundMessage);
   }
   hasQuarantinedCopySibling(project) {
-    const copyId = copyIdentity(project.copyDirectory);
+    const copyId = this.projectKey(project);
     const gitId = copyIdentity(project.gitDirectory);
     for (const entry2 of this.quarantined.values()) {
       for (const hint of entry2.copyHints) {
         const hintId = copyIdentity(hint);
-        if (hintId === copyId || hintId === gitId) {
+        if (workspaceCopyLockPath(hint) === copyId || hintId === gitId) {
           return true;
         }
       }
@@ -65196,11 +65629,21 @@ var TaskManager = class {
         const cached2 = legacy ? this.state.loadSanitized(item.record.taskId, legacy) : void 0;
         if (cached2)
           Object.assign(item, cached2);
+        if (item.project?.workspaceStateDirectory && path34.basename(item.project.copyDirectory) === "copy") {
+          const from = item.project.copyDirectory;
+          try {
+            const workspace = canonicalWorkspacePaths(item.project.workspaceStateDirectory, item.project.sourceDirectory);
+            if (copyIdentity(from) === copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory)) && !workspaceDirectoryPresent(from, workspace.stateDirectory) && workspaceDirectoryPresent(workspace.copyDirectory, workspace.stateDirectory)) {
+              this.rebaseFixedCopy(item, from, workspace.copyDirectory);
+            }
+          } catch {
+          }
+        }
         const ownProject = item.project;
         let hadProjectProofMarker = false;
         if (item.project) {
           hadProjectProofMarker = Boolean(item.project.modelProofFailure);
-          const lKey = item.project.lineageId ?? copyIdentity(item.project.copyDirectory);
+          const lKey = item.project.lineageId ?? this.projectKey(item.project);
           const proof = lineageProofFailures.get(lKey) ?? item.project.modelProofFailure ?? this.modelProofFailure(item.record);
           if (proof) {
             lineageProofFailures.set(lKey, proof);
@@ -65837,7 +66280,7 @@ var TaskManager = class {
             const manifest = await archiveTaskCheckpoint({
               stateDirectory: this.config.stateDirectory,
               taskId: contextSource.record.taskId,
-              lineageId: contextSource.project.lineageId ?? randomUUID18(),
+              lineageId: contextSource.project.lineageId ?? randomUUID19(),
               mode: contextSource.record.mode ?? "write",
               project: contextSource.project,
               limits: this.config,
@@ -65901,6 +66344,18 @@ var TaskManager = class {
           options.parentArchiveSha256 = previous.project.archiveSha256;
         }
       }
+      if (!hasActiveOnRoot && (!previous || previous.project?.workspaceStateDirectory) && workspaceDirectoryPresent(legacyWorkspaceCopyPath(canonical.copyDirectory), canonical.stateDirectory)) {
+        const releaseMigration = transientProjectRelease ? void 0 : this.state.acquire(copyLockName(canonical.copyDirectory));
+        try {
+          if (!previous)
+            await this.ensureRootReadyForReuse(workingDirectory, { lockHeld: true });
+          await this.moveLegacyWorkspace(workingDirectory);
+          if (previous)
+            previous = this.requireTask(previous.record.taskId);
+        } finally {
+          releaseMigration?.();
+        }
+      }
       const agyProject = await this.admitAgyProject(executor, workingDirectory, !!previous, previous?.record.agyProject);
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const candidates = [...this.tasks.values()].filter((task2) => terminal3.has(task2.record.status) && task2 !== contextSource && !this.hasPendingInbox(task2.record) && !(options.sourceMessage && task2 === previous));
@@ -65942,7 +66397,7 @@ var TaskManager = class {
         options.outputSchema = void 0;
         options.artifactPaths = void 0;
       }
-      const taskId = randomUUID18();
+      const taskId = randomUUID19();
       options.group = options.groupAdmission ? { ...options.groupAdmission, rootTaskId: taskId } : previous?.record.group && structuredClone(previous.record.group);
       delete options.groupAdmission;
       const isAgyExecutor = executor instanceof AgyExecutionAdapter;
@@ -66197,7 +66652,7 @@ var TaskManager = class {
     if (this.config.maxRetainedTasks < models.length + 1 || this.config.maxQueuedTasks < models.length)
       throw new BridgeError("COMPARISON_LIMIT_EXCEEDED", "Retention and queue limits must accommodate all comparison members and the source");
     const source = this.status(sourceTaskId);
-    const comparison = { comparisonId: randomUUID18(), sourceTaskId, treeSha256: expectedContextSha256, models, startErrors: [] };
+    const comparison = { comparisonId: randomUUID19(), sourceTaskId, treeSha256: expectedContextSha256, models, startErrors: [] };
     const taskIds = [];
     this.batching++;
     try {
@@ -66457,6 +66912,10 @@ var TaskManager = class {
     const requiredPin = source.options.parentArchiveSha256;
     const pinnedCheckpointId = source.options.parentCheckpointTaskId;
     const expectedProvider = source.record.execution?.provider ?? "agy";
+    const stateRoots = [this.config.stateDirectory];
+    const workspaceSource = source.record.workingDirectory;
+    const validCopy = (directory) => directory === void 0 || typeof directory === "string" && isOwnedWorkspacePath(directory, "copy", stateRoots, workspaceSource);
+    const sameCopy = (a, b) => this.sameCanonicalCopy({ copyDirectory: a }, { copyDirectory: b });
     const visited = /* @__PURE__ */ new Set([source.record.taskId]);
     const chain = [source];
     let cursor = source;
@@ -66475,7 +66934,7 @@ var TaskManager = class {
       if (parent.record.workingDirectory !== cursor.record.workingDirectory || parent.record.sessionId !== cursor.record.sessionId || (parent.record.execution?.provider ?? "agy") !== expectedProvider || parent.record.mode === "read-only" || parent.record.integratedAt || parent.record.discardedAt || parent.record.agentPolicy?.sha256 !== cursor.record.agentPolicy?.sha256 || JSON.stringify(parent.record.group) !== JSON.stringify(cursor.record.group)) {
         return void 0;
       }
-      if (cursor.record.copyDirectory && parent.record.copyDirectory && copyIdentity(parent.record.copyDirectory) !== copyIdentity(cursor.record.copyDirectory)) {
+      if (!validCopy(cursor.record.copyDirectory) || !validCopy(parent.record.copyDirectory) || cursor.record.copyDirectory && parent.record.copyDirectory && !sameCopy(parent.record.copyDirectory, cursor.record.copyDirectory)) {
         return void 0;
       }
       if (parent.project) {
@@ -66485,10 +66944,10 @@ var TaskManager = class {
           return void 0;
         if (parent.project.archiveSha256 !== requiredPin)
           return void 0;
-        if (cursor.record.copyDirectory && copyIdentity(parent.project.copyDirectory) !== copyIdentity(cursor.record.copyDirectory)) {
+        if (cursor.record.copyDirectory && !sameCopy(parent.project.copyDirectory, cursor.record.copyDirectory)) {
           return void 0;
         }
-        if (source.record.copyDirectory && copyIdentity(parent.project.copyDirectory) !== copyIdentity(source.record.copyDirectory)) {
+        if (source.record.copyDirectory && !sameCopy(parent.project.copyDirectory, source.record.copyDirectory)) {
           return void 0;
         }
         const parentCompleted = parent.record.status === "completed";
@@ -66531,7 +66990,7 @@ var TaskManager = class {
       expectedManifestSha256: pinnedDigest,
       verifyAllBlobs: true
     });
-    if (archive.manifest.taskId.toLowerCase() !== checkpointTask.record.taskId.toLowerCase() || archive.manifest.manifestSha256 !== pinnedDigest || archive.manifest.sourceDirectory !== project.sourceDirectory || copyIdentity(archive.manifest.sourceDirectory) !== copyIdentity(source.record.workingDirectory) || copyIdentity(archive.manifest.copyDirectory) !== copyIdentity(project.copyDirectory) || archive.manifest.lineageId !== project.lineageId || archive.manifest.mode !== "write") {
+    if (archive.manifest.taskId.toLowerCase() !== checkpointTask.record.taskId.toLowerCase() || archive.manifest.manifestSha256 !== pinnedDigest || archive.manifest.sourceDirectory !== project.sourceDirectory || copyIdentity(archive.manifest.sourceDirectory) !== copyIdentity(source.record.workingDirectory) || !this.archiveCopyMatches(archive.manifest.copyDirectory, project) || archive.manifest.lineageId !== project.lineageId || archive.manifest.mode !== "write") {
       throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint identity mismatch for task ${checkpointTask.record.taskId}`);
     }
     const preview = previewFromArchive(archive);
@@ -66690,7 +67149,7 @@ var TaskManager = class {
       craft: current.record.craft,
       deliveryMode: current.record.deliveryMode,
       providedSkills: checkpointProject.providedSkills,
-      taskId: randomUUID18(),
+      taskId: randomUUID19(),
       sessionId: current.record.sessionId,
       model: current.record.model,
       effort: current.record.effort,
@@ -66832,7 +67291,7 @@ var TaskManager = class {
         craft: current.record.craft,
         deliveryMode: current.record.deliveryMode,
         providedSkills: current.project.providedSkills,
-        taskId: randomUUID18(),
+        taskId: randomUUID19(),
         sessionId: current.record.sessionId,
         model: current.record.model,
         effort: current.record.effort,
@@ -66997,9 +67456,8 @@ var TaskManager = class {
         }
         const lineageTasks = [...this.tasks.values()].filter((related) => related.project && this.sameLineage(related, task2));
         const discardedIds = new Set(lineageTasks.map((related) => related.record.taskId));
-        const copyKey = copyIdentity(project.copyDirectory);
-        const hasOtherInMemory = [...this.tasks.values()].some((other) => !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey);
-        const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some((other) => !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey);
+        const hasOtherInMemory = [...this.tasks.values()].some((other) => !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
+        const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some((other) => !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
         const keepCanonicalWorkspace = Boolean(project.workspaceStateDirectory) && (hasOtherInMemory || hasOtherOnDisk);
         this.failPendingInbox(targetLineage, task2, "cancelled", "COPY_DISCARDED");
         for (const related of lineageTasks) {
@@ -67148,12 +67606,13 @@ var TaskManager = class {
             throw new BridgeError("CHECKPOINT_UNAVAILABLE", `No verified checkpoint digest is pinned for task ${task2.record.taskId}`);
           }
           await this.ensureRootReadyForReuse(task2.record.workingDirectory, { excludeTaskId: task2.record.taskId, lockHeld: true });
+          await this.moveLegacyWorkspace(task2.record.workingDirectory, task2);
           const restored = await restoreTaskCheckpointIntoWorkspace({
             stateDirectory: this.config.stateDirectory,
             sourceTaskId: task2.record.taskId,
             expectedManifestSha256: task2.project.archiveSha256,
             targetTaskId: task2.record.taskId,
-            targetLineageId: task2.project.lineageId ?? randomUUID18(),
+            targetLineageId: task2.project.lineageId ?? randomUUID19(),
             limits: this.config
           });
           if (restored.archive.manifest.patchSha256 !== expectedSha256) {
@@ -67214,9 +67673,8 @@ var TaskManager = class {
     }
     if (marker?.entries.some((entry2) => this.entryContainment(entry2) !== "tracked"))
       return true;
-    const copyKey = copyIdentity(task2.project.copyDirectory);
     for (const candidate of this.tasks.values()) {
-      if (!candidate.record.discardedAt && candidate.project && copyIdentity(candidate.project.copyDirectory) === copyKey && this.recordBlocksCleanup(candidate.record)) {
+      if (!candidate.record.discardedAt && candidate.project && this.sameCanonicalCopy(candidate.project, task2.project) && this.recordBlocksCleanup(candidate.record)) {
         return true;
       }
     }
@@ -67388,10 +67846,10 @@ var TaskManager = class {
     return { ...task2.record.continuationTaskId ? { continuationTaskId: task2.record.continuationTaskId } : {}, continuationPending };
   }
   scheduleInboxesForCopy(copyDirectory) {
-    const copyKey = copyIdentity(copyDirectory);
+    const copyKey = workspaceCopyLockPath(copyDirectory);
     const lineages = /* @__PURE__ */ new Set();
     for (const task2 of this.tasks.values()) {
-      if (task2.project && copyIdentity(task2.project.copyDirectory) === copyKey && this.hasPendingInbox(task2.record)) {
+      if (task2.project && this.projectKey(task2.project) === copyKey && this.hasPendingInbox(task2.record)) {
         lineages.add(this.lineageKey(task2));
       }
     }
@@ -67832,6 +68290,8 @@ var TaskManager = class {
       const canonical = canonicalWorkspacePaths(this.config.stateDirectory, record2.workingDirectory);
       const lockTarget = task2.project ? this.projectLock(task2.project) : copyLockName(canonical.copyDirectory);
       task2.releaseProject ??= this.state.acquire(lockTarget);
+      if (!task2.project || task2.project.workspaceStateDirectory)
+        await this.moveLegacyWorkspace(record2.workingDirectory, task2);
       const policyStageOptions = task2.options.agentPolicy ? {
         policy: task2.options.agentPolicy,
         catalog: this.config.mcpCatalog,
@@ -67890,7 +68350,7 @@ var TaskManager = class {
               sourceTaskId: task2.options.resumeFromTaskId,
               expectedManifestSha256,
               targetTaskId: record2.taskId,
-              targetLineageId: task2.project.lineageId ?? resumeSource?.project?.lineageId ?? randomUUID18(),
+              targetLineageId: task2.project.lineageId ?? resumeSource?.project?.lineageId ?? randomUUID19(),
               limits: this.config
             });
             restoredTreeSha256 = this.archiveManifestAllFilesEligible(restored.archive.manifest) ? restored.archive.manifest.treeSha256 : void 0;
@@ -67928,7 +68388,7 @@ var TaskManager = class {
         if (!expectedManifestSha256) {
           throw new BridgeError("CHECKPOINT_UNAVAILABLE", `No verified checkpoint digest is pinned for context task ${task2.options.contextTaskId}`);
         }
-        const lineageId = randomUUID18();
+        const lineageId = randomUUID19();
         const restored = await restoreTaskCheckpointIntoWorkspace({
           stateDirectory: this.config.stateDirectory,
           sourceTaskId: task2.options.contextTaskId,
@@ -67952,7 +68412,7 @@ var TaskManager = class {
           excludeTaskId: record2.taskId,
           lockHeld: true
         });
-        const lineageId = randomUUID18();
+        const lineageId = randomUUID19();
         try {
           task2.project = await createProjectCopy(record2.workingDirectory, task2.options.includePaths, (project) => {
             task2.project = project;
@@ -68182,7 +68642,7 @@ var TaskManager = class {
     return digest.digest("hex") === manifest.treeSha256;
   }
   async verifyLiveCopyMatchesArchive(project, manifest) {
-    if (manifest.sourceDirectory !== project.sourceDirectory || copyIdentity(manifest.copyDirectory) !== copyIdentity(project.copyDirectory) || !this.sameProvidedSkills(project.providedSkills, manifest.providedSkills) || !this.archiveManifestAllFilesEligible(manifest)) {
+    if (manifest.sourceDirectory !== project.sourceDirectory || !this.archiveCopyMatches(manifest.copyDirectory, project) || !this.sameProvidedSkills(project.providedSkills, manifest.providedSkills) || !this.archiveManifestAllFilesEligible(manifest)) {
       return false;
     }
     const auxPaths = new Set((project.providedSkills ?? []).flatMap((skill) => skill.files.map((file3) => validRelative(file3.path))));
@@ -68546,6 +69006,7 @@ var TaskManager = class {
       throw new BridgeError("TASK_NOT_READY", `${label} tests require an isolated project copy`);
     task2.releaseProject ??= this.state.acquire(this.projectLock(task2.project));
     if (task2.project.workspaceStateDirectory) {
+      await this.moveLegacyWorkspace(task2.record.workingDirectory, task2);
       const parentTask = task2.options.parentTaskId ? this.tasks.get(task2.options.parentTaskId) : void 0;
       const metaFile = path34.join(path34.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta3 = readWorkspaceMetadata(metaFile);
@@ -68589,7 +69050,7 @@ var TaskManager = class {
           sourceTaskId: parentTask.record.taskId,
           expectedManifestSha256,
           targetTaskId: task2.record.taskId,
-          targetLineageId: task2.project.lineageId ?? parentTask.project?.lineageId ?? randomUUID18(),
+          targetLineageId: task2.project.lineageId ?? parentTask.project?.lineageId ?? randomUUID19(),
           limits: this.config
         });
         task2.workspacePrepared = true;
@@ -68624,7 +69085,7 @@ var TaskManager = class {
             sourceTaskId: task2.options.parentTaskId,
             expectedManifestSha256: task2.options.parentArchiveSha256,
             targetTaskId: task2.record.taskId,
-            targetLineageId: task2.project.lineageId ?? randomUUID18(),
+            targetLineageId: task2.project.lineageId ?? randomUUID19(),
             limits: this.config
           });
           task2.workspacePrepared = true;
@@ -68833,34 +69294,58 @@ var TaskManager = class {
       await this.assertCopyCleanupConfirmed(project, { excludeTaskId: record2.taskId, lockHeld: true });
       if (executor instanceof AgyExecutionAdapter) {
         let launchedProject;
+        let creation;
+        const root = copyIdentity(record2.workingDirectory);
         const hooks = {
           runOptions: options,
           spawnWorkingDirectory: project.copyDirectory,
           beforeSpawn: () => this.withAgyProjectLock(record2.workingDirectory, () => {
             const check2 = this.agyProjectCheck(record2.workingDirectory);
-            const binding = planAgyProjectLaunch({
+            const plan = planAgyProjectLaunch({
               ...check2,
               cli: executor.cliAdapter,
               continuation: Boolean(task2.options.resumeFromTaskId || options.sessionId || options.nativeTest || config2.repair),
               binding: record2.agyProject
             });
-            if (!binding)
+            if (!plan)
               return void 0;
             if (copyIdentity(project.copyDirectory) !== copyIdentity(check2.workspace.copyDirectory)) {
               throw new BridgeError("AGY_PROJECT_UNVERIFIED", "Managed Antigravity tasks must launch in the fixed copy.");
             }
-            check2.store.persist(binding);
-            record2.agyProject = binding;
-            return { mode: "reuse", name: binding.name };
+            if (plan.mode === "create") {
+              creation = plan;
+              this.creatingAgyProjects.add(root);
+              if (plan.previous)
+                this.events.append(record2.taskId, "agy.project.warning", {
+                  code: "AGY_PROJECT_DELETED",
+                  message: "The automatic Antigravity project was deleted; creating a new project for this repository."
+                });
+              return { mode: "create" };
+            }
+            check2.store.persist(plan.binding, plan.previous);
+            record2.agyProject = plan.binding;
+            return { mode: "reuse", name: plan.binding.name };
+          }),
+          onProjectRegistration: (required2) => this.withAgyProjectLock(record2.workingDirectory, () => {
+            const check2 = this.agyProjectCheck(record2.workingDirectory);
+            const binding = verifyAgyProjectCreation(check2, creation, !required2);
+            if (!binding)
+              return false;
+            check2.store.persist(binding, creation.previous);
+            record2.agyProject = launchedProject = binding;
+            this.persist(record2.taskId);
+            this.creatingAgyProjects.delete(root);
+            return true;
           }),
           signal: controller.signal,
           deadlineAt: () => stepDeadlineAt,
           getTerminationReason: () => task2.termination,
           repair: config2.repair,
           onProcessStarted: (pid, isRepair) => {
-            launchedProject = record2.agyProject;
+            if (!creation)
+              launchedProject = record2.agyProject;
             spawnedPid = pid;
-            agyLaunchId = randomUUID18();
+            agyLaunchId = randomUUID19();
             const start = typeof pid === "number" ? recordedProcessStart(pid) : void 0;
             agyLaunch = {
               containment: declaredProcessContainment(executor),
@@ -68882,7 +69367,7 @@ var TaskManager = class {
             record2.processCleanup = mergedCleanup;
             if (!mergedCleanup.verified) {
               upsertProcessCleanupMarkerEntrySync(project, {
-                launchId: agyLaunchId ?? randomUUID18(),
+                launchId: agyLaunchId ?? randomUUID19(),
                 taskId: record2.taskId,
                 provider: executor.identity.provider,
                 ...typeof spawnedPid === "number" ? { pid: spawnedPid } : {},
@@ -68990,14 +69475,19 @@ var TaskManager = class {
           executionThrew = true;
           throw error62;
         } finally {
-          if (launchedProject) {
-            try {
-              await this.verifyLaunchedAgyProject(record2.workingDirectory, launchedProject);
-            } catch (error62) {
-              const projectViolation = error62 instanceof BridgeError && (error62.code.startsWith("AGY_PROJECT_") || error62.code === "AGENT_CONFIG_IN_COPY");
-              if (!executionThrew || projectViolation)
-                throw error62;
+          try {
+            if (launchedProject) {
+              try {
+                await this.verifyLaunchedAgyProject(record2.workingDirectory, launchedProject);
+              } catch (error62) {
+                const projectViolation = error62 instanceof BridgeError && (error62.code.startsWith("AGY_PROJECT_") || error62.code === "AGENT_CONFIG_IN_COPY");
+                if (!executionThrew || projectViolation)
+                  throw error62;
+              }
             }
+          } finally {
+            if (creation)
+              this.creatingAgyProjects.delete(root);
           }
         }
       } else {
@@ -69085,7 +69575,7 @@ var TaskManager = class {
           const nowMs = Date.now();
           processStartedAtMs = nowMs;
           const nowIso = new Date(nowMs).toISOString();
-          const launchId = randomUUID18();
+          const launchId = randomUUID19();
           const containment = launch?.containment ?? declaredProcessContainment(adapter);
           const start = launch?.start ?? (typeof pid === "number" ? recordedProcessStart(pid) : void 0);
           currentLaunch = {
@@ -69138,7 +69628,7 @@ var TaskManager = class {
               }
             } else {
               const launch = currentLaunch ?? {
-                launchId: randomUUID18(),
+                launchId: randomUUID19(),
                 pid: typeof task2.record.pid === "number" ? task2.record.pid : void 0,
                 spawnedAt: mergedCleanup.spawnedAt,
                 containment,
@@ -69184,7 +69674,7 @@ var TaskManager = class {
             cleanup();
             const nowIso = (/* @__PURE__ */ new Date()).toISOString();
             const launch = currentLaunch ?? {
-              launchId: randomUUID18(),
+              launchId: randomUUID19(),
               pid: void 0,
               spawnedAt: new Date(processStartedAtMs ?? Date.now()).toISOString(),
               containment: declaredProcessContainment(adapter)
@@ -69493,10 +69983,10 @@ var TaskManager = class {
     return new BridgeError("PROCESS_CLEANUP_UNVERIFIED", `Processes started by task ${unique.join(", ")} may still be running; discard the task (black_gravity_discard) to release this copy`);
   }
   assertNoUnconfirmedUntrackedLaunch(copyDirectory) {
-    const copyKey = copyIdentity(copyDirectory);
+    const copyKey = workspaceCopyLockPath(copyDirectory);
     const blockingTaskIds = [];
     for (const candidate of this.tasks.values()) {
-      if (!candidate.record.discardedAt && candidate.project && copyIdentity(candidate.project.copyDirectory) === copyKey && this.recordBlocksCleanup(candidate.record)) {
+      if (!candidate.record.discardedAt && candidate.project && this.projectKey(candidate.project) === copyKey && this.recordBlocksCleanup(candidate.record)) {
         blockingTaskIds.push(candidate.record.taskId);
       }
     }
@@ -69511,8 +70001,7 @@ var TaskManager = class {
     } catch {
       return { confirmed: false, blockingTaskIds: ["unknown"] };
     }
-    const copyKey = copyIdentity(project.copyDirectory);
-    const unconfirmedTasks = [...this.tasks.values()].filter((candidate) => candidate.record.taskId !== options?.excludeTaskId && !candidate.record.discardedAt && candidate.project && copyIdentity(candidate.project.copyDirectory) === copyKey && candidate.record.processCleanup?.verified === false);
+    const unconfirmedTasks = [...this.tasks.values()].filter((candidate) => candidate.record.taskId !== options?.excludeTaskId && !candidate.record.discardedAt && candidate.project && this.sameCanonicalCopy(candidate.project, project) && candidate.record.processCleanup?.verified === false);
     const nonTrackedMarker = marker?.entries.filter((entry2) => this.entryContainment(entry2) !== "tracked") ?? [];
     const nonTrackedTasks = unconfirmedTasks.filter((candidate) => this.recordContainment(candidate.record) !== "tracked");
     if (nonTrackedMarker.length > 0 || nonTrackedTasks.length > 0) {
@@ -69623,7 +70112,7 @@ var TaskManager = class {
       const manifest = await archiveTaskCheckpoint({
         stateDirectory: this.config.stateDirectory,
         taskId: task2.record.taskId,
-        lineageId: project.lineageId ?? randomUUID18(),
+        lineageId: project.lineageId ?? randomUUID19(),
         mode: task2.record.mode ?? "write",
         project,
         limits: this.config,
@@ -69642,18 +70131,18 @@ var TaskManager = class {
     if (hasTaskArchive(this.config.stateDirectory, task2.record.taskId) || existsSync4(archiveDirectoryFor(this.config.stateDirectory, task2.record.taskId))) {
       throw new BridgeError("ARCHIVE_VERIFICATION_FAILED", `Existing archive path for interrupted task ${task2.record.taskId} cannot be recreated`);
     }
-    const canonical = canonicalWorkspacePaths(this.config.stateDirectory, project.sourceDirectory);
-    if (copyIdentity(canonical.copyDirectory) !== copyIdentity(project.copyDirectory) || copyIdentity(canonical.gitDirectory) !== copyIdentity(project.gitDirectory)) {
+    const canonical = this.liveWorkspacePaths(task2.record.workingDirectory);
+    if (copyIdentity(canonical.copyDirectory) !== copyIdentity(project.copyDirectory) || copyIdentity(canonical.gitDirectory) !== copyIdentity(project.gitDirectory) || !workspaceDirectoryPresent(canonical.copyDirectory, canonical.stateDirectory) || !workspaceDirectoryPresent(canonical.gitDirectory, canonical.stateDirectory)) {
       throw new BridgeError("CHECKPOINT_INVALID", `Interrupted task ${task2.record.taskId} workspace path mismatch`);
     }
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");
     }
-    const copyKey = copyIdentity(canonical.copyDirectory);
-    const hasNonTerminal = [...this.tasks.values()].some((other) => other.record.taskId !== task2.record.taskId && !other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey && !terminal3.has(other.record.status));
+    const hasNonTerminal = [...this.tasks.values()].some((other) => other.record.taskId !== task2.record.taskId && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, canonical) && !terminal3.has(other.record.status));
     if (hasNonTerminal) {
       throw new BridgeError("TASK_NOT_READY", "Wait for all operations on this copy to finish");
     }
+    assertNoLinkAncestrySync(canonical.metadataPath, canonical.stateDirectory);
     const meta3 = readWorkspaceMetadata(canonical.metadataPath);
     if (!meta3 || meta3.currentTaskId !== task2.record.taskId || meta3.sourceDirectory !== project.sourceDirectory || meta3.currentLineageId && project.lineageId && meta3.currentLineageId !== project.lineageId) {
       throw new BridgeError("CHECKPOINT_INVALID", `Workspace bytes do not positively belong to interrupted task ${task2.record.taskId}`);
@@ -69676,7 +70165,7 @@ var TaskManager = class {
     const manifest = await archiveTaskCheckpoint({
       stateDirectory: this.config.stateDirectory,
       taskId: task2.record.taskId,
-      lineageId: project.lineageId ?? meta3.currentLineageId ?? randomUUID18(),
+      lineageId: project.lineageId ?? meta3.currentLineageId ?? randomUUID19(),
       mode: task2.record.mode ?? "write",
       project,
       limits: this.config,
@@ -69693,18 +70182,26 @@ var TaskManager = class {
     this.persist(task2.record.taskId);
     return verified;
   }
+  liveWorkspacePaths(workingDirectory) {
+    const named = canonicalWorkspacePaths(this.config.stateDirectory, workingDirectory);
+    const legacyCopy = legacyWorkspaceCopyPath(named.copyDirectory);
+    const legacyExists = workspaceDirectoryPresent(legacyCopy, named.stateDirectory);
+    if (legacyExists && workspaceDirectoryPresent(named.copyDirectory, named.stateDirectory)) {
+      throw new BridgeError("TASK_NOT_READY", "Both fixed copy layouts exist; refusing to reuse the workspace");
+    }
+    return legacyExists ? { ...named, copyDirectory: legacyCopy } : named;
+  }
   async ensureRootReadyForReuse(workingDirectory, options) {
-    const canonical = canonicalWorkspacePaths(this.config.stateDirectory, workingDirectory);
-    const copyKey = copyIdentity(canonical.copyDirectory);
+    const canonical = this.liveWorkspacePaths(workingDirectory);
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");
     }
-    const hasNonTerminal = [...this.tasks.values()].some((task2) => task2.record.taskId !== options.excludeTaskId && !task2.record.discardedAt && task2.project && copyIdentity(task2.project.copyDirectory) === copyKey && !terminal3.has(task2.record.status));
+    const hasNonTerminal = [...this.tasks.values()].some((task2) => task2.record.taskId !== options.excludeTaskId && !task2.record.discardedAt && task2.project && this.sameCanonicalCopy(task2.project, canonical) && !terminal3.has(task2.record.status));
     if (hasNonTerminal) {
       throw new BridgeError("TASK_NOT_READY", "Wait for all operations on this copy to finish");
     }
     const workspaceExists = existsSync4(canonical.gitDirectory) || existsSync4(canonical.copyDirectory);
-    const rootTasks = [...this.tasks.values()].filter((task2) => task2.record.taskId !== options.excludeTaskId && !task2.record.discardedAt && task2.project && copyIdentity(task2.project.copyDirectory) === copyKey);
+    const rootTasks = [...this.tasks.values()].filter((task2) => task2.record.taskId !== options.excludeTaskId && !task2.record.discardedAt && task2.project && this.sameCanonicalCopy(task2.project, canonical));
     const meta3 = readWorkspaceMetadata(canonical.metadataPath);
     await this.assertNoPendingMcpCustody(canonical.copyDirectory);
     if (workspaceExists || rootTasks.length > 0) {
@@ -69729,7 +70226,7 @@ var TaskManager = class {
       }
       if (!this.requiresCheckpointArchive(candidate))
         continue;
-      const isExemptLiveOccupant = Boolean(options.allowUnarchivedOccupantTaskId && candidate.record.taskId === options.allowUnarchivedOccupantTaskId && meta3?.currentTaskId === candidate.record.taskId && copyIdentity(meta3.sourceDirectory) === copyIdentity(workingDirectory) && (!meta3.currentLineageId || !candidate.project?.lineageId || meta3.currentLineageId === candidate.project.lineageId));
+      const isExemptLiveOccupant = Boolean(options.allowUnarchivedOccupantTaskId && candidate.record.taskId === options.allowUnarchivedOccupantTaskId && copyIdentity(candidate.project.copyDirectory) === copyIdentity(canonical.copyDirectory) && meta3?.currentTaskId === candidate.record.taskId && copyIdentity(meta3.sourceDirectory) === copyIdentity(workingDirectory) && (!meta3.currentLineageId || !candidate.project?.lineageId || meta3.currentLineageId === candidate.project.lineageId));
       if (!candidate.project?.archiveSha256) {
         if (isExemptLiveOccupant) {
           continue;
@@ -69802,8 +70299,8 @@ var TaskManager = class {
     if (untrackedEntries.length > 0) {
       throw this.unverifiedCleanupError(untrackedEntries.map((entry2) => entry2.taskId));
     }
-    const copyKey = copyIdentity(project.copyDirectory);
-    const hasNonTerminal = [...this.tasks.values()].some((task2) => task2.project && copyIdentity(task2.project.copyDirectory) === copyKey && task2.record.taskId !== options?.excludeTaskId && !terminal3.has(task2.record.status));
+    const copyKey = this.projectKey(project);
+    const hasNonTerminal = [...this.tasks.values()].some((task2) => task2.project && this.projectKey(task2.project) === copyKey && task2.record.taskId !== options?.excludeTaskId && !terminal3.has(task2.record.status));
     if (!options?.lockHeld && this.isProjectBusy(project) || hasNonTerminal) {
       throw new BridgeError("TASK_NOT_READY", "Wait for all operations on this copy to finish");
     }

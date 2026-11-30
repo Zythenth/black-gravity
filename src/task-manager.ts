@@ -9,11 +9,11 @@ import { ProjectMemoryStore, type MemorySnapshot } from './project-memory.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
 import { validateProjectRoot, listProjectFiles } from './isolation.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, renameSync, rmSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { AgyProjectStore, planAgyProjectLaunch, verifyAgyProjectPostLaunch, type AgyProjectBinding } from './agy-projects.js';
+import { AgyProjectStore, planAgyProjectLaunch, verifyAgyProjectCreation, verifyAgyProjectPostLaunch, type AgyProjectBinding } from './agy-projects.js';
 import { EXECUTION_POLICY_PATHS, readExecutionPolicyReceipt, readReceiptEditsSync, removeMcpConfigWitness, removeStagedExecutionPolicyHelpers, type ReceiptEdit } from './execution-policy.js';
 import { agentPolicySelectionSchema, resolveAgentPolicy, type ResolvedAgentPolicy } from './agent-policy.js';
 import { integrationPreauthorized, type IntegrationApproval } from './integration-policy.js';
@@ -31,7 +31,7 @@ import { convertCrlfToLf, listCopyFiles, normalizeEditedLineEndings, planLineEnd
 import { assertForbiddenDirectoriesUsable, assertSecretExclusionsUsable, assertAgyPathUsable, assertWindowsNodeCacheDirectoryUsable, assertAntiAiCraftDirectoryUsable, type Config, type ApprovalMode, type ConfigurationIssue, type ConfigurationIssueReason, type TestExecutor } from './config.js';
 import { EventStore } from './event-store.js';
 import { ancestorDirectories, assertManagedCopyPresent, assertTextIsUtf8, checkFenceMarker, createProjectCopy, handoffProjectExecutionPolicyWithProvenMcpConfig, stageProjectExecutionPolicy, verifyManagedCopy, discardProjectCopy, fingerprintProjectCopy, snapshotCopyFiles, integrateProjectCopy, previewProjectCopy, readProjectPatch, verifyReadOnlyCopy, editableCopyFiles, validRelative, writeLineEndingConversions, readLineEndingConversions, readLineEndingConversionsMarker, clearLineEndingConversions, readProcessCleanupMarkerSync, upsertProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntriesSync, type ChangePreview, type ProcessCleanupMarker, type ProcessCleanupMarkerEntry, type ProjectCopy } from './isolation.js';
-import { canonicalWorkspacePaths, isOwnedWorkspacePath, readWorkspaceMetadata, workspaceKey, writeWorkspaceMetadata, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
+import { assertNoLinkAncestrySync, canonicalWorkspacePaths, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
 import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
 import { BridgeError, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
@@ -122,6 +122,7 @@ const NON_RESUMABLE_ERROR_CODES = new Set([
   'AGY_PROJECT_SETTINGS_UNSUPPORTED',
   'AGY_PROJECT_UNVERIFIED',
   'AGY_PROJECT_MISSING',
+  'AGY_PROJECT_REQUIRED',
   'READ_ONLY_VIOLATION',
   'CHANGE_LIMIT_EXCEEDED',
   'BLOCKED_FILE_DETECTED',
@@ -232,6 +233,7 @@ export class TaskManager {
   }
   private readonly linuxBwrapStatus?: BubblewrapDetection;
   private readonly agyProjectsDirectory: string;
+  private readonly creatingAgyProjects = new Set<string>();
 
   constructor(
     private readonly adapter: CliAdapter,
@@ -354,10 +356,17 @@ export class TaskManager {
     if (!(executor instanceof AgyExecutionAdapter)) return undefined;
     const cli = executor.cliAdapter;
     if (!cli.getDiscovery()) await cli.discover();
-    return this.withAgyProjectLock(sourceDirectory, () => planAgyProjectLaunch({
-      ...this.agyProjectCheck(sourceDirectory), cli, continuation, binding,
-      copyConfigCheck: continuation ? 'if-present' : 'skip',
-    }));
+    const plan = this.withAgyProjectLock(sourceDirectory, () => {
+      // This root is already serialized by the execution queue. Its own agy process
+      // may have registered the project but not yet passed verification and pinned it.
+      if (!continuation && this.creatingAgyProjects.has(copyIdentity(sourceDirectory))) return undefined;
+      return planAgyProjectLaunch({
+        ...this.agyProjectCheck(sourceDirectory), cli, continuation, binding,
+        copyConfigCheck: continuation ? 'if-present' : 'skip',
+      });
+    });
+    // Keep the original pin until launch, including during a manual folder migration.
+    return plan?.mode === 'reuse' ? binding ?? plan.binding : undefined;
   }
 
   private async verifyLaunchedAgyProject(sourceDirectory: string, binding: AgyProjectBinding): Promise<void> {
@@ -509,7 +518,8 @@ export class TaskManager {
   }
 
   private projectKey(project: Pick<ProjectCopy, 'copyDirectory'>): string {
-    return copyIdentity(project.copyDirectory);
+    // Project snapshots have already been checked against their owning state and source.
+    return workspaceCopyLockPath(project.copyDirectory);
   }
 
   private isProjectBusy(project: Pick<ProjectCopy, 'copyDirectory'>): boolean {
@@ -517,12 +527,90 @@ export class TaskManager {
   }
 
   private sameCanonicalCopy(a: Pick<ProjectCopy, 'copyDirectory'>, b: Pick<ProjectCopy, 'copyDirectory'>): boolean {
-    return copyIdentity(a.copyDirectory) === copyIdentity(b.copyDirectory);
+    return this.projectKey(a) === this.projectKey(b);
+  }
+
+  private archiveCopyMatches(directory: string, project: ProjectCopy): boolean {
+    if (copyIdentity(directory) === copyIdentity(project.copyDirectory)) return true;
+    return Boolean(project.workspaceStateDirectory) &&
+      copyIdentity(directory) === copyIdentity(legacyWorkspaceCopyPath(project.copyDirectory)) &&
+      isOwnedWorkspacePath(project.copyDirectory, 'copy', [project.workspaceStateDirectory!], project.sourceDirectory);
+  }
+
+  private rebaseFixedCopy(task: Pick<InternalTask, 'record' | 'project'>, from: string, to: string): void {
+    if (!task.project?.workspaceStateDirectory || copyIdentity(task.project.copyDirectory) !== copyIdentity(from)) return;
+    task.project.copyDirectory = to;
+    if (task.record.copyDirectory && copyIdentity(task.record.copyDirectory) === copyIdentity(from)) {
+      task.record.copyDirectory = to;
+    }
+  }
+
+  // Run under the existing per-copy lock. The directory rename is the only layout change;
+  // snapshots, archive manifests and receipts can still contain their original paths.
+  private async moveLegacyWorkspace(source: string, task?: InternalTask): Promise<void> {
+    const workspace = canonicalWorkspacePaths(this.config.stateDirectory, source);
+    const from = legacyWorkspaceCopyPath(workspace.copyDirectory);
+    const to = workspace.copyDirectory;
+    const legacyExists = workspaceDirectoryPresent(from, workspace.stateDirectory);
+    const namedExists = workspaceDirectoryPresent(to, workspace.stateDirectory);
+    if (!legacyExists) {
+      if (namedExists && task) this.rebaseFixedCopy(task, from, to);
+      return;
+    }
+    if (namedExists) throw new BridgeError('TASK_NOT_READY', 'Both fixed copy layouts exist; refusing to move or overwrite either directory');
+    const legacy = { ...workspace, copyDirectory: from };
+    this.refresh();
+    if (this.hasQuarantinedCopySibling(legacy) || this.hasQuarantinedCopySibling(workspace) ||
+        [...this.tasks.values()].some(other => other !== task && copyIdentity(other.record.workingDirectory) === copyIdentity(source) &&
+          !terminal.has(other.record.status) && other.record.status !== 'queued')) {
+      throw new BridgeError('TASK_NOT_READY', 'Another snapshot or operation blocks moving the fixed copy');
+    }
+    const hasBaseline = workspaceDirectoryPresent(workspace.gitDirectory, workspace.stateDirectory);
+    assertNoLinkAncestrySync(workspace.metadataPath, workspace.stateDirectory);
+    const meta = readWorkspaceMetadata(workspace.metadataPath);
+    if (meta ? meta.rootKey !== workspace.rootKey || copyIdentity(meta.sourceDirectory) !== copyIdentity(source)
+      : hasBaseline || (await readdir(from)).length > 0) {
+      throw new BridgeError('INVALID_STATE', 'Legacy fixed copy does not have matching workspace metadata');
+    }
+    if (process.platform === 'win32') {
+      await this.nativeRecovery;
+      await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true });
+    }
+    await this.assertNoPendingMcpCustody(from);
+    const executionStates = new Set([...this.tasks.values()].flatMap(other =>
+      other.project?.executionStateDirectory && copyIdentity(other.project.copyDirectory) === copyIdentity(from)
+        ? [other.project.executionStateDirectory] : []));
+    for (const state of executionStates) await assertNoPendingMcpCustodyForCopy(state, from);
+    if (hasBaseline) {
+      await checkFenceMarker(legacy);
+      if (await readLineEndingConversionsMarker(legacy)) {
+        // The existing interrupted-checkpoint recovery restores conversions at the original path.
+        const owner = meta?.currentTaskId && this.tasks.get(meta.currentTaskId);
+        if (!owner || owner.record.error?.code !== 'SERVER_RESTARTED' || !owner.project ||
+            copyIdentity(owner.project.copyDirectory) !== copyIdentity(from)) {
+          throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Confirm cleanup and restore line endings before moving the fixed copy');
+        }
+        await this.recoverInterruptedCheckpointUnderLock(owner);
+      }
+    }
+    const cleanup = await this.confirmRootCleanupForRelease(legacy);
+    if (!cleanup.confirmed) throw this.unverifiedCleanupError(cleanup.blockingTaskIds);
+    if (meta?.windowsLpac) await verifyFixedWorkspaceLpacPermissions(from, workspace.stateDirectory);
+    else if (process.platform === 'win32' && meta) {
+      throw new BridgeError('WINDOWS_LPAC_PERMISSIONS_INVALID', 'Legacy fixed copy has no verified Windows LPAC baseline');
+    }
+    // No await between checking both names and renaming inside the protected parent.
+    if (!workspaceDirectoryPresent(from, workspace.stateDirectory) || workspaceDirectoryPresent(to, workspace.stateDirectory)) {
+      throw new BridgeError('TASK_NOT_READY', 'Fixed copy layout changed during migration');
+    }
+    renameSync(from, to);
+    for (const related of this.tasks.values()) this.rebaseFixedCopy(related, from, to);
+    if (meta?.windowsLpac) await verifyFixedWorkspaceLpacPermissions(to, workspace.stateDirectory);
   }
 
   private lineageKey(task: InternalTask): string {
     if (task.project?.lineageId) return task.project.lineageId;
-    if (task.project) return copyIdentity(task.project.copyDirectory);
+    if (task.project) return this.projectKey(task.project);
     return task.record.taskId;
   }
 
@@ -702,7 +790,6 @@ export class TaskManager {
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     }
-    const copyKey = copyIdentity(project.copyDirectory);
     for (const other of this.tasks.values()) {
       if (excludeTaskId && other.record.taskId === excludeTaskId) continue;
       if (this.sameLineage(other, task)) {
@@ -715,7 +802,7 @@ export class TaskManager {
       } else if (
         !other.record.discardedAt &&
         other.project &&
-        copyIdentity(other.project.copyDirectory) === copyKey &&
+        this.sameCanonicalCopy(other.project, project) &&
         terminal.has(other.record.status) &&
         this.recordBlocksCleanup(other.record)
       ) {
@@ -766,7 +853,7 @@ export class TaskManager {
     });
     if (
       archive.manifest.sourceDirectory !== task.project.sourceDirectory ||
-      copyIdentity(archive.manifest.copyDirectory) !== copyIdentity(task.project.copyDirectory)
+      !this.archiveCopyMatches(archive.manifest.copyDirectory, task.project)
     ) {
       throw new BridgeError('CHECKPOINT_INVALID', `Archived checkpoint workspace identity mismatch for task ${task.record.taskId}`);
     }
@@ -799,12 +886,12 @@ export class TaskManager {
   }
 
   private hasQuarantinedCopySibling(project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>): boolean {
-    const copyId = copyIdentity(project.copyDirectory);
+    const copyId = this.projectKey(project);
     const gitId = copyIdentity(project.gitDirectory);
     for (const entry of this.quarantined.values()) {
       for (const hint of entry.copyHints) {
         const hintId = copyIdentity(hint);
-        if (hintId === copyId || hintId === gitId) {
+        if (workspaceCopyLockPath(hint) === copyId || hintId === gitId) {
           return true;
         }
       }
@@ -849,11 +936,22 @@ export class TaskManager {
         const legacy = item.redacted || !item.fingerprint ? undefined : createHash('sha256').update(item.fingerprint + ':' + redactionContextDigest()).digest('hex');
         const cached = legacy ? this.state.loadSanitized(item.record.taskId, legacy) : undefined;
         if (cached) Object.assign(item, cached);
+        if (item.project?.workspaceStateDirectory && path.basename(item.project.copyDirectory) === 'copy') {
+          const from = item.project.copyDirectory;
+          try {
+            const workspace = canonicalWorkspacePaths(item.project.workspaceStateDirectory, item.project.sourceDirectory);
+            if (copyIdentity(from) === copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory)) &&
+                !workspaceDirectoryPresent(from, workspace.stateDirectory) &&
+                workspaceDirectoryPresent(workspace.copyDirectory, workspace.stateDirectory)) {
+              this.rebaseFixedCopy(item, from, workspace.copyDirectory);
+            }
+          } catch { /* Unsafe workspace paths are refused under the copy lock. */ }
+        }
         const ownProject = item.project;
         let hadProjectProofMarker = false;
         if (item.project) {
           hadProjectProofMarker = Boolean(item.project.modelProofFailure);
-          const lKey = item.project.lineageId ?? copyIdentity(item.project.copyDirectory);
+          const lKey = item.project.lineageId ?? this.projectKey(item.project);
           const proof = lineageProofFailures.get(lKey) ?? item.project.modelProofFailure ?? this.modelProofFailure(item.record);
           if (proof) {
             lineageProofFailures.set(lKey, proof);
@@ -1499,6 +1597,17 @@ export class TaskManager {
           options.parentArchiveSha256 = previous.project.archiveSha256;
         }
       }
+      // Make the named directory available for manual /projects registration
+      // even if project admission will refuse the old registry entry.
+      if (!hasActiveOnRoot && (!previous || previous.project?.workspaceStateDirectory) &&
+          workspaceDirectoryPresent(legacyWorkspaceCopyPath(canonical.copyDirectory), canonical.stateDirectory)) {
+        const releaseMigration = transientProjectRelease ? undefined : this.state.acquire(copyLockName(canonical.copyDirectory));
+        try {
+          if (!previous) await this.ensureRootReadyForReuse(workingDirectory, { lockHeld: true });
+          await this.moveLegacyWorkspace(workingDirectory);
+          if (previous) previous = this.requireTask(previous.record.taskId);
+        } finally { releaseMigration?.(); }
+      }
       const agyProject = await this.admitAgyProject(executor, workingDirectory, !!previous, previous?.record.agyProject);
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const candidates = [...this.tasks.values()].filter(task => terminal.has(task.record.status) && task !== contextSource && !this.hasPendingInbox(task.record) && !(options.sourceMessage && task === previous));
@@ -1973,6 +2082,12 @@ export class TaskManager {
     const requiredPin = source.options.parentArchiveSha256!;
     const pinnedCheckpointId = source.options.parentCheckpointTaskId;
     const expectedProvider = source.record.execution?.provider ?? 'agy';
+    const stateRoots = [this.config.stateDirectory];
+    const workspaceSource = source.record.workingDirectory;
+    // Record-only failures did not pass the fixed-project path checks in StateStore.
+    const validCopy = (directory: unknown) =>
+      directory === undefined || (typeof directory === 'string' && isOwnedWorkspacePath(directory, 'copy', stateRoots, workspaceSource));
+    const sameCopy = (a: string, b: string) => this.sameCanonicalCopy({ copyDirectory: a }, { copyDirectory: b });
     const visited = new Set<string>([source.record.taskId]);
     const chain: InternalTask[] = [source];
     let cursor = source;
@@ -1998,18 +2113,19 @@ export class TaskManager {
       ) {
         return undefined;
       }
-      if (cursor.record.copyDirectory && parent.record.copyDirectory &&
-        copyIdentity(parent.record.copyDirectory) !== copyIdentity(cursor.record.copyDirectory)) {
+      if (!validCopy(cursor.record.copyDirectory) || !validCopy(parent.record.copyDirectory) ||
+        (cursor.record.copyDirectory && parent.record.copyDirectory &&
+          !sameCopy(parent.record.copyDirectory, cursor.record.copyDirectory))) {
         return undefined;
       }
       if (parent.project) {
         if (pinnedCheckpointId && parent.record.taskId !== pinnedCheckpointId) return undefined;
         if (!parent.project.workspaceStateDirectory || !parent.project.lineageId) return undefined;
         if (parent.project.archiveSha256 !== requiredPin) return undefined;
-        if (cursor.record.copyDirectory && copyIdentity(parent.project.copyDirectory) !== copyIdentity(cursor.record.copyDirectory)) {
+        if (cursor.record.copyDirectory && !sameCopy(parent.project.copyDirectory, cursor.record.copyDirectory)) {
           return undefined;
         }
-        if (source.record.copyDirectory && copyIdentity(parent.project.copyDirectory) !== copyIdentity(source.record.copyDirectory)) {
+        if (source.record.copyDirectory && !sameCopy(parent.project.copyDirectory, source.record.copyDirectory)) {
           return undefined;
         }
         const parentCompleted = parent.record.status === 'completed';
@@ -2071,7 +2187,7 @@ export class TaskManager {
       archive.manifest.manifestSha256 !== pinnedDigest ||
       archive.manifest.sourceDirectory !== project.sourceDirectory ||
       copyIdentity(archive.manifest.sourceDirectory) !== copyIdentity(source.record.workingDirectory) ||
-      copyIdentity(archive.manifest.copyDirectory) !== copyIdentity(project.copyDirectory) ||
+      !this.archiveCopyMatches(archive.manifest.copyDirectory, project) ||
       archive.manifest.lineageId !== project.lineageId ||
       archive.manifest.mode !== 'write'
     ) {
@@ -2471,11 +2587,10 @@ export class TaskManager {
         }
         const lineageTasks = [...this.tasks.values()].filter(related => related.project && this.sameLineage(related, task));
         const discardedIds = new Set(lineageTasks.map(related => related.record.taskId));
-        const copyKey = copyIdentity(project.copyDirectory);
         const hasOtherInMemory = [...this.tasks.values()].some(other =>
-          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey);
+          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
         const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some(other =>
-          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && copyIdentity(other.project.copyDirectory) === copyKey);
+          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
         const keepCanonicalWorkspace = Boolean(project.workspaceStateDirectory) && (hasOtherInMemory || hasOtherOnDisk);
 
         this.failPendingInbox(targetLineage, task, 'cancelled', 'COPY_DISCARDED');
@@ -2621,6 +2736,7 @@ export class TaskManager {
             throw new BridgeError('CHECKPOINT_UNAVAILABLE', `No verified checkpoint digest is pinned for task ${task.record.taskId}`);
           }
           await this.ensureRootReadyForReuse(task.record.workingDirectory, { excludeTaskId: task.record.taskId, lockHeld: true });
+          await this.moveLegacyWorkspace(task.record.workingDirectory, task);
           const restored = await restoreTaskCheckpointIntoWorkspace({
             stateDirectory: this.config.stateDirectory,
             sourceTaskId: task.record.taskId,
@@ -2681,9 +2797,8 @@ export class TaskManager {
       return true;
     }
     if (marker?.entries.some(entry => this.entryContainment(entry) !== 'tracked')) return true;
-    const copyKey = copyIdentity(task.project.copyDirectory);
     for (const candidate of this.tasks.values()) {
-      if (!candidate.record.discardedAt && candidate.project && copyIdentity(candidate.project.copyDirectory) === copyKey && this.recordBlocksCleanup(candidate.record)) {
+      if (!candidate.record.discardedAt && candidate.project && this.sameCanonicalCopy(candidate.project, task.project) && this.recordBlocksCleanup(candidate.record)) {
         return true;
       }
     }
@@ -2843,10 +2958,10 @@ export class TaskManager {
   }
 
   private scheduleInboxesForCopy(copyDirectory: string): void {
-    const copyKey = copyIdentity(copyDirectory);
+    const copyKey = workspaceCopyLockPath(copyDirectory);
     const lineages = new Set<string>();
     for (const task of this.tasks.values()) {
-      if (task.project && copyIdentity(task.project.copyDirectory) === copyKey && this.hasPendingInbox(task.record)) {
+      if (task.project && this.projectKey(task.project) === copyKey && this.hasPendingInbox(task.record)) {
         lineages.add(this.lineageKey(task));
       }
     }
@@ -3238,6 +3353,7 @@ export class TaskManager {
       const canonical = canonicalWorkspacePaths(this.config.stateDirectory, record.workingDirectory);
       const lockTarget = task.project ? this.projectLock(task.project) : copyLockName(canonical.copyDirectory);
       task.releaseProject ??= this.state.acquire(lockTarget);
+      if (!task.project || task.project.workspaceStateDirectory) await this.moveLegacyWorkspace(record.workingDirectory, task);
       const policyStageOptions = task.options.agentPolicy
         ? {
             policy: task.options.agentPolicy,
@@ -3600,7 +3716,7 @@ export class TaskManager {
   private async verifyLiveCopyMatchesArchive(project: ProjectCopy, manifest: TaskArchiveManifest): Promise<boolean> {
     if (
       manifest.sourceDirectory !== project.sourceDirectory ||
-      copyIdentity(manifest.copyDirectory) !== copyIdentity(project.copyDirectory) ||
+      !this.archiveCopyMatches(manifest.copyDirectory, project) ||
       !this.sameProvidedSkills(project.providedSkills, manifest.providedSkills) ||
       !this.archiveManifestAllFilesEligible(manifest)
     ) {
@@ -3984,6 +4100,7 @@ export class TaskManager {
     if (!task.project) throw new BridgeError('TASK_NOT_READY', `${label} tests require an isolated project copy`);
     task.releaseProject ??= this.state.acquire(this.projectLock(task.project));
     if (task.project.workspaceStateDirectory) {
+      await this.moveLegacyWorkspace(task.record.workingDirectory, task);
       const parentTask = task.options.parentTaskId ? this.tasks.get(task.options.parentTaskId) : undefined;
       const metaFile = path.join(path.dirname(task.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta = readWorkspaceMetadata(metaFile);
@@ -4255,31 +4372,51 @@ export class TaskManager {
       await this.assertCopyCleanupConfirmed(project, { excludeTaskId: record.taskId, lockHeld: true });
       if (executor instanceof AgyExecutionAdapter) {
         let launchedProject: AgyProjectBinding | undefined;
+        let creation: Extract<ReturnType<typeof planAgyProjectLaunch>, { mode: 'create' }> | undefined;
+        const root = copyIdentity(record.workingDirectory);
         const hooks: AgyExecutionHooks = {
           runOptions: options,
           spawnWorkingDirectory: project.copyDirectory,
           beforeSpawn: () => this.withAgyProjectLock(record.workingDirectory, () => {
             const check = this.agyProjectCheck(record.workingDirectory);
-            const binding = planAgyProjectLaunch({
+            const plan = planAgyProjectLaunch({
               ...check,
               cli: executor.cliAdapter,
               continuation: Boolean(task.options.resumeFromTaskId || options.sessionId || options.nativeTest || config.repair),
               binding: record.agyProject,
             });
-            if (!binding) return undefined;
+            if (!plan) return undefined;
             if (copyIdentity(project.copyDirectory) !== copyIdentity(check.workspace.copyDirectory)) {
               throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'Managed Antigravity tasks must launch in the fixed copy.');
             }
-            check.store.persist(binding);
-            record.agyProject = binding;
-            return { mode: 'reuse', name: binding.name };
+            if (plan.mode === 'create') {
+              creation = plan;
+              this.creatingAgyProjects.add(root);
+              if (plan.previous) this.events.append(record.taskId, 'agy.project.warning', {
+                code: 'AGY_PROJECT_DELETED', message: 'The automatic Antigravity project was deleted; creating a new project for this repository.',
+              });
+              return { mode: 'create' };
+            }
+            check.store.persist(plan.binding, plan.previous);
+            record.agyProject = plan.binding;
+            return { mode: 'reuse', name: plan.binding.name };
+          }),
+          onProjectRegistration: required => this.withAgyProjectLock(record.workingDirectory, () => {
+            const check = this.agyProjectCheck(record.workingDirectory);
+            const binding = verifyAgyProjectCreation(check, creation!, !required);
+            if (!binding) return false;
+            check.store.persist(binding, creation!.previous);
+            record.agyProject = launchedProject = binding;
+            this.persist(record.taskId);
+            this.creatingAgyProjects.delete(root);
+            return true;
           }),
           signal: controller.signal,
           deadlineAt: () => stepDeadlineAt,
           getTerminationReason: () => task.termination,
           repair: config.repair,
           onProcessStarted: (pid, isRepair) => {
-            launchedProject = record.agyProject;
+            if (!creation) launchedProject = record.agyProject;
             spawnedPid = pid;
             agyLaunchId = randomUUID();
             const start = typeof pid === 'number' ? recordedProcessStart(pid) : undefined;
@@ -4408,14 +4545,18 @@ export class TaskManager {
           executionThrew = true;
           throw error;
         } finally {
-          if (launchedProject) {
-            try {
-              await this.verifyLaunchedAgyProject(record.workingDirectory, launchedProject);
-            } catch (error) {
-              const projectViolation = error instanceof BridgeError &&
-                (error.code.startsWith('AGY_PROJECT_') || error.code === 'AGENT_CONFIG_IN_COPY');
-              if (!executionThrew || projectViolation) throw error;
+          try {
+            if (launchedProject) {
+              try {
+                await this.verifyLaunchedAgyProject(record.workingDirectory, launchedProject);
+              } catch (error) {
+                const projectViolation = error instanceof BridgeError &&
+                  (error.code.startsWith('AGY_PROJECT_') || error.code === 'AGENT_CONFIG_IN_COPY');
+                if (!executionThrew || projectViolation) throw error;
+              }
             }
+          } finally {
+            if (creation) this.creatingAgyProjects.delete(root);
           }
         }
       } else {
@@ -4930,10 +5071,10 @@ export class TaskManager {
   }
 
   private assertNoUnconfirmedUntrackedLaunch(copyDirectory: string): void {
-    const copyKey = copyIdentity(copyDirectory);
+    const copyKey = workspaceCopyLockPath(copyDirectory);
     const blockingTaskIds: string[] = [];
     for (const candidate of this.tasks.values()) {
-      if (!candidate.record.discardedAt && candidate.project && copyIdentity(candidate.project.copyDirectory) === copyKey && this.recordBlocksCleanup(candidate.record)) {
+      if (!candidate.record.discardedAt && candidate.project && this.projectKey(candidate.project) === copyKey && this.recordBlocksCleanup(candidate.record)) {
         blockingTaskIds.push(candidate.record.taskId);
       }
     }
@@ -4952,12 +5093,11 @@ export class TaskManager {
     } catch {
       return { confirmed: false, blockingTaskIds: ['unknown'] };
     }
-    const copyKey = copyIdentity(project.copyDirectory);
     const unconfirmedTasks = [...this.tasks.values()].filter(candidate =>
       candidate.record.taskId !== options?.excludeTaskId &&
       !candidate.record.discardedAt &&
       candidate.project &&
-      copyIdentity(candidate.project.copyDirectory) === copyKey &&
+      this.sameCanonicalCopy(candidate.project, project) &&
       candidate.record.processCleanup?.verified === false,
     );
     const nonTrackedMarker = marker?.entries.filter(entry => this.entryContainment(entry) !== 'tracked') ?? [];
@@ -5105,28 +5245,30 @@ export class TaskManager {
     if (hasTaskArchive(this.config.stateDirectory, task.record.taskId) || existsSync(archiveDirectoryFor(this.config.stateDirectory, task.record.taskId))) {
       throw new BridgeError('ARCHIVE_VERIFICATION_FAILED', `Existing archive path for interrupted task ${task.record.taskId} cannot be recreated`);
     }
-    const canonical = canonicalWorkspacePaths(this.config.stateDirectory, project.sourceDirectory);
+    const canonical = this.liveWorkspacePaths(task.record.workingDirectory);
     if (
       copyIdentity(canonical.copyDirectory) !== copyIdentity(project.copyDirectory) ||
-      copyIdentity(canonical.gitDirectory) !== copyIdentity(project.gitDirectory)
+      copyIdentity(canonical.gitDirectory) !== copyIdentity(project.gitDirectory) ||
+      !workspaceDirectoryPresent(canonical.copyDirectory, canonical.stateDirectory) ||
+      !workspaceDirectoryPresent(canonical.gitDirectory, canonical.stateDirectory)
     ) {
       throw new BridgeError('CHECKPOINT_INVALID', `Interrupted task ${task.record.taskId} workspace path mismatch`);
     }
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     }
-    const copyKey = copyIdentity(canonical.copyDirectory);
     const hasNonTerminal = [...this.tasks.values()].some(
       other =>
         other.record.taskId !== task.record.taskId &&
         !other.record.discardedAt &&
         other.project &&
-        copyIdentity(other.project.copyDirectory) === copyKey &&
+        this.sameCanonicalCopy(other.project, canonical) &&
         !terminal.has(other.record.status),
     );
     if (hasNonTerminal) {
       throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
     }
+    assertNoLinkAncestrySync(canonical.metadataPath, canonical.stateDirectory);
     const meta = readWorkspaceMetadata(canonical.metadataPath);
     if (
       !meta ||
@@ -5172,12 +5314,21 @@ export class TaskManager {
     return verified;
   }
 
+  private liveWorkspacePaths(workingDirectory: string) {
+    const named = canonicalWorkspacePaths(this.config.stateDirectory, workingDirectory);
+    const legacyCopy = legacyWorkspaceCopyPath(named.copyDirectory);
+    const legacyExists = workspaceDirectoryPresent(legacyCopy, named.stateDirectory);
+    if (legacyExists && workspaceDirectoryPresent(named.copyDirectory, named.stateDirectory)) {
+      throw new BridgeError('TASK_NOT_READY', 'Both fixed copy layouts exist; refusing to reuse the workspace');
+    }
+    return legacyExists ? { ...named, copyDirectory: legacyCopy } : named;
+  }
+
   private async ensureRootReadyForReuse(
     workingDirectory: string,
     options: { excludeTaskId?: string; allowUnarchivedOccupantTaskId?: string; lockHeld: boolean },
   ): Promise<void> {
-    const canonical = canonicalWorkspacePaths(this.config.stateDirectory, workingDirectory);
-    const copyKey = copyIdentity(canonical.copyDirectory);
+    const canonical = this.liveWorkspacePaths(workingDirectory);
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     }
@@ -5186,7 +5337,7 @@ export class TaskManager {
         task.record.taskId !== options.excludeTaskId &&
         !task.record.discardedAt &&
         task.project &&
-        copyIdentity(task.project.copyDirectory) === copyKey &&
+        this.sameCanonicalCopy(task.project, canonical) &&
         !terminal.has(task.record.status),
     );
     if (hasNonTerminal) {
@@ -5198,7 +5349,7 @@ export class TaskManager {
         task.record.taskId !== options.excludeTaskId &&
         !task.record.discardedAt &&
         task.project &&
-        copyIdentity(task.project.copyDirectory) === copyKey,
+        this.sameCanonicalCopy(task.project, canonical),
     );
     const meta = readWorkspaceMetadata(canonical.metadataPath);
     await this.assertNoPendingMcpCustody(canonical.copyDirectory);
@@ -5241,6 +5392,7 @@ export class TaskManager {
       const isExemptLiveOccupant = Boolean(
         options.allowUnarchivedOccupantTaskId &&
         candidate.record.taskId === options.allowUnarchivedOccupantTaskId &&
+        copyIdentity(candidate.project!.copyDirectory) === copyIdentity(canonical.copyDirectory) &&
         meta?.currentTaskId === candidate.record.taskId &&
         copyIdentity(meta.sourceDirectory) === copyIdentity(workingDirectory) &&
         (!meta.currentLineageId || !candidate.project?.lineageId || meta.currentLineageId === candidate.project.lineageId),
@@ -5339,11 +5491,11 @@ export class TaskManager {
       throw this.unverifiedCleanupError(untrackedEntries.map(entry => entry.taskId));
     }
 
-    const copyKey = copyIdentity(project.copyDirectory);
+    const copyKey = this.projectKey(project);
     const hasNonTerminal = [...this.tasks.values()].some(
       task =>
         task.project &&
-        copyIdentity(task.project.copyDirectory) === copyKey &&
+        this.projectKey(task.project) === copyKey &&
         task.record.taskId !== options?.excludeTaskId &&
         !terminal.has(task.record.status),
     );

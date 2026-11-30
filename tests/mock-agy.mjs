@@ -1,6 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { execSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const args = process.argv.slice(2);
 const option = name => args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
@@ -34,6 +36,20 @@ if (agy15 || projectFlag || option('projects-dir')) {
 }
 const spawnLog = option('spawn-log');
 if (spawnLog) appendFileSync(spawnLog, JSON.stringify({ args, cwd: process.cwd(), selectedProject }) + '\n');
+const registration = option('write-project-registry');
+if (args.includes('--new-project') && registration && registration !== 'missing') {
+  const directory = option('projects-dir');
+  mkdirSync(directory, { recursive: true });
+  const register = name => {
+    const id = randomUUID();
+    const folder = registration === 'wrong-folder' ? path.dirname(process.cwd()) : process.cwd();
+    const record = { id, name, projectResources: { resources: [{ folderUri: pathToFileURL(folder).href }] } };
+    const temp = path.join(path.dirname(directory), `${id}.tmp`);
+    writeFileSync(temp, JSON.stringify(record), { flag: 'wx' });
+    renameSync(temp, path.join(directory, `${id}.json`));
+  };
+  register(registration === 'wrong-name' ? 'Unexpected Project' : selectedProject);
+}
 const barrier = option('barrier-dir');
 if (barrier) {
   mkdirSync(barrier, { recursive: true });

@@ -4,6 +4,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ProjectCopy } from './isolation.js';
 import { BridgeError } from './types.js';
+import { movedLegacyWorkspaceCopy } from './workspace-paths.js';
 
 export const AGENT_GUARD_PATHS = [
   '.agents/hooks.json',
@@ -389,6 +390,8 @@ export async function ensureAgentGuard(project: ProjectCopy, mode: 'write' | 're
 
   const canonicalCopy = await fsp.realpath(copyDir);
   const expectedFiles = buildAgentGuardFiles(copyDir, canonicalCopy, mode);
+  const legacyCopy = project.workspaceStateDirectory &&
+    movedLegacyWorkspaceCopy(copyDir, project.workspaceStateDirectory, project.sourceDirectory);
 
   const states: Array<{
     file: AgentGuardFile;
@@ -419,12 +422,25 @@ export async function ensureAgentGuard(project: ProjectCopy, mode: 'write' | 're
     throw new BridgeError('AGENT_CONFIG_IN_COPY', `The CLI was not started: incomplete agent guard files in the isolated copy (${missing})`);
   }
 
-  for (const { file, fullPath } of states) {
+  let upgrade: (typeof states)[number] | undefined;
+  for (const state of states) {
+    const { file, fullPath } = state;
     const actual = await fsp.readFile(fullPath);
     const expected = Buffer.from(file.content, 'utf8');
     if (!actual.equals(expected)) {
+      if (legacyCopy && file.path === AGENT_GUARD_PATHS[1] &&
+          actual.equals(Buffer.from(generateGuardHookSource(legacyCopy, legacyCopy, mode), 'utf8'))) {
+        upgrade = state;
+        continue;
+      }
       throw new BridgeError('AGENT_CONFIG_IN_COPY', `The CLI was not started: agent guard file was modified: ${file.path}`);
     }
+  }
+  if (upgrade) {
+    const temp = `${upgrade.fullPath}.${crypto.randomUUID()}.tmp`;
+    await fsp.writeFile(temp, upgrade.file.content, { flag: 'wx', mode: 0o600, flush: true });
+    try { await fsp.rename(temp, upgrade.fullPath); }
+    finally { await fsp.rm(temp, { force: true }); }
   }
 }
 
@@ -436,6 +452,7 @@ export async function assertNoAgentConfigInCopy(project: ProjectCopy, mode: 'wri
   }
 
   const allowedFiles = new Map<string, string>();
+  let legacyGuardSha: string | undefined;
   if (project.executionPolicy) {
     for (const file of project.executionPolicy.files) {
       allowedFiles.set(file.path, file.sha256.toLowerCase());
@@ -445,6 +462,9 @@ export async function assertNoAgentConfigInCopy(project: ProjectCopy, mode: 'wri
     for (const file of buildAgentGuardFiles(copyDir, canonicalCopy, mode)) {
       allowedFiles.set(file.path, sha256String(file.content));
     }
+    const legacyCopy = project.workspaceStateDirectory &&
+      movedLegacyWorkspaceCopy(copyDir, project.workspaceStateDirectory, project.sourceDirectory);
+    if (legacyCopy) legacyGuardSha = sha256String(generateGuardHookSource(legacyCopy, legacyCopy, mode));
   }
   for (const skill of project.providedSkills ?? []) {
     for (const file of skill.files) {
@@ -522,7 +542,7 @@ export async function assertNoAgentConfigInCopy(project: ProjectCopy, mode: 'wri
             continue;
           }
           const actualSha = await sha256File(fullPath);
-          if (actualSha !== expectedSha) {
+          if (actualSha !== expectedSha && !(relPath === AGENT_GUARD_PATHS[1] && actualSha === legacyGuardSha)) {
             offending.push(relPath);
           }
         } else {

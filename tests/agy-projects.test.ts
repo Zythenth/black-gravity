@@ -14,7 +14,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { assertNoProtectedPatchPaths, buildAgentGuardFiles, isProtectedPatchPath } from '../src/agent-config.js';
 import { resolveAgentPolicy } from '../src/agent-policy.js';
 import { AgyExecutionAdapter, type AgyExecutionHooks, type AgyExecutionResult } from '../src/agy-execution-adapter.js';
-import { assertNoCopyProjectConfig, inspectAgyProjectsRegistry } from '../src/agy-projects.js';
+import { AgyProjectStore, assertNoCopyProjectConfig, inspectAgyProjectsRegistry, planAgyProjectLaunch, verifyAgyProjectCreation } from '../src/agy-projects.js';
 import { CliAdapter } from '../src/cli-adapter.js';
 import { DEFAULT_PROJECT_LIMITS, loadConfig } from '../src/config.js';
 import type { ExecutionRequest } from '../src/execution-contract.js';
@@ -137,7 +137,7 @@ test('same repository reuses one manually registered project across server resta
   if (process.platform !== 'win32') assert.equal((await stat(binding)).mode & 0o777, 0o600);
 });
 
-test('different repository roots have distinct projects even though both folders are named copy', async t => {
+test('different repository roots have distinct projects and fixed folder names', async t => {
   const f = await fixture(t);
   const other = await repository(f.dir, 'other-repository');
   const otherName = 'Second Project';
@@ -149,17 +149,18 @@ test('different repository roots have distinct projects even though both folders
   const terminal = await Promise.all([f.complete(tasks, one.taskId), f.complete(tasks, two.taskId)]);
   assert.deepEqual(terminal.map(record => record.copyDirectory), [f.copy(), f.copy(other)]);
   assert.notEqual(f.copy(), f.copy(other));
-  assert.ok(terminal.every(record => path.basename(record.copyDirectory!) === 'copy'));
+  assert.match(path.basename(terminal[0]!.copyDirectory!), /^repository-[a-f0-9]{16}$/);
+  assert.match(path.basename(terminal[1]!.copyDirectory!), /^other-repository-[a-f0-9]{16}$/);
   const logs = await f.spawns();
   assert.equal(logs.length, 2);
   assertLaunch(logs.find(log => log.selectedProject === projectName)!, f.copy());
   assertLaunch(logs.find(log => log.selectedProject === otherName)!, f.copy(other), otherName);
 });
 
-test('registration guidance refuses unconfigured, uncreated and deleted projects without fallback', async t => {
+test('registration guidance refuses uncreated and deleted manual projects without fallback', async t => {
   const f = await fixture(t);
   await f.register(f.metadata('default-cli-project', 'default-cli-project', f.root));
-  async function refuses(tasks: TaskManager, code: string, named = true) {
+  async function refuses(tasks: TaskManager, code: string) {
     await assert.rejects(f.run(tasks), (error: { code: string; message: string }) => {
       assert.equal(error.code, code);
       assert.ok(error.message.includes('In interactive agy, use /projects to register'));
@@ -167,11 +168,10 @@ test('registration guidance refuses unconfigured, uncreated and deleted projects
       assert.ok(error.message.includes(f.root));
       assert.ok(error.message.includes('no extra folders or custom settings'));
       assert.ok(error.message.includes('BRIDGE_AGY_PROJECTS'));
-      if (named) assert.ok(error.message.includes(JSON.stringify(projectName)));
+      assert.ok(error.message.includes(JSON.stringify(projectName)));
       return true;
     });
   }
-  await refuses(f.manager({}).tasks, 'AGY_PROJECT_REQUIRED', false);
   const { tasks } = f.manager();
   await refuses(tasks, 'AGY_PROJECT_MISSING');
   assert.deepEqual(await f.spawns(), []);
@@ -182,6 +182,378 @@ test('registration guidance refuses unconfigured, uncreated and deleted projects
   const launches = await f.spawns();
   assert.equal(launches.length, 1);
   assertLaunch(launches[0]!, f.copy());
+});
+
+test('automatic project creation serializes same-root launches and reuses the pin across restart', async t => {
+  const f = await fixture(t);
+  const siblingParent = path.join(f.dir, 'sibling');
+  await mkdir(siblingParent);
+  const siblingRoot = await repository(siblingParent, path.basename(f.root));
+  await f.register(f.metadata('default-cli-project', 'default-cli-project', f.root));
+  await f.register(f.metadata('unrelated-id-one', 'Unrelated Project', f.root));
+  await f.register(f.metadata('unrelated-id-two', 'Unrelated Project', f.dir));
+  const defaultBytes = await readFile(f.projectFile('default-cli-project'));
+  const { tasks } = f.manager({}, ['write-project-registry=valid', `barrier-dir=${f.barrier}`]);
+  const first = await f.run(tasks);
+  await until(async () => (await f.spawns()).length === 1 ? true : undefined);
+  const queued = await f.run(tasks);
+  assert.equal(tasks.status(queued.taskId).status, 'queued');
+  await until(() => tasks.status(first.taskId).agyProject);
+  await writeFile(path.join(f.barrier, 'release'), '');
+  const one = await f.complete(tasks, first.taskId);
+  const two = await f.complete(tasks, queued.taskId);
+  assert.ok(one.agyProject);
+  assert.deepEqual(two.agyProject, one.agyProject);
+  const other = await f.complete(tasks, (await f.run(tasks, siblingRoot)).taskId);
+  assert.notEqual(path.basename(other.copyDirectory!), path.basename(one.copyDirectory!));
+  assert.notEqual(other.agyProject?.id, one.agyProject.id);
+  await tasks.shutdown();
+  const restarted = f.manager({}, ['no-new-project-flag']).tasks;
+  const three = await f.complete(restarted, (await f.run(restarted)).taskId);
+  assert.deepEqual(three.agyProject, one.agyProject);
+  const [create, reuse, createOther, reuseAfterRestart] = await f.spawns();
+  for (const [launch, task] of [[create!, one], [createOther!, other]] as const) {
+    assert.equal(launch.args.filter(arg => arg === '--new-project').length, 1);
+    assert.ok(!launch.args.includes('--project'));
+    assert.ok(!launch.args.includes('--conversation'));
+    assert.equal(copyIdentity(launch.cwd), copyIdentity(task.copyDirectory!));
+    assert.equal(task.agyProject?.name, path.basename(task.copyDirectory!));
+    const registered = JSON.parse(await readFile(f.projectFile(task.agyProject!.id), 'utf8'));
+    assert.deepEqual(registered, f.metadata(task.agyProject!.id, task.agyProject!.name, task.copyDirectory));
+  }
+  assertLaunch(reuse!, f.copy(), one.agyProject.name);
+  assertLaunch(reuseAfterRestart!, f.copy(), one.agyProject.name);
+  assert.deepEqual(await readFile(f.projectFile('default-cli-project')), defaultBytes);
+});
+
+test('automatic project admission refuses known registry conflicts and unsupported creation before launch', async t => {
+  const f = await fixture(t);
+  const target = path.basename(f.copy());
+  const code = (error: { code: string; message: string }) =>
+    error.code === 'AGY_PROJECT_REQUIRED' && error.message.includes('/projects') && error.message.includes(f.copy());
+  await assert.rejects(f.run(f.manager({}, ['no-new-project-flag']).tasks),
+    (error: BridgeError) => code(error) && error.message.includes('--new-project'));
+  await f.register(f.metadata('foreign-name', target.toUpperCase(), f.root));
+  await assert.rejects(f.run(f.manager({}).tasks), (error: BridgeError) => code(error) && error.message.includes('conflicts'));
+  await rm(f.projectFile('foreign-name'));
+  await f.register(f.metadata('folder-one', 'First Folder Owner'));
+  await f.register(f.metadata('folder-two', 'Second Folder Owner'));
+  await assert.rejects(f.run(f.manager({}).tasks), (error: BridgeError) => code(error) && error.message.includes('conflicts'));
+  await rm(f.projectFile('folder-one'));
+  await rm(f.projectFile('folder-two'));
+  await writeFile(f.projectFile('unknown'), JSON.stringify({ id: 'unknown', name: 'Other Project', resourcesV2: [] }));
+  await assert.rejects(f.run(f.manager({}).tasks), (error: BridgeError) => code(error) && error.message.includes('registry format'));
+  assert.deepEqual(await f.spawns(), []);
+});
+
+function gitProjectResources(folderUri: string) {
+  return { resources: [{ gitFolder: { defaultBranch: 'main', folderUri } }] };
+}
+
+test('registry discovery permits unrelated Git and empty resources during automatic creation and reuse', async t => {
+  const f = await fixture(t);
+  await writeFile(f.projectFile('unrelated-git'), JSON.stringify({
+    id: 'unrelated-git', name: 'Unrelated Git', projectResources: gitProjectResources(pathToFileURL(f.root).href),
+  }));
+  await writeFile(f.projectFile('unrelated-empty'), JSON.stringify({
+    id: 'unrelated-empty', name: 'Unrelated Empty', projectResources: {},
+  }));
+  const unrelated = await Promise.all(['unrelated-git', 'unrelated-empty'].map(id => readFile(f.projectFile(id))));
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const first = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.ok(first.agyProject?.automatic);
+  await tasks.shutdown();
+  const restarted = f.manager({}, ['no-new-project-flag']).tasks;
+  const second = await f.complete(restarted, (await f.run(restarted)).taskId);
+  assert.deepEqual(second.agyProject, first.agyProject);
+  const [create, reuse] = await f.spawns();
+  assert.ok(create);
+  assert.ok(create.args.includes('--new-project'));
+  assert.ok(!create.args.includes('--project'));
+  assertLaunch(reuse!, f.copy(), first.agyProject.name);
+  assert.deepEqual(await Promise.all(['unrelated-git', 'unrelated-empty'].map(id => readFile(f.projectFile(id)))), unrelated);
+});
+
+test('registry discovery counts Git resources targeting the named, legacy, or aliased fixed folder', async t => {
+  const f = await fixture(t);
+  const workspace = path.dirname(f.copy());
+  const alias = path.join(f.dir, 'workspace-alias');
+  await mkdir(workspace, { recursive: true });
+  await symlink(workspace, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  for (const target of [f.copy(), path.join(workspace, 'copy'), path.join(alias, path.basename(f.copy())), path.join(alias, 'copy')]) {
+    await writeFile(f.projectFile('git-owner'), JSON.stringify({
+      id: 'git-owner', name: 'Git Owner', projectResources: gitProjectResources(pathToFileURL(target).href),
+    }));
+    await assert.rejects(f.run(tasks), (error: BridgeError) =>
+      error.code === 'AGY_PROJECT_REQUIRED' && /conflicts/.test(error.message) && /\/projects/.test(error.message));
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('registry discovery refuses missing, malformed, and unknown project resources', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const folderUri = pathToFileURL(f.root).href;
+  for (const projectResources of [
+    undefined, null, [], { unknown: [] }, { resources: null },
+    { resources: [{ unknown: { folderUri } }] },
+    { resources: [{ gitFolder: { folderUri } }] },
+    { resources: [{ gitFolder: { defaultBranch: ' ', folderUri } }] },
+    { resources: [{ gitFolder: { defaultBranch: 'main', folderUri: 'not a URI' } }] },
+    { resources: [{ gitFolder: { defaultBranch: 'main', folderUri, extra: true } }] },
+    { resources: [{ gitFolder: { defaultBranch: 'main', folderUri }, extra: true }] },
+  ]) {
+    await writeFile(f.projectFile('unverified'), JSON.stringify({ id: 'unverified', name: 'Unverified', projectResources }));
+    await assert.rejects(f.run(tasks), (error: BridgeError) =>
+      error.code === 'AGY_PROJECT_REQUIRED' && /registry format/.test(error.message) && /\/projects/.test(error.message));
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('a selected manual project still requires one direct folder resource', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  for (const projectResources of [gitProjectResources(pathToFileURL(f.copy()).href), {}]) {
+    await writeFile(f.projectFile(), JSON.stringify({ id: 'registered-id', name: projectName, projectResources }));
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_SETTINGS_UNSUPPORTED' });
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('a newly registered managed project with a Git resource is not pinned', async t => {
+  const f = await fixture(t);
+  const { cli } = f.manager({});
+  await cli.discover();
+  const workspace = canonicalWorkspacePaths(f.state, f.root);
+  const store = new AgyProjectStore(f.state, f.root);
+  const check = { cli, store, workspace, registryDirectory: f.registry, sourceDirectory: f.root, continuation: false };
+  await mkdir(workspace.copyDirectory, { recursive: true });
+  const plan = planAgyProjectLaunch(check);
+  assert.ok(plan?.mode === 'create');
+  await writeFile(f.projectFile('newly-registered'), JSON.stringify({
+    id: 'newly-registered', name: path.basename(f.copy()), projectResources: gitProjectResources(pathToFileURL(f.copy()).href),
+  }));
+  assert.throws(() => verifyAgyProjectCreation(check, plan, false), { code: 'AGY_PROJECT_REQUIRED' });
+  assert.equal(store.read(), undefined);
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('invalid automatic registration is refused before any conversation frames and is not reused', async t => {
+  for (const issue of ['wrong-name', 'wrong-folder']) {
+    const f = await fixture(t);
+    const { tasks } = f.manager({}, [`write-project-registry=${issue}`, `barrier-dir=${f.barrier}`]);
+    const first = await f.end(tasks, (await f.run(tasks)).taskId);
+    assert.equal(first.error?.code, 'AGY_PROJECT_REQUIRED');
+    assert.match(first.error.message, /\/projects/);
+    assert.equal(first.sessionId, undefined);
+    assert.equal(first.agyProject, undefined);
+    assert.ok(!tasks.readEvents(first.taskId).events.some(event => event.type === 'agent.started'));
+    const records = inspectAgyProjectsRegistry(f.registry);
+    assert.equal(records.length, 1);
+    // A wrong name still occupies the folder; a wrong folder still occupies the name.
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REQUIRED' });
+    assert.equal((await f.spawns()).length, 1);
+  }
+});
+
+test('automatic creation checks the registry again immediately before spawn', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const append = tasks.events.append.bind(tasks.events);
+  t.mock.method(tasks.events, 'append', (...args: Parameters<typeof append>) => {
+    if (args[1] === 'task.started') {
+      writeFileSync(f.projectFile('other-id'), JSON.stringify(f.metadata('other-id', path.basename(f.copy()), f.root)));
+    }
+    return append(...args);
+  });
+  const denied = await f.end(tasks, (await f.run(tasks)).taskId);
+  assert.equal(denied.error?.code, 'AGY_PROJECT_REQUIRED');
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('a managed creation without a registry entry cannot report success', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=missing']);
+  const denied = await f.end(tasks, (await f.run(tasks)).taskId);
+  assert.equal(denied.error?.code, 'AGY_PROJECT_REQUIRED');
+  assert.equal(denied.sessionId, undefined);
+  assert.equal(denied.agyProject, undefined);
+  assert.equal((await f.spawns()).length, 1);
+  assert.deepEqual(inspectAgyProjectsRegistry(f.registry), []);
+});
+
+test('manual project folder migration keeps the pinned ID and never creates a replacement', async t => {
+  const f = await fixture(t);
+  const old = path.join(path.dirname(f.copy()), 'copy');
+  const original = f.metadata(undefined, projectName, old);
+  new AgyProjectStore(f.state, f.root).persist({
+    id: original.id, name: projectName, folderUri: pathToFileURL(old).href,
+  });
+  await f.register(original);
+  const { tasks } = f.manager(undefined, ['write-project-registry=valid']);
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED' });
+  assert.deepEqual(await f.spawns(), []);
+  await f.register();
+  const next = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.equal(next.agyProject?.id, original.id);
+  assert.equal(next.agyProject?.folderUri, pathToFileURL(f.copy()).href);
+  assertLaunch((await f.spawns())[0]!, f.copy());
+});
+
+test('deleted automatic project is recreated with a warning, without reusing its conversation', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const first = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.ok(first.agyProject);
+  await rm(f.projectFile(first.agyProject.id));
+  const resume = () => tasks.resume({ workingDirectory: f.root, prompt: 'continue: fixture' }, first.taskId);
+  await assert.rejects(resume(), { code: 'AGY_PROJECT_MISSING' });
+  const next = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.notEqual(next.agyProject?.id, first.agyProject.id);
+  assert.ok(tasks.readEvents(next.taskId).events.some(event =>
+    event.type === 'agy.project.warning' && (event.data as { code: string }).code === 'AGY_PROJECT_DELETED'));
+  assert.ok((await f.spawns())[1]!.args.includes('--new-project'));
+  await assert.rejects(resume(), { code: 'AGY_PROJECT_REPLACED' });
+  const { tasks: manual } = f.manager(undefined, ['write-project-registry=valid']);
+  await assert.rejects(f.run(manual), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  assert.equal((await f.spawns()).length, 2);
+  await rm(f.projectFile(next.agyProject!.id));
+  await f.register();
+  const explicit = await f.complete(manual, (await f.run(manual)).taskId);
+  assert.equal(explicit.agyProject?.id, 'registered-id');
+  assertLaunch((await f.spawns())[2]!, f.copy());
+});
+
+function holdProjectRegistration(t: TestContext, registry: string, name: string) {
+  let notify!: () => void;
+  const observed = new Promise<void>(resolve => { notify = resolve; });
+  let held = true;
+  let seen = false;
+  const execute: (request: ExecutionRequest, hooks?: AgyExecutionHooks) => Promise<AgyExecutionResult> =
+    AgyExecutionAdapter.prototype.execute;
+  t.mock.method(AgyExecutionAdapter.prototype, 'execute', function (this: AgyExecutionAdapter,
+    request: ExecutionRequest, hooks?: AgyExecutionHooks) {
+    if (!hooks?.onProjectRegistration) return execute.call(this, request, hooks);
+    return execute.call(this, request, { ...hooks, onProjectRegistration: required => {
+      if (!held) return hooks.onProjectRegistration!(required);
+      // Once the barrier has signalled, fixture writes may be in progress.
+      // Do not scan those writes from the mock; production verifies after release.
+      if (!seen && inspectAgyProjectsRegistry(registry).some(record => record.name === name)) {
+        seen = true;
+        notify();
+      }
+      return false;
+    } });
+  });
+  return { observed, release: () => { held = false; } };
+}
+
+for (const recreate of [false, true]) {
+  test(`same-root admission waits behind ${recreate ? 'recreation' : 'creation'} while the registry entry is not yet pinned`, async t => {
+    const f = await fixture(t);
+    const flags = ['write-project-registry=valid', `barrier-dir=${f.barrier}`, `barrier-count=${recreate ? 2 : 1}`];
+    const { tasks } = f.manager({}, flags);
+    const other = await repository(f.dir, 'independent-root');
+    const store = new AgyProjectStore(f.state, f.root);
+    await mkdir(f.barrier);
+    const releasePath = path.join(f.barrier, 'release');
+    let previousId: string | undefined;
+    if (recreate) {
+      await writeFile(releasePath, '');
+      const prior = await f.complete(tasks, (await f.run(tasks)).taskId);
+      previousId = prior.agyProject!.id;
+      await rm(f.projectFile(previousId));
+      await rm(releasePath);
+    }
+    // The child stops before its first frame. Hold the verification hook too, so
+    // the observed registry write cannot be pinned before the second admission.
+    const gate = holdProjectRegistration(t, f.registry, path.basename(f.copy()));
+    const first = await f.run(tasks);
+    let queued: Awaited<ReturnType<typeof f.run>>;
+    let unrelated: Awaited<ReturnType<typeof f.run>>;
+    let registeredId: string;
+    try {
+      await gate.observed;
+      assert.equal(store.read()?.id, previousId);
+      registeredId = inspectAgyProjectsRegistry(f.registry).find(record => record.name === path.basename(f.copy()))!.id;
+      assert.notEqual(registeredId, previousId);
+      // An unrelated root must still validate now rather than wait or bypass checks.
+      await f.register(f.metadata('unrelated-collision', path.basename(f.copy(other)), other));
+      await assert.rejects(f.run(tasks, other), { code: 'AGY_PROJECT_REQUIRED' });
+      await rm(f.projectFile('unrelated-collision'));
+      unrelated = await f.run(tasks, other);
+      queued = await f.run(tasks);
+      assert.equal(tasks.status(queued.taskId).status, 'queued');
+      assert.equal(store.read()?.id, previousId);
+    } finally {
+      gate.release();
+      await writeFile(releasePath, '');
+    }
+    assert.equal((await f.complete(tasks, first.taskId)).agyProject?.id, registeredId);
+    assert.equal((await f.complete(tasks, queued.taskId)).agyProject?.id, registeredId);
+    assert.notEqual((await f.complete(tasks, unrelated.taskId)).agyProject?.id, registeredId);
+    const launches = (await f.spawns()).filter(launch => copyIdentity(launch.cwd) === copyIdentity(f.copy()));
+    assert.equal(launches.length, recreate ? 3 : 2);
+    assertLaunch(launches.at(-1)!, f.copy(), path.basename(f.copy()));
+  });
+}
+
+test('a failed creation clears deferral and a queued task checks its own launch', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid', `barrier-dir=${f.barrier}`]);
+  const gate = holdProjectRegistration(t, f.registry, path.basename(f.copy()));
+  const first = await f.run(tasks);
+  let queued: Awaited<ReturnType<typeof f.run>>;
+  try {
+    await gate.observed;
+    queued = await f.run(tasks);
+    await f.register(f.metadata('second-owner', path.basename(f.copy())));
+  } finally {
+    gate.release();
+    await mkdir(f.barrier, { recursive: true });
+    await writeFile(path.join(f.barrier, 'release'), '');
+  }
+  assert.equal((await f.end(tasks, first.taskId)).error?.code, 'AGY_PROJECT_REQUIRED');
+  assert.equal((await f.end(tasks, queued.taskId)).error?.code, 'AGY_PROJECT_REQUIRED');
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REQUIRED' });
+  assert.equal((await f.spawns()).length, 1);
+});
+
+test('a same-name explicit mapping selects a manual replacement only for fresh tasks', async t => {
+  const f = await fixture(t);
+  const auto = f.manager({}, ['write-project-registry=valid']).tasks;
+  const first = await f.complete(auto, (await f.run(auto)).taskId);
+  const original = first.agyProject!;
+  await auto.shutdown();
+  await rm(f.projectFile(original.id));
+  await f.register(f.metadata('manual-replacement', original.name));
+  const manualBytes = await readFile(f.projectFile('manual-replacement'));
+  const { tasks } = f.manager({ [f.root]: original.name }, ['no-new-project-flag']);
+  const next = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.equal(next.agyProject?.id, 'manual-replacement');
+  assert.equal(next.agyProject?.automatic, undefined);
+  assert.deepEqual(await readFile(f.projectFile('manual-replacement')), manualBytes);
+  assertLaunch((await f.spawns())[1]!, f.copy(), original.name);
+  await assert.rejects(tasks.resume({ workingDirectory: f.root, prompt: 'continue: fixture' }, first.taskId), { code: 'AGY_PROJECT_REPLACED' });
+  assert.equal((await f.spawns()).length, 2);
+});
+
+test('an explicit mapping can adopt the same automatic project without invalidating prior conversations', async t => {
+  const f = await fixture(t);
+  const auto = f.manager({}, ['write-project-registry=valid']).tasks;
+  const first = await f.complete(auto, (await f.run(auto)).taskId);
+  const original = first.agyProject!;
+  assert.equal(original.automatic, true);
+  await auto.shutdown();
+  const { tasks } = f.manager({ [f.root]: original.name }, ['no-new-project-flag']);
+  const adopted = await f.complete(tasks, (await f.run(tasks)).taskId);
+  assert.equal(adopted.agyProject?.id, original.id);
+  assert.equal(new AgyProjectStore(f.state, f.root).read()?.automatic, undefined);
+  const resumed = await f.complete(tasks, (await tasks.resume({ workingDirectory: f.root, prompt: 'continue: fixture' }, first.taskId)).taskId);
+  assert.equal(resumed.agyProject?.id, original.id);
+  assert.equal(resumed.sessionId, first.sessionId);
+  assertLaunch((await f.spawns())[2]!, f.copy(), original.name, first.sessionId);
 });
 
 test('same-root submissions serialize and both select the registered binding', async t => {

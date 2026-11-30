@@ -207,6 +207,7 @@ internal static class WindowsTestRunner
         public uint fileIndexHigh;
         public uint fileIndexLow;
         internal DriveGate gate;
+        internal bool workspaceTree;
     }
 
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int length; public IntPtr descriptor; public int inherit; }
@@ -243,11 +244,20 @@ internal static class WindowsTestRunner
         public uint attributes; public FileTime created, accessed, written; public uint volume, sizeHigh, sizeLow, links, indexHigh, indexLow;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData
+    {
+        public uint attributes; public FileTime created, accessed, written; public uint sizeHigh, sizeLow, reserved0, reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string alternateName;
+    }
+
     sealed class PinnedTarget : IDisposable
     {
         public Grant grant;
         public int maxFiles;
         public bool revokeLeaf;
+        public bool workspaceTree;
         readonly List<IntPtr> handles = new List<IntPtr>();
         public void Add(IntPtr value) { handles.Add(value); }
         public void Dispose() { for (int index = handles.Count - 1; index >= 0; index--) if (handles[index] != IntPtr.Zero) CloseHandle(handles[index]); handles.Clear(); }
@@ -295,6 +305,9 @@ internal static class WindowsTestRunner
     [StructLayout(LayoutKind.Sequential)] struct FileAttributeTagInfo { public uint attributes, tag; }
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandleEx(IntPtr handle, int kind, out FileAttributeTagInfo info, uint size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFileAttributes(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)] static extern bool FindNextFileW(IntPtr search, out FindData data);
+    [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr search);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DefineDosDevice(uint flags, string name, string target);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint QueryDosDevice(string name, char[] target, uint max);
     [DllImport("secur32.dll")] static extern int LsaEnumerateLogonSessions(out uint count, out IntPtr sessions);
@@ -485,7 +498,7 @@ internal static class WindowsTestRunner
                     if (!root.directory) throw new Exception("Owned DOS alias root is not a directory");
                     string custom = "BLACK_GRAVITY.TEST." + nonce.ToString("D").ToUpperInvariant() + "." + kinds[selected].ToUpperInvariant();
                     RequireDosAbsent(custom);
-                    aliases[selected] = new AliasPlan { kind = kinds[selected], physicalRoot = root.path, customName = custom, drive = drive, aliasRoot = drive + "\\", customTarget = RawDosTarget(root.path), driveTarget = RawDosTarget(custom), volume = root.volume, fileIndexHigh = root.fileIndexHigh, fileIndexLow = root.fileIndexLow, gate = gate };
+                    aliases[selected] = new AliasPlan { kind = kinds[selected], physicalRoot = root.path, customName = custom, drive = drive, aliasRoot = drive + "\\", customTarget = RawDosTarget(root.path), driveTarget = RawDosTarget(custom), volume = root.volume, fileIndexHigh = root.fileIndexHigh, fileIndexLow = root.fileIndexLow, gate = gate, workspaceTree = roots[selected].workspaceTree };
                     gate = null; selected++;
                 }
                 finally { if (gate != null) { gate.ReleaseMutex(); gate.Close(); } }
@@ -683,7 +696,7 @@ internal static class WindowsTestRunner
             if (copyMaxFiles < 1) throw new Exception("Invalid repository discovery file limit");
             string copyPhysicalRoot = Path.GetFullPath(copyAlias.physicalRoot);
             var nestedRepos = new List<string>();
-            DiscoverNestedGitRepositories(copyPhysicalRoot, copyPhysicalRoot, copyMaxFiles, new int[] { 0 }, nestedRepos);
+            DiscoverNestedGitRepositories(copyPhysicalRoot, copyPhysicalRoot, copyMaxFiles, new int[] { 0 }, nestedRepos, copyAlias.workspaceTree);
             nestedRepos.Sort(StringComparer.OrdinalIgnoreCase);
             foreach (string nestedRepo in nestedRepos)
             {
@@ -798,6 +811,26 @@ internal static class WindowsTestRunner
         return ComputeSha256Hex(bytes).Substring(0, 32);
     }
 
+    static bool IsWorkspaceCopyName(string name, string rootKey)
+    {
+        if (String.Equals(name, "copy", StringComparison.OrdinalIgnoreCase)) return true;
+        string suffix = "-" + rootKey.Substring(0, 16);
+        if (name.Length <= suffix.Length || name.Length > 48 + suffix.Length ||
+            !name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return false;
+        string stem = name.Substring(0, name.Length - suffix.Length);
+        return System.Text.RegularExpressions.Regex.IsMatch(stem, @"\A[A-Za-z0-9][A-Za-z0-9-]*\z");
+    }
+
+    static bool WorkspaceCopyMatchesSource(string copy, string sourceDirectory, string rootKey)
+    {
+        string name = Path.GetFileName(copy);
+        if (String.Equals(name, "copy", StringComparison.OrdinalIgnoreCase)) return true;
+        string stem = System.Text.RegularExpressions.Regex.Replace(Path.GetFileName(sourceDirectory), @"[^A-Za-z0-9-]+", "-");
+        stem = stem.Substring(0, Math.Min(48, stem.Length)).Trim('-');
+        if (stem.Length == 0) stem = "repository";
+        return String.Equals(name, stem + "-" + rootKey.Substring(0, 16), StringComparison.OrdinalIgnoreCase);
+    }
+
     static bool OverlapsPath(string left, string right)
     {
         if (String.IsNullOrEmpty(left) || String.IsNullOrEmpty(right)) return false;
@@ -821,11 +854,10 @@ internal static class WindowsTestRunner
         catch { return false; }
         string copy = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar);
         string state = Path.GetFullPath(stateDirectory).TrimEnd(Path.DirectorySeparatorChar);
-        if (!String.Equals(Path.GetFileName(copy), "copy", StringComparison.OrdinalIgnoreCase)) return false;
         string workspaceDir = Path.GetDirectoryName(copy);
         if (String.IsNullOrEmpty(workspaceDir)) return false;
         string key = Path.GetFileName(workspaceDir);
-        if (!IsLowerHex(key, 32)) return false;
+        if (!IsLowerHex(key, 32) || !IsWorkspaceCopyName(Path.GetFileName(copy), key)) return false;
         string workspacesDir = Path.GetDirectoryName(workspaceDir);
         if (String.IsNullOrEmpty(workspacesDir) || !String.Equals(Path.GetFileName(workspacesDir), "workspaces", StringComparison.OrdinalIgnoreCase)) return false;
         string parentState = Path.GetDirectoryName(workspacesDir);
@@ -901,7 +933,8 @@ internal static class WindowsTestRunner
         {
             throw new Exception("Canonical workspace metadata identity mismatch");
         }
-        if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+        if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+            !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
         {
             throw new Exception("Canonical workspace rootKey does not match sourceDirectory");
         }
@@ -949,7 +982,7 @@ internal static class WindowsTestRunner
         bool requireBoth,
         int maxFiles)
     {
-        RawSecurityDescriptor rootDescriptor = ReadDacl(rootPin.grant.path);
+        RawSecurityDescriptor rootDescriptor = ReadDacl(rootPin);
         string actualDigest = DaclSha256(rootDescriptor);
         if (expectedNativeDaclSha256 != null && !String.Equals(actualDigest, expectedNativeDaclSha256, StringComparison.Ordinal))
         {
@@ -1033,13 +1066,13 @@ internal static class WindowsTestRunner
         int maxFiles,
         int[] count)
     {
-        foreach (string child in Directory.EnumerateFileSystemEntries(directory))
+        foreach (string child in PermissionChildren(directory, true))
         {
             if (++count[0] > maxFiles) throw new Exception("Canonical workspace exceeds the configured file limit");
-            using (var pin = new PinnedTarget { grant = new Grant { rights = "read" }, maxFiles = maxFiles })
+            using (var pin = new PinnedTarget { grant = new Grant { rights = "read" }, maxFiles = maxFiles, workspaceTree = true })
             {
-                ValidatePathComponents(child, pin, false, maxFiles);
-                CheckWorkspaceEntryDacl(ReadDacl(pin.grant.path), false, pin.grant.directory, allowedRead, allowedModify, requireBoth);
+                ValidatePathComponents(child, pin, false, maxFiles, enumeratedChild: true);
+                CheckWorkspaceEntryDacl(ReadDacl(pin), false, pin.grant.directory, allowedRead, allowedModify, requireBoth);
                 if (pin.grant.directory)
                 {
                     ValidateCanonicalWorkspaceChildren(pin.grant.path, allowedRead, allowedModify, requireBoth, maxFiles, count);
@@ -2009,7 +2042,15 @@ internal static class WindowsTestRunner
             uint copyAttrs = GetFileAttributes(fullCopy);
             if (copyAttrs == InvalidFileAttributes)
             {
-                return Marshal.GetLastWin32Error() == 2;
+                if (Marshal.GetLastWin32Error() != 2) return false;
+                // A stale lease must not treat a renamed fixed workspace as deleted.
+                try
+                {
+                    foreach (string sibling in Directory.EnumerateFileSystemEntries(workspaceDir))
+                        if (IsWorkspaceCopyName(Path.GetFileName(sibling), rootKey)) return false;
+                }
+                catch { return false; }
+                return true;
             }
             return false;
         }
@@ -2073,7 +2114,8 @@ internal static class WindowsTestRunner
         WorkspaceMeta meta = serializer.Deserialize<WorkspaceMeta>(File.ReadAllText(metadataPath, Encoding.UTF8));
         if (meta == null || meta.version != 1 || String.IsNullOrEmpty(meta.sourceDirectory) ||
             !String.Equals(meta.rootKey, rootKey, StringComparison.Ordinal) ||
-            !String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+            !String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+            !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
         {
             throw new Exception("Committed canonical workspace metadata identity mismatch");
         }
@@ -2510,8 +2552,8 @@ internal static class WindowsTestRunner
         bool readApplied = false, modifyApplied = false, holdCreated = false, leaseWritten = false;
         try
         {
-            readPin = PinGrant(new Grant { path = ws.copyPath, rights = "read" }, request.maxFiles);
-            modifyPin = PinGrant(new Grant { path = ws.copyPath, rights = "modify" }, request.maxFiles);
+            readPin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "read" }, request.maxFiles, true);
+            modifyPin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "modify" }, request.maxFiles, true);
             if (!SameIdentity(readPin.grant, modifyPin.grant)) throw new Exception("Canonical workspace identity changed during initialization");
 
             lease = new Lease
@@ -2790,7 +2832,8 @@ internal static class WindowsTestRunner
         }
         try
         {
-            if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal))
+            if (!String.Equals(ComputeWorkspaceRootKey(meta.sourceDirectory), rootKey, StringComparison.Ordinal) ||
+                !WorkspaceCopyMatchesSource(fullCopy, meta.sourceDirectory, rootKey))
             {
                 reason = "Canonical workspace rootKey does not match sourceDirectory";
                 return WorkspaceInitCommitState.Inconclusive;
@@ -2829,7 +2872,7 @@ internal static class WindowsTestRunner
         try
         {
             CanonicalWorkspaceInfo ws = ValidateCommittedWorkspaceMetadata(lease, stateDirectory, serializer);
-            using (PinnedTarget pin = PinGrant(new Grant { path = ws.copyPath, rights = "read" }, RevokeFileBudget))
+            using (PinnedTarget pin = PinPermissionGrant(new Grant { path = ws.copyPath, rights = "read" }, RevokeFileBudget, true))
             {
                 if (!SameIdentity(lease.grants[0], pin.grant))
                 {
@@ -2928,18 +2971,79 @@ internal static class WindowsTestRunner
     // Cloud Files placeholders keep their path identity; links and unknown tags remain forbidden.
     static bool IsCloudTag(uint tag) { return (tag & 0xFFFF0FFF) == 0x9000001A; }
 
-    static void ValidatePathComponents(string full, PinnedTarget target, bool walkTree, int maxFiles, bool isRevoke = false)
+    // Keep extended paths local to permission-tree syscalls, not requests, identity
+    // records, or child-process paths. Bound the depth/handles of the recursive walk.
+    const int MaxWorkspacePermissionPath = 512;
+    const int LegacyDirectoryPathLimit = 248;
+    static readonly char[] InvalidPermissionLeafChars = Path.GetInvalidFileNameChars();
+    static readonly System.Text.RegularExpressions.Regex DeviceLeaf = new System.Text.RegularExpressions.Regex(
+        @"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3]) *(?:\.|\z)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    static string PermissionWin32Path(string path, bool workspaceTree)
+    {
+        return workspaceTree && path.Length >= LegacyDirectoryPathLimit ? @"\\?\" + path : path;
+    }
+
+    static string PermissionLeafName(string path)
+    {
+        return path.Substring(path.LastIndexOf('\\') + 1);
+    }
+
+    static IEnumerable<string> PermissionChildren(string directory, bool workspaceTree)
+    {
+        if (!workspaceTree)
+        {
+            foreach (string child in Directory.EnumerateFileSystemEntries(directory)) yield return child;
+            yield break;
+        }
+        // .NET Framework can reject either the enumerated full file path or the
+        // directory search. Use Unicode Win32 enumeration under the pinned local root.
+        FindData data;
+        IntPtr search = FindFirstFileW(@"\\?\" + directory + @"\*", out data);
+        if (search == InvalidHandle)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 2) yield break; // No matching entries.
+            throw new Win32Exception(error, "Enumerate workspace permission directory");
+        }
+        try
+        {
+            do
+            {
+                string name = data.name;
+                if (name == "." || name == "..") continue;
+                if (String.IsNullOrEmpty(name) || name.Length > 255 || name.IndexOfAny(InvalidPermissionLeafChars) >= 0 ||
+                    name.EndsWith(".", StringComparison.Ordinal) || name.EndsWith(" ", StringComparison.Ordinal) || DeviceLeaf.IsMatch(name))
+                {
+                    throw new Exception("Workspace permission entry is not a canonical Windows filename");
+                }
+                string child = directory + "\\" + name;
+                if (child.Length > MaxWorkspacePermissionPath) throw new Exception("Workspace permission path exceeds the 512-character limit");
+                yield return child;
+            } while (FindNextFileW(search, out data));
+            int error = Marshal.GetLastWin32Error();
+            if (error != 18) throw new Win32Exception(error, "Continue workspace permission enumeration");
+        }
+        finally { FindClose(search); }
+    }
+
+    static void ValidatePathComponents(string full, PinnedTarget target, bool walkTree, int maxFiles, bool isRevoke = false, bool enumeratedChild = false)
     {
         RequireLocalAbsolutePath(full, "Permission target");
-        string canonical = Path.GetFullPath(full).TrimEnd(Path.DirectorySeparatorChar);
-        if (String.Equals(canonical + Path.DirectorySeparatorChar, Path.GetPathRoot(canonical), StringComparison.OrdinalIgnoreCase)) throw new Exception("Permission target cannot be a volume root");
-        string root = Path.GetPathRoot(canonical), tail = canonical.Substring(root.Length), current = root;
+        // Only names enumerated beneath an already pinned canonical workspace
+        // skip legacy Path normalization; caller-supplied roots never do.
+        bool extendedChild = target.workspaceTree && enumeratedChild && full.Length >= LegacyDirectoryPathLimit;
+        string canonical = extendedChild ? full : Path.GetFullPath(full).TrimEnd(Path.DirectorySeparatorChar);
+        string root = extendedChild ? canonical.Substring(0, 3) : Path.GetPathRoot(canonical);
+        if (String.Equals(canonical + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase)) throw new Exception("Permission target cannot be a volume root");
+        string tail = canonical.Substring(root.Length), current = root;
         if (tail.Length == 0) throw new Exception("Permission target cannot be a volume root");
         string[] pieces = tail.Split(new char[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
         for (int index = 0; index < pieces.Length; index++)
         {
-            current = Path.Combine(current, pieces[index]);
-            IntPtr handle = CreateFile(current, 0, FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+            current = extendedChild ? (index == 0 ? root : current + "\\") + pieces[index] : Path.Combine(current, pieces[index]);
+            IntPtr handle = CreateFile(PermissionWin32Path(current, target.workspaceTree), 0, FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
             if (handle == InvalidHandle) throw new Win32Exception(Marshal.GetLastWin32Error(), "Open permission target");
             try
             {
@@ -2971,32 +3075,32 @@ internal static class WindowsTestRunner
             }
             finally { if (handle != IntPtr.Zero && handle != InvalidHandle) CloseHandle(handle); }
         }
-        if (walkTree && target.grant.directory) ScanTree(canonical, maxFiles, new int[] { 0 });
+        if (walkTree && target.grant.directory) ScanTree(canonical, maxFiles, new int[] { 0 }, target.workspaceTree);
     }
 
-    static void ScanTree(string directory, int maxFiles, int[] count)
+    static void ScanTree(string directory, int maxFiles, int[] count, bool workspaceTree)
     {
-        foreach (string child in Directory.GetFileSystemEntries(directory))
+        foreach (string child in PermissionChildren(directory, workspaceTree))
         {
             if (++count[0] > maxFiles) throw new Exception("Permission directory exceeds the configured file limit");
-            var temporary = new PinnedTarget { grant = new Grant { rights = "read" } };
-            try { ValidatePathComponents(child, temporary, false, maxFiles); if (temporary.grant.directory) ScanTree(child, maxFiles, count); }
+            var temporary = new PinnedTarget { grant = new Grant { rights = "read" }, workspaceTree = workspaceTree };
+            try { ValidatePathComponents(child, temporary, false, maxFiles, enumeratedChild: true); if (temporary.grant.directory) ScanTree(child, maxFiles, count, workspaceTree); }
             finally { temporary.Dispose(); }
         }
     }
 
-    static void DiscoverNestedGitRepositories(string rootDirectory, string currentDirectory, int maxFiles, int[] count, List<string> discovered)
+    static void DiscoverNestedGitRepositories(string rootDirectory, string currentDirectory, int maxFiles, int[] count, List<string> discovered, bool workspaceTree)
     {
-        foreach (string child in Directory.GetFileSystemEntries(currentDirectory))
+        foreach (string child in PermissionChildren(currentDirectory, workspaceTree))
         {
             if (++count[0] > maxFiles) throw new Exception("Copy directory exceeds the configured file limit during repository discovery");
-            var temporary = new PinnedTarget { grant = new Grant { rights = "read" } };
+            var temporary = new PinnedTarget { grant = new Grant { rights = "read" }, workspaceTree = workspaceTree };
             try
             {
-                ValidatePathComponents(child, temporary, false, maxFiles);
+                ValidatePathComponents(child, temporary, false, maxFiles, enumeratedChild: true);
                 if (temporary.grant.directory)
                 {
-                    string name = Path.GetFileName(child);
+                    string name = PermissionLeafName(child);
                     if (String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase))
                     {
                         if (!String.Equals(currentDirectory, rootDirectory, StringComparison.OrdinalIgnoreCase))
@@ -3006,7 +3110,7 @@ internal static class WindowsTestRunner
                     }
                     else
                     {
-                        DiscoverNestedGitRepositories(rootDirectory, child, maxFiles, count, discovered);
+                        DiscoverNestedGitRepositories(rootDirectory, child, maxFiles, count, discovered, workspaceTree);
                     }
                 }
             }
@@ -3016,16 +3120,21 @@ internal static class WindowsTestRunner
 
     static PinnedTarget PinGrant(Grant supplied, int maxFiles)
     {
+        return PinPermissionGrant(supplied, maxFiles, false);
+    }
+
+    static PinnedTarget PinPermissionGrant(Grant supplied, int maxFiles, bool workspaceTree)
+    {
         if (supplied == null || (supplied.rights != "read" && supplied.rights != "modify")) throw new Exception("Invalid permission grant");
-        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles };
+        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles, workspaceTree = workspaceTree };
         try { ValidatePathComponents(supplied.path, target, Directory.Exists(supplied.path), maxFiles); return target; }
         catch { target.Dispose(); throw; }
     }
 
-    static PinnedTarget PinRevokeTarget(Grant supplied, int maxFiles)
+    static PinnedTarget PinRevokeTarget(Grant supplied, int maxFiles, bool workspaceTree)
     {
         if (supplied == null || (supplied.rights != "read" && supplied.rights != "modify")) throw new Exception("Invalid permission grant");
-        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles };
+        var target = new PinnedTarget { grant = new Grant { path = supplied.path, rights = supplied.rights }, maxFiles = maxFiles, workspaceTree = workspaceTree };
         try { ValidatePathComponents(supplied.path, target, false, maxFiles, true); return target; }
         catch { target.Dispose(); throw; }
     }
@@ -3037,8 +3146,9 @@ internal static class WindowsTestRunner
 
     static FileSystemRights RightsFor(Grant grant) { return grant.rights == "modify" ? FileSystemRights.Modify | FileSystemRights.Synchronize : FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize; }
 
-    static RawSecurityDescriptor ReadDacl(string path)
+    static RawSecurityDescriptor ReadDacl(PinnedTarget target)
     {
+        string path = PermissionWin32Path(target.grant.path, target.workspaceTree);
         uint needed;
         if (!GetFileSecurity(path, 4, null, 0, out needed) && Marshal.GetLastWin32Error() != 122) Check(false, "Measure target DACL");
         if (needed == 0 || needed > 1024 * 1024) throw new Exception("Invalid target DACL size");
@@ -3075,7 +3185,7 @@ internal static class WindowsTestRunner
     {
         if (!grant)
         {
-            using (PinnedTarget fresh = PinRevokeTarget(target.grant, RevokeFileBudget))
+            using (PinnedTarget fresh = PinRevokeTarget(target.grant, RevokeFileBudget, target.workspaceTree))
             {
                 if (!SameIdentity(target.grant, fresh.grant)) throw new Exception("Granted target identity changed");
                 AccessTree(fresh, identity, false, true, RevokeFileBudget, new int[] { 0 });
@@ -3091,7 +3201,7 @@ internal static class WindowsTestRunner
         try
         {
             // Read the stored descriptor: GetAccessControl infers inherited flags on legacy DACLs.
-            RawSecurityDescriptor descriptor = ReadDacl(target.grant.path);
+            RawSecurityDescriptor descriptor = ReadDacl(target);
             if (grant && !root && (descriptor.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0) return;
             RawAcl acl = descriptor.DiscretionaryAcl;
             bool changed = false;
@@ -3126,16 +3236,16 @@ internal static class WindowsTestRunner
                     // AR preserves AI in this non-propagating write; Windows consumes AR.
                     if ((storedFlags & ControlFlags.DiscretionaryAclAutoInherited) != 0) descriptor.SetFlags(storedFlags | ControlFlags.DiscretionaryAclAutoInheritRequired);
                     var data = new byte[descriptor.BinaryLength]; descriptor.GetBinaryForm(data, 0);
-                    Check(SetFileSecurity(target.grant.path, 4, data), "Write target DACL");
+                    Check(SetFileSecurity(PermissionWin32Path(target.grant.path, target.workspaceTree), 4, data), "Write target DACL");
                     descriptor.SetFlags(storedFlags);
-                    if (!SameDacl(descriptor, ReadDacl(target.grant.path))) throw new Exception("Target DACL update was not preserved exactly");
+                    if (!SameDacl(descriptor, ReadDacl(target))) throw new Exception("Target DACL update was not preserved exactly");
                 }
             }
         }
         catch (Exception error)
         {
             if (grant) throw;
-            rootFailure = Path.GetFileName(target.grant.path) + " DACL: " + error.Message;
+            rootFailure = PermissionLeafName(target.grant.path) + " DACL: " + error.Message;
         }
 
         // SetFileSecurity preserves stored ACEs but does not propagate to existing children.
@@ -3148,7 +3258,7 @@ internal static class WindowsTestRunner
         List<string> childFailures = null;
         try
         {
-            foreach (string child in Directory.EnumerateFileSystemEntries(target.grant.path))
+            foreach (string child in PermissionChildren(target.grant.path, target.workspaceTree))
             {
                 if (++count[0] > maxFiles)
                 {
@@ -3157,18 +3267,18 @@ internal static class WindowsTestRunner
                     AddCleanupFailure(childFailures, "Permission directory exceeds cleanup file limit");
                     break;
                 }
-                using (var pin = new PinnedTarget { grant = new Grant { rights = target.grant.rights }, maxFiles = maxFiles })
+                using (var pin = new PinnedTarget { grant = new Grant { rights = target.grant.rights }, maxFiles = maxFiles, workspaceTree = target.workspaceTree })
                 {
                     try
                     {
-                        ValidatePathComponents(child, pin, false, maxFiles, !grant);
+                        ValidatePathComponents(child, pin, false, maxFiles, !grant, enumeratedChild: true);
                         AccessTree(pin, identity, grant, false, maxFiles, count);
                     }
                     catch (Exception error)
                     {
                         if (grant) throw;
                         if (childFailures == null) childFailures = new List<string>();
-                        AddCleanupFailure(childFailures, Path.GetFileName(child) + ": " + error.Message);
+                        AddCleanupFailure(childFailures, PermissionLeafName(child) + ": " + error.Message);
                     }
                 }
             }
@@ -3892,9 +4002,9 @@ internal static class WindowsTestRunner
                     var initFailures = new List<string>();
                     if (!IsMissingOwnedTemporaryGrant(lease, lease.grants[0], stateDirectory))
                     {
-                        try { Access(new PinnedTarget { grant = lease.grants[0] }, new SecurityIdentifier(lease.modifyCapabilitySid), false); }
+                        try { Access(new PinnedTarget { grant = lease.grants[0], workspaceTree = true }, new SecurityIdentifier(lease.modifyCapabilitySid), false); }
                         catch (Exception error) { initFailures.Add("Modify capability ACL: " + error.Message); }
-                        try { Access(new PinnedTarget { grant = lease.grants[0] }, new SecurityIdentifier(lease.readCapabilitySid), false); }
+                        try { Access(new PinnedTarget { grant = lease.grants[0], workspaceTree = true }, new SecurityIdentifier(lease.readCapabilitySid), false); }
                         catch (Exception error) { initFailures.Add("Read capability ACL: " + error.Message); }
                     }
                     if (initFailures.Count == 0 && lease.mcpCustody != null)
@@ -4102,7 +4212,10 @@ internal static class WindowsTestRunner
                 AddGrant(requestedGrants, grant.path, grant.rights);
             }
             if (requestedGrants.Count > 23) throw new Exception("Too many permission grants");
-            foreach (Grant grant in requestedGrants) pins.Add(PinGrant(grant, request.maxFiles));
+            foreach (Grant grant in requestedGrants)
+                pins.Add(canonicalWorkspace != null && String.Equals(grant.path, cwd, StringComparison.OrdinalIgnoreCase)
+                    ? PinPermissionGrant(grant, request.maxFiles, true)
+                    : PinGrant(grant, request.maxFiles));
             profile = request.profile; leaseFile = Path.Combine(state, nonce.ToString("N") + ".json");
             controller = CurrentControllerIdentity(); aliases = CreateAliasPlan(nonce, controller, new PinnedTarget[] { pins[0], pins[1], pins[2] });
             result["pathMappings"] = PathMappings(aliases);
