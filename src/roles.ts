@@ -280,7 +280,7 @@ export const reviewerReportSchema = z.object({
 
 export type RoleReport =
   | { role: 'planner'; source: 'agy-reported'; data: z.infer<typeof plannerReportSchema> }
-  | { role: 'reviewer'; source: 'agy-reported'; data: z.infer<typeof reviewerReportSchema>; citationsChecked: true };
+  | { role: 'reviewer'; source: 'agy-reported' | 'opencode-reported'; data: z.infer<typeof reviewerReportSchema>; citationsChecked: true };
 
 export function roleContract(role: BuiltinRole) {
   if (role === 'implementer') return;
@@ -290,13 +290,20 @@ export function roleContract(role: BuiltinRole) {
     : 'Review the requested scope without editing files. Report actionable findings with severity P0-P3, project-relative file, one-based line, exact whole-line quote, impact and suggestion. List actually reviewed files and limitations in unverified. Do not invent findings or claim tests ran without evidence. A report with no findings is not proof of correctness.' };
 }
 
-export async function validateRoleReport(role: BuiltinRole, raw: unknown, copyDirectory: string): Promise<RoleReport | undefined> {
+export async function validateRoleReport(role: BuiltinRole, raw: unknown, copyDirectory: string, source: 'agy-reported' | 'opencode-reported' = 'agy-reported'): Promise<RoleReport | undefined> {
   if (role === 'implementer') return;
   if (role === 'planner') {
     const parsed = plannerReportSchema.safeParse(raw);
     if (!parsed.success) throw new BridgeError('ROLE_OUTPUT_INVALID', 'Planner response does not match its structured contract');
     for (const step of parsed.data.steps) for (const file of step.files) await checkedPath(copyDirectory, file, false);
     return { role, source: 'agy-reported', data: parsed.data };
+  }
+  if (source === 'opencode-reported') {
+    try {
+      raw = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+    } catch {
+      throw new BridgeError('ROLE_OUTPUT_INVALID', 'OpenCode reviewer response must be one JSON report object');
+    }
   }
   const parsed = reviewerReportSchema.safeParse(raw);
   if (!parsed.success) throw new BridgeError('ROLE_OUTPUT_INVALID', 'Reviewer response does not match its structured contract');
@@ -311,5 +318,5 @@ export async function validateRoleReport(role: BuiltinRole, raw: unknown, copyDi
       throw new BridgeError('ROLE_OUTPUT_INVALID', 'Review citation does not match its file and line');
     }
   }
-  return { role, source: 'agy-reported', data: parsed.data, citationsChecked: true };
+  return { role, source, data: parsed.data, citationsChecked: true };
 }

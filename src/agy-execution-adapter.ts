@@ -558,12 +558,20 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     let lastWasRedactedKey = false;
     let parseErrors = 0;
     let sessionId = request.session?.id;
+    let promptSessionId: string | undefined;
+    let conflictingSession = false;
+    const observeSession = (id: string) => {
+      if (!/^[a-zA-Z0-9-]{1,128}$/.test(id) || (sessionId && sessionId !== id)) conflictingSession = true;
+      else promptSessionId = id;
+      sessionId = id;
+    };
     let lastUsage: unknown;
     let resultFrame: Record<string, unknown> | undefined;
     let observedDenial: BridgeError | undefined;
     let deniedReadTotal = 0;
     const deniedReadItems: DeniedRead[] = [];
     let anyStepEvent = false;
+    let promptStepSeen = false;
     let anyToolStep = false;
     let anyResponseText = false;
     const redactor = new ResponseRedactor();
@@ -623,7 +631,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       const sourceType = raw.event;
       if (sourceType === 'init') {
         if (typeof raw.conversation_id === 'string') {
-          sessionId = raw.conversation_id;
+          observeSession(raw.conversation_id);
           hooks?.onSession?.(raw.conversation_id);
         }
         const initPayload = raw.init && typeof raw.init === 'object' && !Array.isArray(raw.init)
@@ -637,6 +645,9 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
         anyStepEvent = true;
         const step = raw.step_update as Record<string, unknown>;
         const sourceStep = source.step_update as Record<string, unknown>;
+        if (Number.isSafeInteger(step.step_index) && (step.step_type === 'agent_response' || step.step_type === 'tool')) {
+          promptStepSeen = true;
+        }
         if (typeof step.step_index === 'number') {
           hooks?.onNativeStep?.(sourceStep, step.step_index);
         }
@@ -690,7 +701,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
         }
         resultFrame = result;
         if (typeof result.conversation_id === 'string') {
-          sessionId = result.conversation_id;
+          observeSession(result.conversation_id);
           hooks?.onSession?.(result.conversation_id);
         }
         if (result.usage !== undefined) {
@@ -872,11 +883,17 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       processCleanup,
       parseErrors,
       spawnedPid,
+      ...(child.promptWritten && !child.communicationError && !child.startupError && !conflictingSession &&
+        promptSessionId && (promptStepSeen || resultFrame?.status === 'SUCCESS') && parseErrors === 0 && !uninspectedStdoutLoss
+        ? { promptDelivery: { transport: 'agy-stream-json-stdin' as const, sessionId: promptSessionId } } : {}),
     };
 
     const termination = this.terminationFromSignal(hooks) ?? standaloneTermination;
     if (termination) {
-      return this.terminatedResult(request.taskId, termination, common.session, common.raw, common.usage, parseErrors, exitCode, processCleanup, spawnedPid);
+      return {
+        ...this.terminatedResult(request.taskId, termination, common.session, common.raw, common.usage, parseErrors, exitCode, processCleanup, spawnedPid),
+        ...(common.promptDelivery ? { promptDelivery: common.promptDelivery } : {}),
+      };
     }
     if (child.schemaCleanupError) {
       return { ...common, status: 'failed', error: toResultError(child.schemaCleanupError, 'SCHEMA_CLEANUP_FAILED') };

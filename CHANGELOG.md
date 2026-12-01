@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Antigravity and OpenCode implementers and reviewers now receive their role, acceptance criteria, and mandatory Anti-AI Craft definitions in each delegated turn. The bridge refuses unreadable mandatory input, distinguishes verified staging from local session delivery, and checks OpenCode reviewer JSON and citations without claiming native structured output or observed skill reads.
+
 - Managed Antigravity tasks now let `agy --new-project` register the first project for each repository, then verify and pin the registration for later `--project` launches. Explicit `BRIDGE_AGY_PROJECTS` mappings still take priority. A deleted automatic project can be recreated for fresh work with a warning; existing conversations cannot cross project IDs. The bridge does not edit the registry or fall back to the default project. Repository `.gemini` configuration is excluded from copies and blocked by the patch guard and execution hooks.
 
 - Replaced per-task temporary project copies with one canonical private-state work directory per canonical repository root (`workspaces/<rootKey>/<repository>-<hash>` alongside `baseline` and `workspace.json`) and task-keyed checkpoint archives (`task-archives/<taskId>/` in `src/workspace-archive.ts`). The bridge moves old `workspaces/<rootKey>/copy` directories under the existing workspace lock, leaving archived patches and receipts unchanged:

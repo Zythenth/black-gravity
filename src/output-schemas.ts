@@ -3,6 +3,7 @@ import { peerReceiptsPageSchema, groupSummarySchema, groupAssignmentSchema } fro
 import { memorySummarySchema } from './project-memory.js';
 import { memorySelectionSchema } from './memory-context.js';
 import { z } from 'zod';
+import { craftLoadSchema } from './craft.js';
 import { resolvedAgentPolicySchema, nativeToolsSchema, mcpSelectionSchema, mcpCatalogToolSchema } from './agent-policy.js';
 import { QUARANTINE_REASONS } from './state-store.js';
 import { bridgeMessageSchema, deliveryModeSchema } from './messages.js';
@@ -78,7 +79,7 @@ const tokenUsage = z.object({
 }).strict();
 const report = z.discriminatedUnion('role', [
   z.object({ role: z.literal('planner'), source: z.literal('agy-reported'), data: plannerReportSchema }).strict(),
-  z.object({ role: z.literal('reviewer'), source: z.literal('agy-reported'), data: reviewerReportSchema, citationsChecked: z.literal(true) }).strict(),
+  z.object({ role: z.literal('reviewer'), source: z.enum(['agy-reported', 'opencode-reported']), data: reviewerReportSchema, citationsChecked: z.literal(true) }).strict(),
 ]);
 export const taskRecordSchema = z.object({
   group: z.lazy(() => groupAssignmentSchema).optional(),
@@ -114,11 +115,7 @@ export const taskRecordSchema = z.object({
   toolErrors: deniedReadsSchema.optional(),
   processCleanup: z.object({ verified: z.boolean(), spawnedAt: timestamp, checkedAt: timestamp, remaining: count, containment: z.enum(['contained', 'tracked', 'none']).optional(), start: z.string().min(1).max(64).optional() }).strict().optional(),
   craft: z.object({ revision: z.string(), manifestSha256: hash, permanent: z.array(z.string()), catalog: z.array(z.string()) }).strict().optional(),
-  craftLoad: z.object({
-    delivered: z.array(z.object({ name: z.string(), sha256: hash }).strict()),
-    initListing: z.enum(['listed', 'not-exposed', 'not-observed']),
-    listed: z.array(z.string().max(128)).max(64).optional(),
-  }).strict().optional(),
+  craftLoad: craftLoadSchema.optional(),
 }).strict();
 const waitCommandSchema = z.object({ argv: z.array(z.string().min(1)).min(5).max(37), sh: z.string().min(1), recommendedMode: z.enum(WAIT_MODES), reason: z.enum(WAIT_MODE_REASONS) }).strict();
 const task = z.object({ task: taskRecordSchema }).strict();

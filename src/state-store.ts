@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { craftLoadSchema, legacyCraftLoadSchema } from './craft.js';
 import { stagedExecutionPolicySchema } from './execution-policy.js';
 import { resolvedAgentPolicySchema, nativeToolsSchema, mcpSelectionSchema } from './agent-policy.js';
 import { deliveryModeSchema, persistedBridgeMessageSchema } from './messages.js';
@@ -71,6 +72,9 @@ const snapshotSchema = z.object({
     deliveryMode: deliveryModeSchema.optional(), messages: z.array(persistedBridgeMessageSchema).max(100).optional(), messageCursor: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     effort: effortSchema.optional(), execution: executionIdentitySchema.optional(), roleDefinition: roleDefinitionSchema.optional(), providedSkills: stagedSkillsSchema.optional(),
     agyProject: agyProjectBindingSchema.optional(),
+    craftLoad: z.union([craftLoadSchema, legacyCraftLoadSchema.transform(({ delivered, ...listing }) => ({
+      ...listing, prepared: delivered, delivered: [], observedLoad: 'not-observed' as const,
+    }))]).optional(),
     agentPolicyReceipt: z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), decisionCount: z.number().int().nonnegative(), deniedCount: z.number().int().nonnegative(), deniedReadCount: z.number().int().nonnegative().optional() }).strict().optional(),
     deniedReads: deniedReadsSchema.optional(),
     toolErrors: deniedReadsSchema.optional(),

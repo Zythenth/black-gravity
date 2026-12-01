@@ -1,6 +1,7 @@
 import type { TaskStatus, RunOptions, TaskRecord, DeniedReads } from './types.js';
 import type { TaskRole, Effort } from './roles.js';
 import type { BridgeMessage } from './messages.js';
+import type { CraftLoad } from './craft.js';
 
 export type CapabilitySupport = 'supported' | 'unsupported' | 'unknown';
 export type ExecutionCapability =
@@ -60,6 +61,8 @@ interface ExecutionResultFields {
   readonly session?: { readonly id: string };
   readonly raw?: unknown;
   readonly usage?: unknown;
+  // Local CLI transport evidence, not evidence that a model read or applied any file.
+  readonly promptDelivery?: Readonly<NonNullable<CraftLoad['delivery']>>;
 }
 
 // Native statuses belong to adapters. NEEDS_HOST is an internal result, not a new durable TaskStatus.

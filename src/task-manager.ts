@@ -21,12 +21,13 @@ import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { appendMessage, deliveryModeSchema, extractAgentMessages, readMessages, resultReference, type DeliveryMode } from './messages.js';
 import { CliAdapter, handoffContext, taskPrompt, type Model } from './cli-adapter.js';
 import { AgyExecutionAdapter, MAX_DENIED_READS, type AgyExecutionHooks, type AgyExecutionResult } from './agy-execution-adapter.js';
+import { OpenCodeExecutionAdapter } from './opencode-execution-adapter.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
 import { reconcileLaunchIdentity, recordedProcessStart } from './process-tree.js';
 import { sanitizePayload } from './payload-safety.js';
 import { providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
-import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, assertPermanentDelivery, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
+import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
 import { convertCrlfToLf, listCopyFiles, normalizeEditedLineEndings, planLineEndings, restoreByteOrderMarks, restoreCrlfLineEndings, type LineEndingStyle } from './line-endings.js';
 import { assertForbiddenDirectoriesUsable, assertSecretExclusionsUsable, assertAgyPathUsable, assertWindowsNodeCacheDirectoryUsable, assertAntiAiCraftDirectoryUsable, type Config, type ApprovalMode, type ConfigurationIssue, type ConfigurationIssueReason, type TestExecutor } from './config.js';
 import { EventStore } from './event-store.js';
@@ -1565,7 +1566,8 @@ export class TaskManager {
         });
       }
       options.providedSkills = (previous?.project ?? contextSource?.project)?.providedSkills;
-      taskPrompt({ ...options, role, acceptanceCriteria }, this.config.maxPromptChars);
+      taskPrompt({ ...options, role, acceptanceCriteria }, this.config.maxPromptChars,
+        executor instanceof OpenCodeExecutionAdapter && roleDefinition.baseRole !== 'planner' ? 'opencode' : 'agy');
       if (previous && !previous.project) throw new BridgeError('INVALID_SESSION', RESUME_REFUSED);
       const canonical = canonicalWorkspacePaths(this.config.stateDirectory, workingDirectory);
       const hasActiveOnRoot = [...this.tasks.values()].some(t =>
@@ -3281,13 +3283,6 @@ export class TaskManager {
     }
   }
 
-  private permanentDeliveredSkills(providedSkills: readonly StagedSkill[] | undefined): Array<{ name: string; sha256: string }> {
-    const permanentNames = new Set(PERMANENT_SKILLS.map(name => name.toLowerCase()));
-    return (providedSkills ?? [])
-      .filter(skill => permanentNames.has(skill.name.toLowerCase()))
-      .map(skill => ({ name: skill.name, sha256: skill.sha256 }));
-  }
-
   private async execute(task: InternalTask): Promise<void> {
     const record = task.record;
     if (task.options.nativeTest && 'backend' in task.options.nativeTest && (task.options.nativeTest.backend === 'windows-lpac' || task.options.nativeTest.backend === 'linux-bwrap')) {
@@ -3521,10 +3516,6 @@ export class TaskManager {
       record.providedSkills = task.project.providedSkills;
       task.options.providedSkills = task.project.providedSkills;
       delete task.options.skills;
-      record.craftLoad = {
-        delivered: this.permanentDeliveredSkills(task.project.providedSkills),
-        initListing: 'not-observed',
-      };
       record.copyDirectory = task.project.copyDirectory;
       record.includedFiles = task.project.includedFiles;
       const blockedFiles = (task.project?.blockedFiles ?? []).map(b => ({ path: b.path, reason: b.reason }));
@@ -3556,8 +3547,6 @@ export class TaskManager {
         policyReceiptOffset = (await readExecutionPolicyReceipt(task.project.executionPolicy, task.project.executionStateDirectory ?? this.config.stateDirectory)).nextOffset;
         task.editReceipts = { offset: policyReceiptOffset, pending: new Map(), ambiguous: new Set() };
       } else task.editReceipts = undefined;
-      assertPermanentDelivery(task.options.craft, task.project.providedSkills);
-      await verifyCraftSelection(task.options.craft!);
       const isAgyExecutor = this.taskExecutor(record) instanceof AgyExecutionAdapter;
       const isAgyWrite = isAgyExecutor && record.mode !== 'read-only';
       const canAttemptAbsentConversationFallback = Boolean(
@@ -3566,7 +3555,7 @@ export class TaskManager {
       const preAttemptTreeSha256 = canAttemptAbsentConversationFallback
         ? await this.resolvePreAttemptTreeSha256(task.project, restoredTreeSha256, liveOccupantSource)
         : undefined;
-      let { result: execResult, styles, boms } = await this.runAgyStep(
+      let { result: execResult, styles, boms } = await this.runDelegatedStep(
         task,
         native ? { ...task.options, prompt: native.prompt } : task.options,
         { prepareLf: isAgyWrite, convertLf: isAgyWrite && !native },
@@ -3650,8 +3639,10 @@ export class TaskManager {
       const deniedReads = await this.verifyPolicyAndReadDenials(task, execResult, policyReceiptOffset, 'No new guarded finish was observed for this conversation');
       if (record.mode !== 'read-only' && styles && boms) await this.normalizeEditedFiles(task, styles, boms);
       const structuredOutput = (record.result as { structured_output?: unknown } | undefined)?.structured_output ?? execResult.structuredOutput;
-      record.report = await validateRoleReport((record.roleDefinition ?? resolveRole(record.role ?? 'implementer')).baseRole,
-        structuredOutput, task.project.copyDirectory);
+      const baseRole = (record.roleDefinition ?? resolveRole(record.role ?? 'implementer')).baseRole;
+      const openCodeReview = baseRole === 'reviewer' && this.taskExecutor(record) instanceof OpenCodeExecutionAdapter;
+      record.report = await validateRoleReport(baseRole, openCodeReview ? execResult.response : structuredOutput,
+        task.project.copyDirectory, openCodeReview ? 'opencode-reported' : 'agy-reported');
       if (!task.options.nativeTest && record.outputSchema !== undefined) {
         record.structuredResult = validateStructuredResult(record.outputSchema, structuredOutput);
       }
@@ -3864,7 +3855,7 @@ export class TaskManager {
       previousSessionId,
       reason: 'AGY_CONVERSATION_NOT_FOUND',
     });
-    const step = await this.runAgyStep(
+    const step = await this.runDelegatedStep(
       task,
       { ...task.options, sessionId: undefined, resumeContext: freshResumeContext },
       { prepareLf: isAgyWrite, convertLf: isAgyWrite },
@@ -4005,14 +3996,8 @@ export class TaskManager {
     task.editReceipts = task.project.executionPolicy ? { offset: receiptOffset, pending: new Map(), ambiguous: new Set() } : undefined;
     task.record.result = undefined;
     task.record.usage = undefined;
-    assertPermanentDelivery(options.craft, task.project.providedSkills);
-    await verifyCraftSelection(options.craft!);
-    task.record.craftLoad = {
-      delivered: this.permanentDeliveredSkills(task.project.providedSkills),
-      initListing: 'not-observed',
-    };
     const isAgy = this.taskExecutor(task.record) instanceof AgyExecutionAdapter;
-    const { result: execResult, styles, boms } = await this.runAgyStep(task, options, {
+    const { result: execResult, styles, boms } = await this.runDelegatedStep(task, options, {
       prepareLf: isAgy,
       convertLf: isAgy,
       repair: true,
@@ -4303,7 +4288,7 @@ export class TaskManager {
     }
   }
 
-  private async runAgyStep(
+  private async runDelegatedStep(
     task: InternalTask,
     options: RunOptions,
     config: {
@@ -4315,9 +4300,35 @@ export class TaskManager {
     const record = task.record;
     const project = task.project!;
     const mode = record.mode ?? 'write';
+    const executor = this.taskExecutor(record);
+    const isAgyExecutor = executor instanceof AgyExecutionAdapter;
+    const role = record.roleDefinition ?? resolveRole(record.role ?? 'implementer');
+    const deliveryRole = role.baseRole === 'implementer' || role.baseRole === 'reviewer';
+    const isOpenCodeDelivery = executor instanceof OpenCodeExecutionAdapter && deliveryRole;
+    const providedSkills = project.providedSkills ?? [];
+    record.craftLoad = undefined;
     await verifyManagedCopy(project);
     await ensureAgentGuard(project, mode);
     await assertNoAgentConfigInCopy(project, mode);
+    await verifyCraftSelection(options.craft, providedSkills, isOpenCodeDelivery);
+    const permanent = providedSkills.filter(skill => PERMANENT_SKILLS.includes(skill.name.toLowerCase()));
+    const craftLoad: NonNullable<TaskRecord['craftLoad']> = {
+      prepared: permanent.map(({ name, sha256 }) => ({ name, sha256 })),
+      delivered: [],
+      initListing: 'not-observed',
+      observedLoad: 'not-observed',
+    };
+    record.craftLoad = craftLoad;
+    const effectiveAgyPolicy = project.executionPolicy?.policy ?? options.agentPolicy;
+    if (deliveryRole && isAgyExecutor && effectiveAgyPolicy && !effectiveAgyPolicy.nativeTools.includes('view_file')) {
+      throw new BridgeError('CRAFT_REQUIRED', 'The task’s effective agy tool policy does not allow view_file (or its read_file alias) for the mandatory Anti-AI Craft definitions and references');
+    }
+    if (isOpenCodeDelivery) executor.assertCraftReadable(permanent.flatMap(skill => skill.files.map(file => file.path)), mode);
+    if (role.baseRole === 'reviewer' && mode !== 'read-only') throw new BridgeError('INVALID_ROLE', 'Reviewer delivery requires read-only mode');
+    options = { ...options, role: role.name, roleDefinition: role, mode, acceptanceCriteria: record.acceptanceCriteria, providedSkills };
+    const prompt = isOpenCodeDelivery ? taskPrompt(options, this.config.maxPromptChars, 'opencode')
+      : !isAgyExecutor && options.handoff && !options.sessionId ? options.prompt + handoffContext(options.handoff)
+      : options.prompt;
     let styles: Map<string, LineEndingStyle> | undefined;
     let boms: Set<string> | undefined;
     if (config.prepareLf) {
@@ -4334,19 +4345,15 @@ export class TaskManager {
     let stepTimer: NodeJS.Timeout | undefined;
     let stepDeadlineAt: number | undefined;
     let hookResultSeen = false;
-    const executor = this.taskExecutor(record);
-    const isAgyExecutor = executor instanceof AgyExecutionAdapter;
     const request: ExecutionRequest = {
       taskId: record.taskId,
-      prompt: !isAgyExecutor && options.handoff && !options.sessionId
-        ? options.prompt + handoffContext(options.handoff)
-        : options.prompt,
+      prompt,
       workingDirectory: project.copyDirectory,
-      role: options.role ?? 'implementer',
+      role: role.name,
       model: record.model,
       effort: options.effort,
       session: options.sessionId ? { id: options.sessionId } : undefined,
-      mode: record.mode ?? 'write',
+      mode,
       outputSchema: config.repair || options.nativeTest ? undefined : options.outputSchema,
     };
     const startStepTimer = () => {
@@ -4459,7 +4466,6 @@ export class TaskManager {
             this.events.append(record.taskId, type, data, raw);
           },
           onInit: init => {
-            const delivered = record.craftLoad?.delivered ?? this.permanentDeliveredSkills(task.project?.providedSkills);
             if (Array.isArray(init.skills)) {
               const listed: string[] = [];
               for (const entry of init.skills) {
@@ -4471,16 +4477,11 @@ export class TaskManager {
                   : undefined;
                 if (rawName !== undefined) listed.push(rawName.slice(0, 128));
               }
-              record.craftLoad = {
-                delivered,
-                initListing: 'listed',
-                listed,
-              };
+              craftLoad.initListing = 'listed';
+              craftLoad.listed = listed;
             } else {
-              record.craftLoad = {
-                delivered,
-                initListing: 'not-exposed',
-              };
+              craftLoad.initListing = 'not-exposed';
+              delete craftLoad.listed;
             }
             const requested = record.execution?.requested.model ?? null;
             const classification = classifyInitModel(requested, init.model);
@@ -4586,6 +4587,12 @@ export class TaskManager {
     if (exitCode !== undefined) record.exitCode = exitCode;
     else if (!hookResultSeen && result.status === 'completed' && record.exitCode === undefined) record.exitCode = 0;
     if (result.session && !record.sessionId) record.sessionId = result.session.id;
+    const delivery = result.promptDelivery;
+    const expectedTransport = isAgyExecutor ? 'agy-stream-json-stdin' : isOpenCodeDelivery ? 'opencode-run-stdin' : undefined;
+    if (delivery && delivery.transport === expectedTransport && delivery.sessionId === record.sessionId) {
+      craftLoad.delivery = delivery;
+      craftLoad.delivered = craftLoad.prepared;
+    }
     if (result.usage !== undefined && record.usage === undefined) {
       record.usage = result.usage;
       record.lastObservedCliUsage = normalizeUsage(result.usage);

@@ -161,7 +161,13 @@ test('a) read fixture executes read-only via TaskManager, aggregates usage, and 
     'run', '--standalone', '--format', 'json', '--archived', '--agent', OPENCODE_READ_AGENT, '--model', 'opencode-go/mock-flash',
   ]);
   assert.equal(recorded.argv.includes('--auto'), false);
-  assert.equal(recorded.stdin, fixture.prompt);
+  assert.ok(recorded.stdin.startsWith(fixture.prompt));
+  const instructions = recorded.stdin.slice(fixture.prompt.length);
+  assert.match(instructions, /Your role in this session: implementer\b/);
+  assert.match(instructions, /Acceptance criteria: \[\]/);
+  assert.match(instructions, /Load, read both complete mandatory definitions, and apply anti-ai-code and anti-ai-security in this session/);
+  assert.ok(instructions.includes('.agents/skills/anti-ai-code/SKILL.md'));
+  assert.ok(instructions.includes('.agents/skills/anti-ai-security/SKILL.md'));
   assert.notEqual(realpathSync(recorded.cwd), realpathSync(ws.repoDir));
   assert.equal(recorded.cwd, record.copyDirectory);
   assert.equal(recorded.env.PWD, recorded.cwd);

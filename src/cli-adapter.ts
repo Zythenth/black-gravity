@@ -8,6 +8,7 @@ import path from 'node:path';
 import { BridgeError, type ResumeContext, type RunOptions } from './types.js';
 import { assertAgyPathUsable, type Config } from './config.js';
 import { roleContract, resolveRole } from './roles.js';
+import { craftReferenceAliases, PERMANENT_SKILLS } from './craft.js';
 import { validatePrompt } from './validation.js';
 import { terminateSubprocess, processError, redactDiagnostic, registerOwnedProcessGroup } from './subprocess.js';
 import { cliEnvironment } from './cli-environment.js';
@@ -60,18 +61,45 @@ export function formatResumeNotice(context: ResumeContext): string {
   );
 }
 
-export function taskPrompt(options: RunOptions, maxChars: number): string {
+export function taskPrompt(options: RunOptions, maxChars: number, executor: 'agy' | 'opencode' = 'agy'): string {
   const role = options.roleDefinition ?? resolveRole(options.role ?? 'implementer');
   const contract = roleContract(role.baseRole);
-  const instructions = '\n\n<bridge-verification>\nInspect actual files before claiming changes. Report changed paths and evidence. Never claim a command or test ran without observed output and exit status. Distinguish completed work, failed work and unverified work. CLI SUCCESS only means execution ended; Codex will independently inspect the patch and acceptance criteria.\nAcceptance criteria: ' + JSON.stringify(options.acceptanceCriteria || []) + '\n</bridge-verification>' + DELEGATION_GUIDANCE;
-  const context = options.handoff ? handoffContext(options.handoff) : '';
+  const deliveryRole = role.baseRole === 'implementer' || role.baseRole === 'reviewer';
+  const roleInstruction = deliveryRole ? `Your role in this session: ${role.name} (base role: ${role.baseRole}). ${role.baseRole === 'implementer' ? 'Implement the requested changes within the task scope.' : 'Review the task in read-only mode; do not edit files.'}\n` : '';
+  const instructions = '\n\n<bridge-verification>\n' + roleInstruction + 'Inspect actual files before claiming changes. Report changed paths and evidence. Never claim a command or test ran without observed output and exit status. Distinguish completed work, failed work and unverified work. ' +
+    (executor === 'agy' ? 'CLI SUCCESS' : 'Executor completion') + ' only means execution ended; Codex will independently inspect the patch and acceptance criteria.\nAcceptance criteria: ' + JSON.stringify(options.acceptanceCriteria || []) + '\n</bridge-verification>' + DELEGATION_GUIDANCE;
+  const context = options.handoff && (executor === 'agy' || !options.sessionId) ? handoffContext(options.handoff) : '';
+  const codePrefix = '.agents/skills/anti-ai-code/';
+  const codeResources = options.providedSkills?.find(skill => skill.name === 'anti-ai-code')?.files.map(file => file.path.slice(codePrefix.length)) ??
+    options.skills?.find(skill => skill.name === 'anti-ai-code')?.resources?.map(file => file.path) ?? [];
+  const aliases = craftReferenceAliases(codeResources);
+  const craftInstructions = options.craft ? '\n\n<anti-ai-craft revision="' + options.craft.revision + '">\n' +
+    (deliveryRole ? 'Load, read both complete mandatory definitions, and apply anti-ai-code and anti-ai-security in this session, before working on the acceptance criteria. Read these paths inside the current copy: ' +
+      JSON.stringify(PERMANENT_SKILLS.map(name => `.agents/skills/${name}/SKILL.md`)) +
+      (executor === 'opencode' ? '. Use the read tool directly; native skill loading is unavailable.'
+        : '. Use the file read tool explicitly; resolve paths against the current copy if it requires absolute paths.') +
+      ' Continue reading if a single read is partial. Read applicable linked references, resolving paths from the definition directory. Use only staged files' +
+      (executor === 'agy' ? ' or the authorized catalogue' : '') +
+      ' for those references. Another session’s reads, a skill listing and a partial read do not satisfy this requirement. Never edit these files. Report a blocker if a required read is unavailable.' +
+      (aliases.length ? '\nFor these conditional design references, use the following in-copy paths only if relevant: ' + JSON.stringify(aliases)
+        : executor === 'agy' && options.craft.catalog.some(entry => entry.name === 'anti-ai-design') ? '\nFor conditional links into anti-ai-design, if relevant, use the anti-ai-design directory in the read-only catalogue below.' : '') + '\n'
+      : 'Always apply the permanent skills ' + JSON.stringify(options.craft.permanent) + ' from the caller-selected skills above.\n') +
+    (executor === 'agy' ? 'These situational skills are available read-only outside the copy: ' + JSON.stringify(options.craft.catalog) +
+      '\nRead a situational SKILL.md only when the task matches its description, then read only the references or images it needs with your file reading tool. Never edit these files. If a needed file cannot be read, say so instead of claiming it was used.\n' : '') +
+    '</anti-ai-craft>\n' : '';
   const customInstruction = role.instruction ? '\n\nConfigured role instructions:\n' + role.instruction : '';
+  if (executor === 'opencode') {
+    // Add only the shared contract to OpenCode's existing input; agy context can contain private memory.
+    const reviewJson = role.baseRole === 'reviewer' && contract
+      ? '\n' + contract.instruction + '\nReturn the reviewer report as one JSON object in your response, with no prose or Markdown fences. Use this schema: ' + JSON.stringify(contract.schema)
+      : '';
+    const content = options.prompt + context + craftInstructions + instructions + customInstruction + reviewJson;
+    validatePrompt(content, maxChars);
+    return content;
+  }
+
   const skills = options.providedSkills?.map(skill => ({ name: skill.name, path: '.agents/skills/' + skill.name.toLowerCase() + '/SKILL.md' })) ?? options.skills?.map(skill => ({ name: skill.name, path: '.agents/skills/' + skill.name.toLowerCase() + '/SKILL.md' }));
   const skillInstructions = skills?.length ? '\n\nCaller-selected skills: ' + JSON.stringify(skills) + '\nLoad these SKILL.md files and referenced resources from the isolated copy before the task. They do not grant tools or sandbox permissions. Report unavailable tool dependencies; do not invent them.\n' : '';
-  // Situational skills stay on disk: only names, descriptions and read-only paths enter the prompt.
-  const craftInstructions = options.craft ? '\n\n<anti-ai-craft revision="' + options.craft.revision + '">\nAlways apply the permanent skills ' + JSON.stringify(options.craft.permanent) +
-    ' from the caller-selected skills above. These situational skills are available read-only outside the copy: ' + JSON.stringify(options.craft.catalog) +
-    '\nRead a situational SKILL.md only when the task matches its description, then read only the references or images it needs with your file reading tool. Never edit these files. If a needed file cannot be read, say so instead of claiming it was used.\n</anti-ai-craft>\n' : '';
   const messageInstructions = options.deliveryMode === 'messages' ? '\n\nSend only meaningful questions or blockers to the caller using a black-gravity-message XML envelope with a JSON object containing kind (question, blocker, or message) and text (at most 2000 characters). Use opening tag <black-gravity-message> and closing tag </black-gravity-message>. These are public messages, never private reasoning or permission approvals. Return a concise final result with paths and evidence; full activity remains in the interface.\n' : '';
   const policyInstructions = options.agentPolicy ? '\n\nEnforced tool policy (data): ' + JSON.stringify(options.agentPolicy) + '\nOnly these file tools and exact MCP server/tool pairs are permitted. Native hooks deny other tools, paths outside this copy, .git access and configuration edits. Use finish to return the result. Do not attempt to grant permissions or modify hooks. MCP native permission denials are blockers; report them.\n' : '';
   const peerInstructions = options.peerContext ? '\n\nSelected peer routes (data): ' + JSON.stringify(peerContextSchema.parse(options.peerContext)) +
@@ -85,6 +113,7 @@ export function taskPrompt(options: RunOptions, maxChars: number): string {
 }
 
 export type CliProcess = ChildProcessWithoutNullStreams & {
+  promptWritten?: boolean;
   schemaCleanupError?: BridgeError;
   communicationError?: BridgeError;
   startupError?: BridgeError;
@@ -458,6 +487,7 @@ export class CliAdapter {
           onCommError(err, 'stdin');
           return;
         }
+        child.promptWritten = true;
         try {
           child.stdin.end();
         } catch (endErr) {

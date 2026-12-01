@@ -71,7 +71,7 @@ export function resultReference(record: Pick<TaskRecord, 'taskId' | 'result'>): 
     contentSha256: createHash('sha256').update(JSON.stringify(record.result ?? null)).digest('hex') };
 }
 
-export type CompactTask = Pick<TaskRecord, 'taskId' | 'workingDirectory' | 'status' | 'createdAt' | 'sessionId' | 'model' | 'effort' | 'mode' | 'role' | 'startedAt' | 'completedAt' | 'exitCode' | 'error' | 'tokenUsage' | 'integratedAt' | 'discardedAt' | 'deliveryMode' | 'continuationTaskId'> & {
+export type CompactTask = Pick<TaskRecord, 'taskId' | 'workingDirectory' | 'status' | 'createdAt' | 'sessionId' | 'model' | 'effort' | 'mode' | 'role' | 'startedAt' | 'completedAt' | 'exitCode' | 'error' | 'tokenUsage' | 'integratedAt' | 'discardedAt' | 'deliveryMode' | 'continuationTaskId' | 'craftLoad'> & {
   providedSkillSummaries?: Array<{ name: string; sha256: string; fileCount: number }>;
   structuredResultSha256?: string;
   artifactCount?: number;
@@ -84,6 +84,8 @@ export type CompactTask = Pick<TaskRecord, 'taskId' | 'workingDirectory' | 'stat
 };
 
 export function compactTask(task: TaskRecord): CompactTask {
+  const craftLoad = task.craftLoad && { ...task.craftLoad };
+  if (craftLoad) delete craftLoad.listed;
   return { taskId: task.taskId, workingDirectory: task.workingDirectory, status: task.status, createdAt: task.createdAt,
     sessionId: task.sessionId, model: task.model, effort: task.effort, mode: task.mode, role: task.role, startedAt: task.startedAt, completedAt: task.completedAt,
     exitCode: task.exitCode, error: task.error, tokenUsage: task.tokenUsage,
@@ -93,6 +95,7 @@ export function compactTask(task: TaskRecord): CompactTask {
     ...(task.agentPolicy ? { agentPolicy: task.agentPolicy, agentPolicyReceipt: task.agentPolicyReceipt } : {}),
     ...(task.deniedReads ? { deniedReads: task.deniedReads } : {}),
     ...(task.toolErrors ? { toolErrors: task.toolErrors } : {}),
+    ...(craftLoad ? { craftLoad } : {}),
     ...(task.providedSkills?.length ? { providedSkillSummaries: task.providedSkills.map(skill => ({ name: skill.name, sha256: skill.sha256, fileCount: skill.files.length })) } : {}),
     ...(task.continuationTaskId ? { continuationTaskId: task.continuationTaskId } : {}),
     ...(task.structuredResult ? { structuredResultSha256: task.structuredResult.sha256 } : {}),

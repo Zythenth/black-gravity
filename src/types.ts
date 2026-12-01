@@ -1,4 +1,4 @@
-import type { CraftSelection } from './craft.js';
+import type { CraftLoad, CraftSelection } from './craft.js';
 import type { PeerMessageInput, PeerOrigin, PeerContext } from './peer-messages.js';
 import type { GroupAdmission, GroupAssignment } from './group-contract.js';
 import type { MemorySnapshot, MemorySummary } from './project-memory.js';
@@ -101,11 +101,7 @@ export interface TaskRecord {
   toolErrors?: DeniedReads;
   processCleanup?: { verified: boolean; spawnedAt: string; checkedAt: string; remaining: number; containment?: ProcessContainment; start?: string };
   craft?: { revision: string; manifestSha256: string; permanent: string[]; catalog: string[] };
-  craftLoad?: {
-    delivered: Array<{ name: string; sha256: string }>;
-    initListing: 'listed' | 'not-exposed' | 'not-observed';
-    listed?: string[];
-  };
+  craftLoad?: CraftLoad;
 }
 
 export type CallerReceiptState = 'queued' | 'sent' | 'failed' | 'cancelled';

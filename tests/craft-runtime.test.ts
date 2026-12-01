@@ -211,7 +211,7 @@ test('craftStatus reports off, bundled ready, and tampered override without crea
     assert.equal(status.optOutRejected, true);
     assert.equal(
       status.migration,
-      'BRIDGE_ANTI_AI_CRAFT=off is no longer supported; anti-ai-code and anti-ai-security always load in every implementer and reviewer session. Remove the variable.',
+      'BRIDGE_ANTI_AI_CRAFT=off is no longer supported; anti-ai-code and anti-ai-security are required in every implementer and reviewer session. Remove the variable.',
     );
     assert.equal(existsSync(path.join(off.state, 'anti-ai-craft')), false);
   } finally {

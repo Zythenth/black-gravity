@@ -554,6 +554,7 @@ interface ContainedCommandResult {
   exitCode: number | null;
   closeSignal: NodeJS.Signals | null;
   hostStopReason: 'cancelled' | 'timeout' | undefined;
+  stdinWritten: boolean;
   processCleanup: NonNullable<TaskRecord['processCleanup']>;
 }
 
@@ -588,6 +589,23 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     }
     if (options.bwrapPath !== undefined && (!options.bwrapPath || options.bwrapPath.includes('\0') || !path.isAbsolute(options.bwrapPath))) {
       throw new BridgeError('OPENCODE_UNAVAILABLE', 'Bubblewrap path must be an absolute path');
+    }
+  }
+
+  assertCraftReadable(files: readonly string[], mode: ExecutionRequest['mode']): void {
+    const tools = mode === 'write' ? WRITE_TOOLS_SET : READ_TOOLS_SET;
+    // Verified staged paths are already Location-relative with `/` separators. OpenCode's
+    // whole-resource wildcards can span separators, unlike the bridge's project globs.
+    const permissions = (mode === 'write' ? openCodeWritePermissions() : openCodeReadOnlyPermissions()).reverse()
+      .filter(rule => rule.action === 'read' || rule.action === '*')
+      .map(rule => {
+        const pattern = rule.resource.split(/([*?])/).map(part => part === '*' ? '.*' : part === '?' ? '.' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('');
+        return { effect: rule.effect, resource: new RegExp(`^${pattern}$`, process.platform === 'win32' ? 'is' : 's') };
+      });
+    if (this.capabilities.read !== 'supported' || !tools.has('read') || files.some(file =>
+      permissions.find(rule => rule.resource.test(file))?.effect !== 'allow'
+    )) {
+      throw new BridgeError('CRAFT_REQUIRED', 'OpenCode’s fixed read tools do not permit reading all mandatory Anti-AI Craft input');
     }
   }
 
@@ -655,6 +673,9 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
   async execute(request: ExecutionRequest, context?: ExecutionContext): Promise<OpenCodeExecutionResult> {
     assertExecutionCapabilities(request, this.capabilities);
+    if (request.role === 'reviewer' && request.mode !== 'read-only') {
+      throw new BridgeError('INVALID_ROLE', 'The OpenCode reviewer requires read-only mode');
+    }
 
     if (context?.signal?.aborted) {
       const reason = terminationReason(context.signal);
@@ -816,6 +837,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     let sessionID: string | undefined;
     let sessionMismatch: string | undefined;
+    let conflictingSession = false;
+    let stepSessionId: string | undefined;
     let stepStarts = 0;
     let stepFinishes = 0;
     let protocolErrors = 0;
@@ -843,7 +866,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       }
     };
 
-    const { containmentMode, exitCode, closeSignal, hostStopReason, processCleanup } = await this.runContainedCommand({
+    const { containmentMode, exitCode, closeSignal, hostStopReason, processCleanup, stdinWritten } = await this.runContainedCommand({
       commandArgs,
       workingDirectory: request.workingDirectory,
       executable,
@@ -875,9 +898,15 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
               }
               return;
             }
+            if (sessionID !== undefined && candidate !== sessionID) conflictingSession = true;
             if (sessionID === undefined) sessionID = candidate;
           }
         }
+
+        const stepId = part?.sessionID ?? parsed.sessionID;
+        if (((parsed.type === 'step_start' && part?.type === 'step-start') ||
+             (parsed.type === 'step_finish' && part?.type === 'step-finish')) &&
+            typeof stepId === 'string' && SESSION_ID_PATTERN.test(stepId)) stepSessionId = stepId;
 
         switch (parsed.type) {
           case 'text': {
@@ -1074,15 +1103,20 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       ...(unknownEffects.length > 0 ? { unknownEffects } : {}),
       ...(usage ? { usage } : {}),
     };
+    const common = {
+      taskId: request.taskId,
+      ...(session ? { session } : {}),
+      ...(usage ? { usage } : {}),
+      processCleanup,
+      ...(stdinWritten && stepSessionId && stepSessionId === sessionID && !sessionMismatch && !conflictingSession && protocolErrors === 0
+        ? { promptDelivery: { transport: 'opencode-run-stdin' as const, sessionId: stepSessionId } } : {}),
+    };
 
     if (hostStopReason) {
       const err = terminationError(hostStopReason);
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: hostStopReason,
         error: {
           code: err.code,
@@ -1093,11 +1127,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     if (sessionMismatch) {
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: 'failed',
         error: {
           code: 'OPENCODE_SESSION_MISMATCH',
@@ -1113,11 +1144,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     if (providerFailure) {
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: 'failed',
         error: {
           code: providerFailure.code,
@@ -1128,11 +1156,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     if (incompleteItems.length > 0) {
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: 'failed',
         error: {
           code: 'EXECUTION_INCOMPLETE',
@@ -1154,11 +1179,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
                 ? `OpenCode emitted ${protocolErrors} protocol error(s)`
                 : 'OpenCode response exceeded 1048576 characters and was truncated';
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: 'failed',
         error: {
           code: 'OPENCODE_PROCESS_FAILED',
@@ -1169,11 +1191,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     if (stepFinishes === 0) {
       return {
-        taskId: request.taskId,
-        ...(session ? { session } : {}),
-        ...(usage ? { usage } : {}),
+        ...common,
         raw: baseRaw,
-        processCleanup,
         status: 'failed',
         error: {
           code: 'OPENCODE_PROCESS_FAILED',
@@ -1187,11 +1206,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       : undefined;
 
     return {
-      taskId: request.taskId,
-      ...(session ? { session } : {}),
-      ...(usage ? { usage } : {}),
+      ...common,
       raw: { ...baseRaw, response },
-      processCleanup,
       status: 'completed',
       response,
       ...(toolErrors ? { toolErrors } : {}),
@@ -1443,8 +1459,11 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
 
     const onStdoutData = (chunk: Buffer) => stdoutParser.write(chunk);
     const onStderrData = (chunk: Buffer) => stderrParser.write(chunk);
+    let stdinWritten = false;
+    let stdinError = false;
     const onStdinError = () => {
       // Ignore EPIPE / closed stdin when child exits early or fails to spawn.
+      stdinError = true;
     };
     const onStreamError = () => {
       // Ignore stream errors; exit/close or child error governs settlement.
@@ -1537,7 +1556,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     await initialCapturePromise;
     if (!hasStartHookError) {
       if (stdinText !== undefined) {
-        child.stdin?.end(stdinText, 'utf8');
+        child.stdin?.end(stdinText, 'utf8', () => { stdinWritten = child.stdin?.writableFinished === true; });
       }
     } else {
       try {
@@ -1658,6 +1677,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       exitCode,
       closeSignal,
       hostStopReason,
+      stdinWritten: stdinWritten && !stdinError,
       processCleanup,
     };
   }

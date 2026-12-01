@@ -138,7 +138,10 @@ test('fixed copy migration preserves the directory, immutable archive and receip
   const cold = f.manager();
   assert.equal(cold.status(f.taskId).copyDirectory, f.named);
   assert.equal((await cold.preview(f.taskId)).sha256, f.manifest.patchSha256);
-  const resumed = await f.complete(cold, f.resume(cold));
+  const resumed = await waitForTask(cold, (await f.resume(cold)).taskId);
+  assert.equal(resumed.status, 'failed');
+  assert.equal(resumed.error?.code, 'CRAFT_REQUIRED');
+  assert.equal(cold.readEvents(resumed.taskId).events.some(event => event.type === 'process.started'), false);
   assert.equal(resumed.copyDirectory, f.named);
   assert.equal(resumed.sessionId, f.sessionId);
   assert.equal(await readFile(path.join(f.named, 'source.txt'), 'utf8'), 'checkpoint edit\n');
@@ -202,7 +205,10 @@ test('direct resume recovers an interrupted live legacy checkpoint before moving
   assert.equal(tasks.status(f.taskId).error?.code, 'SERVER_RESTARTED');
   assert.equal((await stat(f.legacy)).isDirectory(), true);
   await assert.rejects(stat(archivePath), { code: 'ENOENT' });
-  const resumed = await f.complete(tasks, f.resume(tasks));
+  const resumed = await waitForTask(tasks, (await f.resume(tasks)).taskId);
+  assert.equal(resumed.status, 'failed');
+  assert.equal(resumed.error?.code, 'CRAFT_REQUIRED');
+  assert.equal(tasks.readEvents(resumed.taskId).events.some(event => event.type === 'process.started'), false);
   assert.equal(resumed.copyDirectory, f.named);
   assert.equal(resumed.sessionId, f.sessionId);
   assert.equal(await readFile(path.join(f.named, 'source.txt'), 'utf8'), 'checkpoint edit\n');

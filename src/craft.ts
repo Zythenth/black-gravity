@@ -6,13 +6,18 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { verifyCraftSnapshot, type VerifiedCraftSnapshot } from './craft-snapshot.js';
 import { BUNDLED_CRAFT_MANIFEST_SHA256 } from './craft-pin.js';
-import type { ProvidedSkill } from './skills.js';
+import type { ProvidedSkill, StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { assertAntiAiCraftDirectoryUsable } from './config.js';
 
 export const PERMANENT_SKILLS = ['anti-ai-code', 'anti-ai-security'];
 export const MAX_CATALOG_BYTES = 8 * 1024;
 const TEXT_MEDIA_TYPES = new Set(['text/markdown', 'text/yaml', 'text/plain', 'application/json', 'application/x-ndjson']);
+const DESIGN_REFERENCES = ['information-architecture.md', 'design-tokens.md'].map(file => ({
+  link: `../anti-ai-design/references/${file}`,
+  source: `skills/anti-ai-design/references/${file}`,
+  target: `references/anti-ai-design/${file}`,
+}));
 
 export const craftSelectionSchema = z.object({
   revision: z.string().regex(/^[a-f0-9]{40}$/),
@@ -22,6 +27,22 @@ export const craftSelectionSchema = z.object({
   catalog: z.array(z.object({ name: z.string(), description: z.string(), skillFile: z.string() }).strict()).max(16),
 }).strict();
 export type CraftSelection = z.infer<typeof craftSelectionSchema>;
+
+const skillEvidence = z.array(z.object({ name: z.string().max(64), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).max(2);
+export const legacyCraftLoadSchema = z.object({
+  delivered: skillEvidence,
+  initListing: z.enum(['listed', 'not-exposed', 'not-observed']),
+  listed: z.array(z.string().max(128)).max(64).optional(),
+}).strict();
+export const craftLoadSchema = legacyCraftLoadSchema.extend({
+  prepared: skillEvidence,
+  delivery: z.object({
+    transport: z.enum(['agy-stream-json-stdin', 'opencode-run-stdin']),
+    sessionId: z.string().min(1).max(128),
+  }).strict().optional(),
+  observedLoad: z.literal('not-observed'),
+});
+export type CraftLoad = z.infer<typeof craftLoadSchema>;
 
 export interface PreparedCraft {
   selection: CraftSelection;
@@ -85,12 +106,49 @@ function frontmatterDescription(content: string): string {
   return value.replace(/^["']|["']$/g, '');
 }
 
+function permanentInputs(snapshot: VerifiedCraftSnapshot, name: string, definition: string, includeDesignAliases: boolean) {
+  const prefix = `skills/${name}/`;
+  const files = snapshot.manifest.files.filter(file => file.path.startsWith(prefix) && TEXT_MEDIA_TYPES.has(file.mediaType))
+    .map(file => ({ source: file.path, target: file.path.slice(prefix.length), sha256: file.sha256 }));
+  const paths = new Set(files.map(file => file.target));
+  if (!paths.has('SKILL.md')) throw new BridgeError('CRAFT_REQUIRED', `Anti-AI Craft definition is missing for ${name}`);
+  if (name === 'anti-ai-code' && DESIGN_REFERENCES.some(reference => paths.has(reference.target))) {
+    throw new BridgeError('CRAFT_REQUIRED', 'Anti-AI Craft override uses a reserved conditional design reference path');
+  }
+  // The shipped definitions use plain inline paths. Refuse forms we cannot resolve,
+  // rather than claiming that an override's referenced inputs are accessible.
+  const unsupported = () => new BridgeError('CRAFT_REQUIRED',
+    `Cannot verify a linked Anti-AI Craft input in ${name}; use plain inline links to staged text files`);
+  if (/\]\[|^[ \t]*\[[^\]\r\n]+\]:|<(?:a|img)\b|<(?:https?:|file:|\/)/im.test(definition)) throw unsupported();
+  const relevantDesign = new Set<typeof DESIGN_REFERENCES[number]>();
+  for (const [, destination] of definition.matchAll(/\]\(([^)]*)\)/g)) {
+    const link = /^([^\s<>()%\\?#]*)(?:#[^\s<>()%\\?#]+)?$/.exec(destination!);
+    if (!link || !link[0]) throw unsupported();
+    const target = link[1]!.replace(/^\.\//, '');
+    if (!link[1] || paths.has(target)) continue; // A same-file fragment is covered by the complete definition read.
+    const design = name === 'anti-ai-code' && DESIGN_REFERENCES.find(reference => reference.link === link[1]);
+    if (!design) throw unsupported();
+    relevantDesign.add(design);
+  }
+  for (const design of relevantDesign) {
+    const entry = snapshot.manifest.files.find(file => file.path === design.source && TEXT_MEDIA_TYPES.has(file.mediaType));
+    if (!entry) throw unsupported();
+    if (includeDesignAliases) files.push({ ...design, sha256: entry.sha256 });
+  }
+  return files;
+}
+
 async function permanentBundle(snapshot: VerifiedCraftSnapshot, name: string): Promise<ProvidedSkill> {
   const prefix = `skills/${name}/`;
   const read = (relative: string) => readFile(path.join(snapshot.root, ...relative.split('/')), 'utf8');
-  const resources = snapshot.manifest.files.filter(file => file.path.startsWith(prefix) && file.path !== prefix + 'SKILL.md' && TEXT_MEDIA_TYPES.has(file.mediaType));
-  return { name, content: await read(prefix + 'SKILL.md'),
-    resources: await Promise.all(resources.map(async file => ({ path: file.path.slice(prefix.length), content: await read(file.path) }))) };
+  const content = await read(prefix + 'SKILL.md');
+  const resources = permanentInputs(snapshot, name, content, true).filter(file => file.target !== 'SKILL.md');
+  return { name, content, resources: await Promise.all(resources.map(async file => ({ path: file.target, content: await read(file.source) }))) };
+}
+
+export function craftReferenceAliases(codeResources: readonly string[]) {
+  return DESIGN_REFERENCES.filter(({ target }) => codeResources.includes(target))
+    .map(({ link, target }) => ({ link, path: `.agents/skills/anti-ai-code/${target}` }));
 }
 
 function boundedCatalog(entries: CraftSelection['catalog']): CraftSelection['catalog'] {
@@ -136,7 +194,7 @@ export const CRAFT_REQUIRED_MESSAGE =
   'This session has no Anti-AI Craft snapshot; start a new task so anti-ai-code and anti-ai-security load in its own session';
 
 const CRAFT_OPT_OUT_MIGRATION =
-  'BRIDGE_ANTI_AI_CRAFT=off is no longer supported; anti-ai-code and anti-ai-security always load in every implementer and reviewer session. Remove the variable.';
+  'BRIDGE_ANTI_AI_CRAFT=off is no longer supported; anti-ai-code and anti-ai-security are required in every implementer and reviewer session. Remove the variable.';
 
 const CRAFT_STATUS_MESSAGES: Record<string, string> = {
   CRAFT_SNAPSHOT_MISSING: 'The Anti-AI Craft snapshot is missing; reinstall this bridge version or fix BRIDGE_ANTI_AI_CRAFT_DIRECTORY',
@@ -200,8 +258,8 @@ export async function prepareCraft(config: { antiAiCraftDirectory?: string; anti
 
 export function assertPermanentDelivery(
   craft: CraftSelection | undefined,
-  delivered: readonly { name: string }[] | undefined,
-): void {
+  staged: readonly { name: string }[] | undefined,
+): asserts craft is CraftSelection {
   if (!craft) {
     throw new BridgeError('CRAFT_REQUIRED', CRAFT_REQUIRED_MESSAGE);
   }
@@ -209,21 +267,32 @@ export function assertPermanentDelivery(
   if (missingSelected.length > 0) {
     throw new BridgeError('CRAFT_REQUIRED', `Anti-AI Craft permanent skill missing from session snapshot: ${missingSelected.join(', ')}`);
   }
-  const deliveredLower = new Set((delivered ?? []).map(skill => skill.name.toLowerCase()));
-  const missingDelivered = PERMANENT_SKILLS.filter(name => !deliveredLower.has(name.toLowerCase()));
-  if (missingDelivered.length > 0) {
-    throw new BridgeError('CRAFT_REQUIRED', `Anti-AI Craft permanent skill was not delivered to this session copy: ${missingDelivered.join(', ')}`);
+  const stagedNames = new Set((staged ?? []).map(skill => skill.name.toLowerCase()));
+  const missingStaged = PERMANENT_SKILLS.filter(name => !stagedNames.has(name));
+  if (missingStaged.length > 0) {
+    throw new BridgeError('CRAFT_REQUIRED', `Anti-AI Craft permanent skill is not staged in this session copy: ${missingStaged.join(', ')}`);
   }
 }
 
 // Resumes, handoffs and repairs must still read the exact snapshot the task started with.
-export async function verifyCraftSelection(selection: CraftSelection): Promise<void> {
+export async function verifyCraftSelection(selection: CraftSelection | undefined, staged: readonly StagedSkill[], inCopyOnly: boolean): Promise<void> {
+  assertPermanentDelivery(selection, staged);
   const status = await realDirectory(selection.root);
   if (status === 'missing') throw new BridgeError('CRAFT_SNAPSHOT_MISSING', 'The Anti-AI Craft snapshot this task started with is missing');
   if (status !== 'real') throw new BridgeError('CRAFT_SNAPSHOT_INVALID', 'The Anti-AI Craft snapshot this task started with is not a real directory');
   const snapshot = await verifyCraftSnapshot(selection.root);
   if (snapshot.manifestSha256 !== selection.manifestSha256 || snapshot.manifest.revision !== selection.revision) {
     throw new BridgeError('CRAFT_SNAPSHOT_INVALID', 'Anti-AI Craft snapshot does not match the selection revision or manifest digest');
+  }
+  for (const name of PERMANENT_SKILLS) {
+    const prefix = `.agents/skills/${name}/`;
+    const files = new Map(staged.find(skill => skill.name.toLowerCase() === name)!.files.map(file => [file.path, file.sha256]));
+    const definition = await readFile(path.join(snapshot.root, 'skills', name, 'SKILL.md'), 'utf8');
+    const hasAliases = name === 'anti-ai-code' && DESIGN_REFERENCES.some(({ target }) => files.has(prefix + target));
+    if (permanentInputs(snapshot, name, definition, inCopyOnly || hasAliases)
+        .some(file => files.get(prefix + file.target) !== file.sha256)) {
+      throw new BridgeError('CRAFT_REQUIRED', `The staged Anti-AI Craft definition or references for ${name} are incomplete or do not match the pinned snapshot; start a new task`);
+    }
   }
 }
 
