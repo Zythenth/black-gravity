@@ -321,7 +321,33 @@ async function assertNoLinkAncestry(targetPath: string, label: string): Promise<
   }
 }
 
-async function hookMain() {
+export function isDisplayableProjectPath(relative: string): boolean {
+  // Single-line path literals only; do not turn repository names into diagnostic instructions or delimiters.
+  return relative.length <= 96 &&
+    /^(?:[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9]+)*\/){0,5}[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9]+)*(?![\s\S])/.test(relative) &&
+    // A standalone MCP marker changes how the adapter classifies the framed hook denial.
+    !/\bmcp\b/iu.test(relative) &&
+    !/\bxox[baprs]-[0-9]{10,}-[A-Za-z0-9]{10,}/i.test(relative) &&
+    !/(?:config|secret|credential|password|passwd|private|token|api[_-]?key|ignore|instruction|prompt|override|execute|delete|upload)/i.test(relative) &&
+    !/(?:^|[\/_.-])(?:env|run|command|reveal|send)(?:[\/_.-]|$)|\.(?:key|pem|pub|crt|cer)(?:\/|$)|(?:^|\/)(?:agents|gemini|claude)\.md$/i.test(relative);
+}
+
+interface ProjectPathHint {
+  path: string;
+  dev: string;
+  ino: string;
+  ctimeNs: string;
+}
+
+export const MAX_DIAGNOSTIC_SCOPE_PATHS = 10_000;
+export type ProjectSelectorScope = 'all' | { files: readonly string[]; directories: readonly string[] };
+
+interface HookProjectPaths {
+  scope: 'all' | { files: string[]; directories?: string[] } | null;
+  hints?: readonly ProjectPathHint[];
+}
+
+async function hookMain(displayablePath: typeof isDisplayableProjectPath) {
   const fsp = await import('node:fs/promises');
   const path = await import('node:path');
   const crypto = await import('node:crypto');
@@ -376,6 +402,51 @@ async function hookMain() {
     }
   }
 
+  async function projectPathExamples(): Promise<string[]> {
+    const examples: string[] = [];
+    const hints = manifest.projectPaths?.hints;
+    if (!Array.isArray(hints) || !hints.length) return examples;
+    const { constants } = await import('node:fs');
+    const canPinDirectories = process.platform === 'linux';
+    const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    const descriptorPath = (handle: { fd: number }) => `/proc/self/fd/${handle.fd}`;
+    const root = canPinDirectories ? await fsp.open('..', directoryFlags).catch(() => undefined) : undefined;
+    try {
+      if (canPinDirectories && (!root || path.relative(manifest.canonicalCopyRoot, await fsp.readlink(descriptorPath(root))) !== '')) return examples;
+      for (const hint of hints.slice(0, 3)) {
+        if (typeof hint?.path !== 'string' || !displayablePath(hint.path)) continue;
+        const segments = hint.path.split('/');
+        if (segments.some(isDeviceName) || (!root && segments.length > 1)) continue;
+        const opened: Array<Awaited<ReturnType<typeof fsp.open>>> = [];
+        try {
+          let parent = root;
+          let canonicalParent = manifest.canonicalCopyRoot;
+          // Open each parent without following its final component, then address the next hop through that handle.
+          for (const segment of segments.slice(0, -1)) {
+            parent = await fsp.open(`${descriptorPath(parent!)}/${segment}`, directoryFlags);
+            opened.push(parent);
+            canonicalParent = path.join(canonicalParent, segment);
+            if (await fsp.readlink(descriptorPath(parent)) !== canonicalParent) throw new Error('Hint directory changed');
+          }
+          const leaf = segments.at(-1)!;
+          const stat = await fsp.lstat(parent ? `${descriptorPath(parent)}/${leaf}` : path.join('..', leaf), { bigint: true });
+          if (!stat.isSymbolicLink() && stat.isFile() && stat.nlink === 1n && stat.dev.toString() === hint.dev &&
+              stat.ino.toString() === hint.ino && stat.ctimeNs.toString() === hint.ctimeNs &&
+              (!parent || await fsp.readlink(descriptorPath(parent)) === canonicalParent)) examples.push(hint.path);
+        } catch {
+          // Optional examples must not change a recorded decision.
+        } finally {
+          for (const handle of opened) await handle.close().catch(() => {});
+        }
+      }
+    } catch {
+      // No pinned copy root available.
+    } finally {
+      await root?.close().catch(() => {});
+    }
+    return examples;
+  }
+
   // 1. Read manifest relative to hook cwd (.agents)
   const manifestPath = path.resolve(process.cwd(), 'bridge-execution-policy.json');
   let manifestStat;
@@ -388,7 +459,7 @@ async function hookMain() {
     emitDecision('deny', 'Denied by execution policy');
   }
 
-  let manifest: { version: number; policy: ResolvedAgentPolicy; originalCopyRoot: string; canonicalCopyRoot: string; hookSha256: string; executionId: string; receiptPath: string; receiptIdentity: { dev: string; ino: string }; skillFiles: string[]; readOnlyRoots?: string[]; readOnlyCanonicalRoots?: string[] };
+  let manifest: { version: number; policy: ResolvedAgentPolicy; originalCopyRoot: string; canonicalCopyRoot: string; hookSha256: string; executionId: string; receiptPath: string; receiptIdentity: { dev: string; ino: string }; skillFiles: string[]; readOnlyRoots?: string[]; readOnlyCanonicalRoots?: string[]; projectPaths?: HookProjectPaths };
   try {
     const manifestText = await fsp.readFile(manifestPath, 'utf8');
     manifest = JSON.parse(manifestText);
@@ -502,6 +573,7 @@ async function hookMain() {
 
   let decision = 'deny';
   let reason = 'Denied by execution policy';
+  let scopeGuidance = false;
 
   if (typeof toolName !== 'string') {
     decision = 'deny';
@@ -670,7 +742,8 @@ async function hookMain() {
             }
           }
           decision = readOnlyResource ? 'allow' : 'deny';
-          reason = readOnlyResource ? 'Read-only bundled skill resource' : roots.length > 0 ? 'Unsafe ancestry or non-regular file in read-only resource' : 'Path is outside copy directory';
+          reason = readOnlyResource ? 'Read-only bundled skill resource' : roots.length > 0 ? 'Unsafe ancestry or non-regular file in read-only resource' : 'Path is outside the project copy';
+          scopeGuidance = !readOnlyResource && roots.length === 0;
         } else {
           const rootUsed = insideOriginal ? manifest.originalCopyRoot : manifest.canonicalCopyRoot;
           let relToRoot = path.relative(rootUsed, resolvedTarget);
@@ -714,41 +787,60 @@ async function hookMain() {
               }
             }
           } else {
-            let ancSafe = true;
+            let ancestorFailure: string | undefined;
+            let usedLegacyWriteFallback = false;
             let current = rootUsed;
             for (let i = 0; i < segs.length - 1; i++) {
               current = path.join(current, segs[i]!);
+              let st;
               try {
-                const st = await fsp.lstat(current);
-                if (st.isSymbolicLink() || !st.isDirectory()) {
-                  ancSafe = false;
-                  break;
-                }
+                st = await fsp.lstat(current);
+              } catch (error) {
+                const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+                if (normalizedTool === 'write_to_file' && missing) break;
+                ancestorFailure = missing ? 'A target ancestor is missing from the copy' : 'Could not inspect target ancestry';
+                break;
+              }
+              if (st.isSymbolicLink() || !st.isDirectory()) {
+                ancestorFailure = 'Target ancestry is not a safe directory';
+                break;
+              }
+              try {
                 const r = await fsp.realpath(current);
                 if (!isInside(manifest.canonicalCopyRoot, r) || canonicalProtected(r)) {
-                  ancSafe = false;
+                  ancestorFailure = 'Target ancestry resolved outside the canonical copy or into a protected path';
                   break;
                 }
               } catch (error) {
-                if (normalizedTool === 'write_to_file' && (error as NodeJS.ErrnoException).code === 'ENOENT') break;
-                ancSafe = false;
+                // Preserve the write fallback, but a failed realpath is not proof of absence.
+                if (normalizedTool === 'write_to_file' && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+                  usedLegacyWriteFallback = true;
+                  break;
+                }
+                ancestorFailure = 'Failed to verify target ancestry realpath';
                 break;
               }
             }
 
-            if (!ancSafe) {
+            if (ancestorFailure) {
               decision = 'deny';
-              reason = 'Ancestry contains symlink or does not exist';
+              reason = ancestorFailure;
             } else {
               let leafSt = null;
+              let leafMissing = false;
               try {
                 leafSt = await fsp.lstat(resolvedTarget);
-              } catch {}
+              } catch (error) {
+                leafMissing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+              }
 
               if (normalizedTool === 'view_file' || normalizedTool === 'replace_file_content' || normalizedTool === 'multi_replace_file_content') {
-                if (!leafSt || leafSt.isSymbolicLink() || !leafSt.isFile() || leafSt.nlink !== 1) {
+                if (!leafSt) {
                   decision = 'deny';
-                  reason = 'Target file must exist and be a regular file';
+                  reason = leafMissing ? 'Target file is missing from the copy' : 'Could not inspect target file';
+                } else if (leafSt.isSymbolicLink() || !leafSt.isFile() || leafSt.nlink !== 1) {
+                  decision = 'deny';
+                  reason = 'Target is not a safe regular file';
                 } else {
                   try {
                     const realLeaf = await fsp.realpath(resolvedTarget);
@@ -777,7 +869,7 @@ async function hookMain() {
                         reason = 'Target file resolved outside canonical copy';
                       } else {
                         decision = 'allow';
-                        reason = 'Write to existing file permitted';
+                        reason = usedLegacyWriteFallback ? 'Write permitted by the existing creation policy' : 'Write to existing file permitted';
                       }
                     } catch {
                       decision = 'deny';
@@ -786,8 +878,28 @@ async function hookMain() {
                   }
                 } else {
                   decision = 'allow';
-                  reason = 'New write leaf permitted through safe ancestry';
+                  reason = leafMissing && !usedLegacyWriteFallback
+                    ? 'New write leaf permitted through safe ancestry'
+                    : 'Write permitted by the existing creation policy';
                 }
+              }
+            }
+            // Scope changes diagnostics only. Existing checks still decide access, including to new files.
+            const scope = manifest.projectPaths?.scope;
+            if (decision === 'deny' && scope !== undefined && scope !== 'all') {
+              const hash = (relative: string) => crypto.createHash('sha256').update(JSON.stringify(relative)).digest('hex');
+              // Match exact spelling without probing for case-folded or short-name aliases.
+              const directories = scope?.directories;
+              let member = Array.isArray(scope?.files) && scope.files.includes(hash(segs.join('/')));
+              if (!member && Array.isArray(directories) && directories.length) {
+                const directoryHashes = new Set(directories);
+                member = segs.some((_, index) => directoryHashes.has(hash(segs.slice(0, index + 1).join('/'))));
+              }
+              if (!member) {
+                reason = process.platform === 'linux' && Array.isArray(directories)
+                  ? 'Path is outside the authorized project selection'
+                  : 'Path could not be verified in the project copy';
+                scopeGuidance = true;
               }
             }
           }
@@ -880,13 +992,17 @@ async function hookMain() {
   if (!receiptOk) {
     decision = 'deny';
     reason = 'Receipt write error or receipt size limit exceeded';
+  } else if (scopeGuidance) {
+    reason += '. Use includePaths to select project paths for a new copy.';
+    const examples = await projectPathExamples();
+    if (examples.length) reason += ' Authorized project paths (relative to the copy): ' + JSON.stringify(examples);
   }
 
   emitDecision(decision, reason);
 }
 
 export function generateHookSource(): string {
-  return `(${hookMain.toString()})().catch(() => {
+  return `(${hookMain.toString()})(${isDisplayableProjectPath.toString()}).catch(() => {
   console.log(JSON.stringify({ decision: 'deny', reason: 'Denied by execution policy' }));
   process.exit(0);
 });\n`;
@@ -895,6 +1011,16 @@ export function generateHookSource(): string {
 interface ProvenMcpHandoffContext {
   previousPolicy: StagedExecutionPolicy;
   previousStateDirectory: string;
+}
+
+interface ExecutionPolicySetup {
+  policy: ResolvedAgentPolicy;
+  catalog: McpCatalogEntry[];
+  stateDirectory: string;
+  executionId: string;
+  skillFiles?: readonly string[];
+  readOnlyRoots?: readonly string[];
+  projectPaths?: { selectors?: ProjectSelectorScope; admitted?: readonly string[]; hints: readonly ProjectPathHint[] };
 }
 
 function buildMcpConfigContent(policy: ResolvedAgentPolicy, catalog: McpCatalogEntry[]): string {
@@ -928,14 +1054,7 @@ function buildMcpConfigContent(policy: ResolvedAgentPolicy, catalog: McpCatalogE
 
 export async function stageExecutionPolicy(
   copyDirectory: string,
-  setup: {
-    policy: ResolvedAgentPolicy;
-    catalog: McpCatalogEntry[];
-    stateDirectory: string;
-    executionId: string;
-    skillFiles?: readonly string[];
-    readOnlyRoots?: readonly string[];
-  },
+  setup: ExecutionPolicySetup,
   remaining: ProjectLimits
 ): Promise<StagedExecutionPolicy> {
   return stageExecutionPolicyInternal(copyDirectory, setup, remaining);
@@ -943,14 +1062,7 @@ export async function stageExecutionPolicy(
 
 export async function handoffExecutionPolicyWithProvenMcpConfig(
   copyDirectory: string,
-  setup: {
-    policy: ResolvedAgentPolicy;
-    catalog: McpCatalogEntry[];
-    stateDirectory: string;
-    executionId: string;
-    skillFiles?: readonly string[];
-    readOnlyRoots?: readonly string[];
-  },
+  setup: ExecutionPolicySetup,
   remaining: ProjectLimits,
   previousPolicy: StagedExecutionPolicy,
   previousStateDirectory: string,
@@ -960,14 +1072,7 @@ export async function handoffExecutionPolicyWithProvenMcpConfig(
 
 async function stageExecutionPolicyInternal(
   copyDirectory: string,
-  setup: {
-    policy: ResolvedAgentPolicy;
-    catalog: McpCatalogEntry[];
-    stateDirectory: string;
-    executionId: string;
-    skillFiles?: readonly string[];
-    readOnlyRoots?: readonly string[];
-  },
+  setup: ExecutionPolicySetup,
   remaining: ProjectLimits,
   handoff?: ProvenMcpHandoffContext,
 ): Promise<StagedExecutionPolicy> {
@@ -1182,7 +1287,7 @@ async function stageExecutionPolicyInternal(
       readOnlyCanonicalRoots,
       hookSha256: hookScriptSha256,
     };
-    const manifestContent = JSON.stringify(manifestPayload, null, 2) + '\n';
+    let manifestContent = JSON.stringify(manifestPayload, null, 2) + '\n';
 
     // Build MCP config
     const mcpConfigContent = buildMcpConfigContent(setup.policy, setup.catalog);
@@ -1197,12 +1302,30 @@ async function stageExecutionPolicyInternal(
 
     const hooksBytes = Buffer.byteLength(hooksJsonContent, 'utf8');
     const hookScriptBytes = Buffer.byteLength(hookScriptContent, 'utf8');
-    const manifestBytes = Buffer.byteLength(manifestContent, 'utf8');
+    let manifestBytes = Buffer.byteLength(manifestContent, 'utf8');
     const mcpConfigBytes = Buffer.byteLength(mcpConfigContent, 'utf8');
     const totalBytes = hooksBytes + hookScriptBytes + manifestBytes + mcpConfigBytes;
 
     if (totalBytes > remaining.maxCopyBytes) {
       throw new BridgeError('COPY_LIMIT_EXCEEDED', `Staging requires ${totalBytes} bytes, but remaining limit is ${remaining.maxCopyBytes}`);
+    }
+    if (setup.projectPaths) {
+      const { selectors, admitted, hints } = setup.projectPaths;
+      const hash = (relative: string) => crypto.createHash('sha256').update(JSON.stringify(relative)).digest('hex');
+      const scope: HookProjectPaths['scope'] = selectors === 'all' ? 'all'
+        : selectors && selectors.files.length + selectors.directories.length <= MAX_DIAGNOSTIC_SCOPE_PATHS
+          ? { files: selectors.files.map(hash), directories: selectors.directories.map(hash) }
+          : admitted && admitted.length <= MAX_DIAGNOSTIC_SCOPE_PATHS ? { files: admitted.map(hash) } : null;
+      // A partial or unavailable selector set cannot justify a claim that a target was excluded.
+      for (const projectPaths of [{ scope, hints }, { scope }, { scope: null, hints }, { scope: null }]) {
+        const candidate = JSON.stringify({ ...manifestPayload, projectPaths }, null, 2) + '\n';
+        const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+        if (totalBytes - manifestBytes + candidateBytes <= remaining.maxCopyBytes) {
+          manifestContent = candidate;
+          manifestBytes = candidateBytes;
+          break;
+        }
+      }
     }
 
     const mcpConfigPath = path.join(copyDirectory, '.agents', 'mcp_config.json');

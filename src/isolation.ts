@@ -8,7 +8,7 @@ import path from 'node:path';
 import { stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { checkIntegratedText, decodeUtf16, renderLines, replaceInsideRoot, type LfConversion } from './line-endings.js';
-import { stageExecutionPolicy, handoffExecutionPolicyWithProvenMcpConfig, verifyExecutionPolicy, discardExecutionPolicy, EXECUTION_POLICY_PATHS, type StagedExecutionPolicy } from './execution-policy.js';
+import { stageExecutionPolicy, handoffExecutionPolicyWithProvenMcpConfig, verifyExecutionPolicy, discardExecutionPolicy, isDisplayableProjectPath, EXECUTION_POLICY_PATHS, MAX_DIAGNOSTIC_SCOPE_PATHS, type ProjectSelectorScope, type StagedExecutionPolicy } from './execution-policy.js';
 import type { ResolvedAgentPolicy, McpCatalogEntry } from './agent-policy.js';
 import { DEFAULT_PROJECT_LIMITS, assertSecretExclusionsUsable, type ProjectLimits } from './config.js';
 import {
@@ -22,6 +22,7 @@ import {
   type SecretScanState,
 } from './secret-preflight.js';
 import { normalizeSecretExceptionsPolicy } from './hardening-policy.js';
+import { containsCredential } from './subprocess.js';
 import { PROCESS_CONTAINMENT_LEVELS, type ProcessContainment } from './execution-contract.js';
 import { hasOwnedPrefix } from './state-migration.js';
 import {
@@ -49,7 +50,11 @@ export { assertNoProtectedPatchPaths, isAgentConfigPath, isProtectedPatchPath };
 
 export interface ExecutionPolicyRequest { policy: ResolvedAgentPolicy; catalog: McpCatalogEntry[]; stateDirectory: string; executionId: string; readOnlyRoots?: readonly string[] }
 
+// Copied by in-memory project handoffs, deliberately not part of the persisted project or checkpoint format.
+const initialSelectorScope = Symbol('initialSelectorScope');
+
 export interface ProjectCopy {
+  [initialSelectorScope]?: ProjectSelectorScope;
   executionPolicy?: StagedExecutionPolicy;
   executionStateDirectory?: string;
   workspaceStateDirectory?: string;
@@ -343,13 +348,41 @@ function managedExclusions(project: ProjectCopy): string[] {
   return [...managedAuxiliarySet(project)].map(file => ':(exclude,literal)' + file);
 }
 
+async function projectExecutionPolicyInputs(project: ProjectCopy, limits: ProjectLimits) {
+  const { eligible, records } = await inspectCopyFiles(project, limits, false);
+  const selectors = project[initialSelectorScope];
+  const admitted = new Set(project.includedFiles.filter(file => project.baseline.has(file)));
+  const hints: Array<{ path: string; dev: string; ino: string; ctimeNs: string }> = [];
+  let bytes = 0;
+  for (const file of eligible) {
+    const stat = await lstat(await checkedPath(project.copyDirectory, file, true), { bigint: true });
+    bytes += Number(stat.size);
+    const record = records.get(file)!;
+    // Only original, still-matching project entries may supply examples, never snapshot-only additions.
+    if (hints.length < 3 && admitted.has(file) && record.sha256 === project.baseline.get(file) &&
+        (process.platform === 'linux' || !file.includes('/')) &&
+        isDisplayableProjectPath(file) && !isProtectedPatchPath(file) && !isKnownCredentialFile(file) &&
+        stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.ino !== 0n &&
+        Number(stat.ino) === record.ino && Number(stat.dev) === record.dev && Number(stat.size) === record.size &&
+        Number(stat.mtimeNs / 1_000_000n) === Math.trunc(record.mtimeMs) && !containsCredential(file)) {
+      hints.push({ path: file, dev: stat.dev.toString(), ino: stat.ino.toString(), ctimeNs: stat.ctimeNs.toString() });
+    }
+  }
+  return {
+    skillFiles: (project.providedSkills ?? []).flatMap(skill => skill.files.map(file => file.path)),
+    projectPaths: selectors !== undefined || admitted.size ? {
+      selectors,
+      admitted: selectors === undefined && admitted.size <= MAX_DIAGNOSTIC_SCOPE_PATHS ? [...admitted] : undefined,
+      hints,
+    } : undefined,
+    remaining: { ...limits, maxCopyFiles: limits.maxCopyFiles - eligible.length, maxCopyBytes: limits.maxCopyBytes - bytes },
+  };
+}
+
 export async function stageProjectExecutionPolicy(project: ProjectCopy, request: ExecutionPolicyRequest, limits: ProjectLimits): Promise<void> {
   if (project.executionPolicy) throw new BridgeError('INVALID_AGENT_POLICY', 'The copy already has an execution policy');
-  const snapshot = await snapshotCopyFiles(project, limits);
-  let bytes = 0;
-  for (const file of snapshot.keys()) bytes += (await lstat(await checkedPath(project.copyDirectory, file, true))).size;
-  project.executionPolicy = await stageExecutionPolicy(project.copyDirectory, { ...request, skillFiles: (project.providedSkills ?? []).flatMap(skill => skill.files.map(file => file.path)) },
-    { ...limits, maxCopyFiles: limits.maxCopyFiles - snapshot.size, maxCopyBytes: limits.maxCopyBytes - bytes });
+  const { remaining, ...inputs } = await projectExecutionPolicyInputs(project, limits);
+  project.executionPolicy = await stageExecutionPolicy(project.copyDirectory, { ...request, ...inputs }, remaining);
   project.executionStateDirectory = request.stateDirectory;
 }
 
@@ -357,13 +390,11 @@ export async function handoffProjectExecutionPolicyWithProvenMcpConfig(project: 
   if (!project.executionPolicy || !project.executionStateDirectory) {
     throw new BridgeError('EXECUTION_POLICY_VERIFICATION_FAILED', 'Existing execution policy binding is required for proven MCP config handoff');
   }
-  const snapshot = await snapshotCopyFiles(project, limits);
-  let bytes = 0;
-  for (const file of snapshot.keys()) bytes += (await lstat(await checkedPath(project.copyDirectory, file, true))).size;
+  const { remaining, ...inputs } = await projectExecutionPolicyInputs(project, limits);
   project.executionPolicy = await handoffExecutionPolicyWithProvenMcpConfig(
     project.copyDirectory,
-    { ...request, skillFiles: (project.providedSkills ?? []).flatMap(skill => skill.files.map(file => file.path)) },
-    { ...limits, maxCopyFiles: limits.maxCopyFiles - snapshot.size, maxCopyBytes: limits.maxCopyBytes - bytes },
+    { ...request, ...inputs },
+    remaining,
     project.executionPolicy,
     project.executionStateDirectory,
   );
@@ -670,9 +701,9 @@ export async function createProjectCopy(
   const unignored = await enumerateGitCandidates(sourceDirectory);
 
   let candidatesToScan: string[];
-  if (includePaths !== undefined) {
-    if (!includePaths.length) throw new BridgeError('INVALID_INCLUDE_PATH', 'includePaths cannot be empty');
-    const wanted = includePaths.map(validRelative);
+  const wanted = includePaths === undefined ? undefined : includePaths.map(validRelative);
+  if (wanted) {
+    if (!wanted.length) throw new BridgeError('INVALID_INCLUDE_PATH', 'includePaths cannot be empty');
     for (const item of wanted) {
       if (isAgentConfigPath(item)) {
         throw new BridgeError('INVALID_INCLUDE_PATH', 'Agent configuration from the repository is never copied: ' + item);
@@ -699,13 +730,20 @@ export async function createProjectCopy(
   const preflight = await preflightProjectFiles(sourceDirectory, candidatesToScan, limits);
   const selected = preflight.eligible;
 
-  if (includePaths !== undefined) {
-    const wanted = includePaths.map(validRelative);
+  let selectors: ProjectSelectorScope | undefined = 'all';
+  if (wanted) {
+    const exact = new Set(selected);
+    const files: string[] = [];
+    const directories: string[] = [];
+    const retain = wanted.length <= MAX_DIAGNOSTIC_SCOPE_PATHS;
     for (const item of wanted) {
-      if (!selected.some(file => file === item || file.startsWith(item + '/'))) {
+      const isFile = exact.has(item);
+      if (!isFile && !selected.some(file => file.startsWith(item + '/'))) {
         throw new BridgeError('INVALID_INCLUDE_PATH', 'No eligible file matches: ' + item);
       }
+      if (retain) (isFile ? files : directories).push(item);
     }
+    selectors = retain ? { files, directories } : undefined;
   }
 
   if (!selected.length) throw new BridgeError('ISOLATION_EMPTY', 'No eligible project files to copy');
@@ -764,6 +802,7 @@ export async function createProjectCopy(
   }
   const baseline = new Map<string, string>();
   const project: ProjectCopy = {
+    [initialSelectorScope]: selectors,
     sourceDirectory,
     copyDirectory,
     gitDirectory,
