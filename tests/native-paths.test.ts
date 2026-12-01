@@ -83,3 +83,52 @@ test('native runner accepts the Windows short alias of the same copy directory',
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('native runner passes windowsHide to Git snapshot commands', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-native-git-test-'));
+  let project: Awaited<ReturnType<typeof createProjectCopy>> | undefined;
+  let native: Awaited<ReturnType<typeof prepareNativeTest>> | undefined;
+  try {
+    execFileSync('git', ['init', '--quiet', directory], { windowsHide: true });
+    await writeFile(path.join(directory, 'source.txt'), 'synthetic');
+    project = await createProjectCopy(directory);
+    native = await prepareNativeTest(project, {
+      ...legacyNativeRequest, args: ['-e', 'process.stdout.write(require("node:fs").readFileSync("source.txt","utf8"))'],
+    }, { timeoutSeconds: 10, maxCopyFiles: 10000, maxCopyBytes: 268435456 });
+    const runner = (await readdir(project.copyDirectory)).find(file => file.endsWith('.cjs'));
+    assert.ok(runner);
+    const output = execFileSync(process.execPath, ['-e', `
+      const processes = require('node:child_process');
+      const execFileSync = processes.execFileSync;
+      const calls = [];
+      processes.execFileSync = function (...call) {
+        const [file, args, options] = call;
+        if (file === 'git') {
+          const operation = args.includes('init') && args.includes('--bare') ? 'init --bare'
+            : args.includes('ls-files') ? 'ls-files' : args;
+          calls.push({ operation, windowsHide: options?.windowsHide });
+        }
+        return execFileSync.apply(this, call);
+      };
+      process.on('exit', () => require('node:fs').writeSync(1, 'GIT_LAUNCHES:' + JSON.stringify(calls) + '\\n'));
+      require(process.argv[1]);
+    `, path.join(project.copyDirectory, runner)], { cwd: project.copyDirectory, encoding: 'utf8', windowsHide: true });
+    const launches = output.split(/\r?\n/).find(line => line.startsWith('GIT_LAUNCHES:'));
+    assert.ok(launches, 'runner did not report Git launches');
+    assert.deepEqual(JSON.parse(launches.slice('GIT_LAUNCHES:'.length)), [
+      { operation: 'init --bare', windowsHide: true },
+      { operation: 'ls-files', windowsHide: true },
+      { operation: 'ls-files', windowsHide: true },
+    ]);
+    const observed = readNativeReceipt({ state: 'DONE', step_type: 'tool', tool_name: 'run_command',
+      tool_info: { parameters: { CommandLine: native.commandLine }, output } }, native);
+    assert.equal(observed?.receipt.error, undefined);
+    assert.equal(observed?.receipt.exitCode, 0);
+    assert.equal(observed?.output, 'synthetic');
+  } finally {
+    await native?.cleanup();
+    if (project) await discardProjectCopy(project);
+    if (path.dirname(directory) !== os.tmpdir() || !path.basename(directory).startsWith('black-gravity-native-git-test-')) throw Error('Unsafe test cleanup path');
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

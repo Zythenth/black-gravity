@@ -50,11 +50,11 @@ async function nativeRunner(load: NodeJS.Require, settings: TestCommand & { nonc
       }
     }
     gitDirectory = fs.mkdtempSync(paths.join(process.cwd(), '.black-gravity-test-snapshot-'));
-    processes.execFileSync('git', ['-c', 'init.templateDir=', 'init', '--bare', '--quiet', gitDirectory]);
+    processes.execFileSync('git', ['-c', 'init.templateDir=', 'init', '--bare', '--quiet', gitDirectory], { windowsHide: true });
     fs.mkdirSync(paths.join(gitDirectory, 'info'), { recursive: true });
     fs.appendFileSync(paths.join(gitDirectory, 'info', 'exclude'), '\n/' + settings.file + '\n/' + paths.basename(gitDirectory) + '/\n' + settings.excludedPaths.map(p => '/' + p + '\n').join(''));
     async function fingerprint() {
-      const list = processes.execFileSync('git', ['--git-dir=' + gitDirectory, '--work-tree=' + process.cwd(), 'ls-files', '--others', '--exclude-standard', '-z'], { maxBuffer: 10_000_000 }).toString('utf8').split('\0').filter(Boolean).filter(p => !settings.excludedPaths.includes(p)).sort();
+      const list = processes.execFileSync('git', ['--git-dir=' + gitDirectory, '--work-tree=' + process.cwd(), 'ls-files', '--others', '--exclude-standard', '-z'], { maxBuffer: 10_000_000, windowsHide: true }).toString('utf8').split('\0').filter(Boolean).filter(p => !settings.excludedPaths.includes(p)).sort();
       if (list.length > settings.maxCopyFiles) throw new Error('Test snapshot file limit exceeded');
       const tree = crypto.createHash('sha256');
       let bytes = 0;
