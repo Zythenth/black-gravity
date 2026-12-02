@@ -67,32 +67,29 @@ jobs:
 
   linux-bwrap:
     name: linux-bwrap
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
-      - name: Install Bubblewrap and permit unprivileged userns via targeted AppArmor profile
-        # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor (kernel.apparmor_restrict_unprivileged_userns=1);
-        # grant userns specifically to /usr/bin/bwrap instead of weakening the host-wide sysctl.
+      - name: Install Bubblewrap with the Ubuntu AppArmor profile
+        # Reload the targeted profile shipped by Ubuntu 26.04 without changing the host sysctl.
         run: |
-          sudo apt-get update && sudo apt-get install -y bubblewrap
-          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
-          abi <abi/4.0>,
-          include <tunables/global>
-
-          profile bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-
-            include if exists <local/bwrap>
-          }
-          EOF
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo apt-get update
+          sudo apt-get install -y apparmor bubblewrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
           bwrap --version
       - run: npm ci
       - run: npm run build
-      - run: node --test dist/tests/linux-executor.test.js dist/tests/opencode-execution-adapter.test.js dist/tests/opencode-lifecycle.test.js
+      - name: Required contained-write fixtures (no skips)
+        run: bash scripts/test-linux-bwrap.sh
+        env:
+          BLACK_GRAVITY_REQUIRE_BWRAP: '1'
+      - run: >-
+          node --test dist/tests/linux-executor.test.js dist/tests/opencode-execution-adapter.test.js
+          dist/tests/opencode-lifecycle.test.js dist/tests/opencode-write-containment.test.js
+          dist/tests/private-opencode.test.js dist/tests/session-delivery.test.js
         env:
           BLACK_GRAVITY_REQUIRE_BWRAP: '1'

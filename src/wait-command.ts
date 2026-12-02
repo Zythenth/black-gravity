@@ -3,7 +3,8 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { z } from 'zod';
 import { stateDirectoryFrom, validateStateDirectory } from './config.js';
-import { processAlive } from './state-store.js';
+import { processAlive, taskOwnerSchema } from './state-store.js';
+import { taskOwnerExitProven } from './process-tree.js';
 
 export const WAIT_EXIT_CODES = {
   completed: 0,
@@ -34,9 +35,8 @@ const maxGroupStateBytes = BigInt(5 * 1024 * 1024);
 const maxPositionalTargets = 32;
 const maxContinuationHops = 64;
 
-const waitSnapshotSchema = z.object({
+const waitSnapshotSchema = taskOwnerSchema.extend({
   version: z.literal(1),
-  ownerPid: z.number().int().positive(),
   record: z.object({
     taskId: z.string(),
     status: z.enum(['queued', 'starting', 'running', 'streaming', 'completed', 'failed', 'cancelled', 'timeout']),
@@ -314,7 +314,7 @@ export async function runWaitCommand(args: readonly string[], env: NodeJS.Proces
 
       const promptMessage = findPromptMessage(record, after);
       if (promptMessage) return finish(promptMessage.kind, null, promptMessage.sequence);
-      if (!processAlive(res.value.ownerPid)) return finish('owner-stopped', 'OWNER_STOPPED');
+      if (taskOwnerExitProven(res.value)) return finish('owner-stopped', 'OWNER_STOPPED');
       if (Date.now() >= deadline) return finish('wait-deadline', 'WAIT_DEADLINE');
       await setTimeout(Math.min(interval, Math.max(1, deadline - Date.now())));
     }
@@ -555,7 +555,7 @@ export async function runWaitCommand(args: readonly string[], env: NodeJS.Proces
     }
 
     for (const target of targets) {
-      if (!isTerminalStatus(target.snapshot!.record.status) && !processAlive(target.snapshot!.ownerPid)) {
+      if (!isTerminalStatus(target.snapshot!.record.status) && taskOwnerExitProven(target.snapshot!)) {
         return finishMulti('owner-stopped', 'OWNER_STOPPED', target);
       }
     }

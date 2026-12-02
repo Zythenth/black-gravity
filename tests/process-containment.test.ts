@@ -129,6 +129,9 @@ function createMixedCopySnapshot(
   const agySnapshot = JSON.parse(readFileSync(agySnapshotPath, 'utf8')) as {
     version: number;
     ownerPid: number;
+    ownerId?: string;
+    ownerStart?: string;
+    ownerPidNamespace?: string;
     record: TaskRecord;
     options: Record<string, unknown>;
     project: { gitDirectory: string; copyDirectory: string } & Record<string, unknown>;
@@ -141,6 +144,9 @@ function createMixedCopySnapshot(
   const opencodeSnapshot = {
     version: agySnapshot.version,
     ownerPid: agySnapshot.ownerPid,
+    ownerId: agySnapshot.ownerId,
+    ownerStart: agySnapshot.ownerStart,
+    ownerPidNamespace: agySnapshot.ownerPidNamespace,
     record: {
       taskId: opencodeTaskId,
       workingDirectory: agySnapshot.record.workingDirectory,

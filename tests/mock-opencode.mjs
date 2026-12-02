@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { printConfig } from './opencode-config-fixture.mjs';
 
 const rawArgs = process.argv.slice(2);
 let recordFile;
@@ -60,8 +61,12 @@ function writeRecord(stdinText) {
 }
 
 if (subcommand === '--version') {
-  writeRecord('');
-  process.stdout.write('opencode v0.0.0-mock\n');
+  process.stdout.write('opencode v2.4.3\n');
+  process.exit(0);
+}
+
+if (subcommand === 'debug' && argv[1] === 'config' && argv[2] === '--standalone') {
+  printConfig(scenario);
   process.exit(0);
 }
 
@@ -95,7 +100,8 @@ if (subcommand === 'session' && argv[1] === 'list') {
 }
 
 if (subcommand === 'models') {
-  writeRecord('');
+  // Keep the run observation separate from the new write-admission utility.
+  if (JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}').agents?.['black-gravity-write'] === undefined) writeRecord('');
   if (scenario === 'models-leak') {
     process.stderr.write(`key=${process.env.MOCK_PROVIDER_API_KEY ?? ''}\n`);
     process.exit(2);

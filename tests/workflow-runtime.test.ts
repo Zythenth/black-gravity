@@ -103,7 +103,7 @@ test('a review checkpoint survives coordinator restart and resumes without repea
     await until(() => tasks.groups.status(group.groupId).state === 'paused');
     const before = tasks.groups.status(group.groupId); assert.equal(before.error!.code, 'WORKFLOW_REVIEW_REQUIRED');
     assert.equal(before.nodes[0]!.checkpoint!.phase, 'pending-review'); assert.equal(adapter.calls.length, 1);
-    await tasks.groups.shutdown();
+    await tasks.shutdown();
     const resumed = new TaskManager(adapter, config); managers.push(resumed);
     const firstId = before.nodes[0]!.taskId!, preview = await resumed.preview(firstId, false);
     await resumed.verify(firstId, preview.sha256, [{ criterionId: 'source', path: 'source.txt', line: 1, quote: 'fixture',

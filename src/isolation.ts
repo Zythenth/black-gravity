@@ -69,6 +69,13 @@ export interface ProjectCopy {
   includedFiles: string[];
   blockedFiles?: BlockedPath[];
   modelProofFailure?: string;
+  openCodeWriteIdentity?: OpenCodeWriteIdentity;
+}
+
+export interface OpenCodeWriteIdentity {
+  copy: string;
+  baseline: string;
+  commit: string;
 }
 
 export interface FixedWorkspaceOptions {
@@ -212,6 +219,9 @@ export function readProcessCleanupMarkerSync(project: { gitDirectory: string }):
     info = lstatSync(markerPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') {
+      throw new BridgeError('UNSAFE_PROJECT_PATH', 'A managed project cleanup path is not a directory');
+    }
     throw new BridgeError('PROCESS_CLEANUP_UNVERIFIED', 'The unverified process cleanup record is unreadable; discard this copy');
   }
   if (!info.isFile() || info.isSymbolicLink()) {
@@ -975,6 +985,31 @@ async function readBaselineHeadInfo(project: ProjectCopy): Promise<{ objectForma
     throw new BridgeError('GIT_OPERATION_FAILED', 'Invalid commit or tree object identifier');
   }
   return { objectFormat, pinnedCommit, pinnedTree };
+}
+
+export async function inspectOpenCodeWriteIdentity(project: ProjectCopy): Promise<OpenCodeWriteIdentity> {
+  await assertNoLinkAncestryAsync(project.copyDirectory, project.workspaceStateDirectory);
+  await assertNoLinkAncestryAsync(project.gitDirectory, project.workspaceStateDirectory);
+  await verifyManagedCopy(project);
+  // The bridge's work tree uses the private bare baseline explicitly. Never
+  // probe or resolve a .git entry introduced in the delegated directory.
+  const gitEntry = await lstat(path.join(project.copyDirectory, '.git')).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  });
+  if (gitEntry) throw new BridgeError('UNSAFE_PROJECT_PATH', 'Unexpected Git metadata in the isolated copy');
+  if (!project.executionPolicy) {
+    for (const entry of AGENT_GUARD_PATHS) {
+      await assertNoLinkAncestryAsync(path.join(project.copyDirectory, entry), project.copyDirectory);
+      await lstatManagedEntry(path.join(project.copyDirectory, entry), 'file', 'A managed file in the isolated copy is missing');
+    }
+  }
+  const copy = await lstat(project.copyDirectory, { bigint: true });
+  const baseline = await lstat(project.gitDirectory, { bigint: true });
+  if (!copy.isDirectory() || !baseline.isDirectory()) {
+    throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing a replaced copy or baseline directory');
+  }
+  const { pinnedCommit } = await readBaselineHeadInfo(project);
+  return { copy: `${copy.dev}:${copy.ino}`, baseline: `${baseline.dev}:${baseline.ino}`, commit: pinnedCommit };
 }
 
 async function inspectPrivateBaseline(

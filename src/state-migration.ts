@@ -6,6 +6,8 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { defaultStateDirectory, legacyStateDirectory, type Config } from './config.js';
+import { taskOwnerExitProven } from './process-tree.js';
+import { OPENCODE_WRITE_DATA_DIRECTORY } from './types.js';
 
 // The state root was renamed once. The previous default root is copied into the new one, never moved or edited,
 // so the previous build keeps working on its own root and a rollback needs no repair.
@@ -56,8 +58,7 @@ class Blocked extends Error {
 }
 
 function defaultProcessAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+  return !taskOwnerExitProven({ ownerPid: pid });
 }
 
 function sleep(milliseconds: number): void {
@@ -155,12 +156,20 @@ function assertLegacyIdle(legacy: string, alive: (pid: number) => boolean): void
   }
   for (const name of entries(legacy)) {
     if (!TASK_FILE.test(name)) continue;
-    let snapshot: { ownerPid?: unknown; record?: { status?: unknown } } | null;
+    let snapshot: { ownerPid?: unknown; ownerStart?: unknown; ownerPidNamespace?: unknown; ownerId?: unknown; record?: { status?: unknown } } | null;
     try { snapshot = JSON.parse(readFileSync(path.join(legacy, name), 'utf8')) as typeof snapshot; }
     catch { continue; }
     const pid = snapshot?.ownerPid, status = snapshot?.record?.status;
-    if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && typeof status === 'string' && ACTIVE_STATUSES.has(status) && alive(pid)) {
-      throw new Blocked('legacy-state-busy', 'Task ' + name.slice(0, -5) + ' is still owned by live process ' + pid + ' of a previous server');
+    if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && typeof status === 'string' && ACTIVE_STATUSES.has(status)) {
+      const start = snapshot?.ownerStart;
+      const namespace = snapshot?.ownerPidNamespace;
+      const ownerId = snapshot?.ownerId;
+      const busy = start === undefined && namespace === undefined && ownerId === undefined ? alive(pid) :
+        (start !== undefined && typeof start !== 'string') ||
+        (namespace !== undefined && typeof namespace !== 'string') ||
+        (ownerId !== undefined && typeof ownerId !== 'string') ||
+        !taskOwnerExitProven({ ownerPid: pid, ownerStart: start, ownerPidNamespace: namespace, ownerId });
+      if (busy) throw new Blocked('legacy-state-busy', 'Task ' + name.slice(0, -5) + ' is still owned by live or unconfirmed process ' + pid + ' of a previous server');
     }
   }
 }
@@ -224,7 +233,11 @@ function copyTree(source: string, destination: string | undefined, relative: str
     const child = relative === '' ? name : relative + '/' + name;
     const from = path.join(source, name), to = destination === undefined ? undefined : path.join(destination, name);
     if (excluded.has(child)) { skip(totals, child, 'kept-from-new-root'); continue; }
-    if (relative === '' && (name === MIGRATION_MARKER || name === OWNER_FILE)) { skip(totals, child, 'reserved-name'); continue; }
+    if (relative === '' && (name === MIGRATION_MARKER || name === OWNER_FILE || name === OPENCODE_WRITE_DATA_DIRECTORY)) {
+      // The overlay may contain native credentials and must stay in its original state root.
+      skip(totals, child, 'reserved-name');
+      continue;
+    }
     const stat = present(() => lstatSync(from, { bigint: true }), from);
     if (stat.isSymbolicLink()) { skip(totals, child, 'link'); continue; }
     if (stat.isDirectory()) {

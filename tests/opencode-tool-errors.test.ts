@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import type { Model } from '../src/cli-adapter.js';
 import { loadConfig } from '../src/config.js';
 import { discardProjectCopy } from '../src/isolation.js';
+import { detectBubblewrap } from '../src/linux-executor.js';
 import { compactTask } from '../src/messages.js';
 import { classifyOpenCodeReadToolError, OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
 import { taskRecordSchema } from '../src/output-schemas.js';
@@ -15,6 +16,7 @@ import { StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import type { AcceptanceCriterion } from '../src/verification.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -70,6 +72,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
     } catch {
       // Cleanup ignores missing or partially initialized test snapshots.
     }
+    discardFixtureOverlays(stateDir);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -95,13 +98,16 @@ function createToolErrorsTasks(
   ws: ReturnType<typeof createWorkspace>,
   name: string,
   entries: readonly MockToolErrorEntry[],
+  write = false,
 ): TaskManager {
-  const entriesFile = path.join(ws.root, `${name}.json`);
+  const containment = write ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
+  const entriesFile = path.join(containment?.telemetry ?? ws.root, `${name}.json`);
   writeFileSync(entriesFile, JSON.stringify(entries), 'utf8');
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'tool-errors', '--tool-errors', entriesFile],
+    ...containment,
   });
   return ws.track(new TaskManager(cli, ws.config, adapter));
 }
@@ -208,6 +214,7 @@ test('T2) read-only task classifies missing-folder read, binary read, and glob m
 });
 
 test('T3) write-mode task records toolErrors alongside completed write and allows preview and integration', async t => {
+  if (!requireOpenCodeOverlay(t)) return;
   const ws = createWorkspace(t);
   const acceptanceCriteria: AcceptanceCriterion[] = [
     { id: 'added', description: 'Create added.txt', check: { kind: 'file-exists', path: 'added.txt' } },
@@ -225,7 +232,7 @@ test('T3) write-mode task records toolErrors alongside completed write and allow
       input: { path: 'missing-dir' },
       error: 'Search path does not exist: missing-dir',
     },
-  ]);
+  ], true);
 
   const queued = await tasks.run({
     prompt: 'Add added.txt after checking missing-dir',
@@ -357,25 +364,29 @@ test('T4) permission denials, outside paths, write-tool errors, disallowed tools
   ];
 
   for (const item of cases) {
-    const tasks = createToolErrorsTasks(ws, `t4-${item.name}`, item.entries);
-    const queued = await tasks.run({
-      prompt: `Run ${item.name}`,
-      workingDirectory: ws.repoDir,
-      mode: item.mode,
-      model: 'opencode-go/mock-flash',
+    await t.test(item.name, async st => {
+      const write = item.mode === 'write';
+      if (write && !requireOpenCodeOverlay(st)) return;
+      const tasks = createToolErrorsTasks(ws, `t4-${item.name}`, item.entries, write);
+      const queued = await tasks.run({
+        prompt: `Run ${item.name}`,
+        workingDirectory: ws.repoDir,
+        mode: item.mode,
+        model: 'opencode-go/mock-flash',
+      });
+      const record = await waitForTask(tasks, queued.taskId);
+      assert.equal(record.status, 'failed', `${item.name}: expected failed`);
+      assert.equal(record.error?.code, 'EXECUTION_INCOMPLETE', `${item.name}: expected EXECUTION_INCOMPLETE`);
+      assert.equal(record.toolErrors, undefined, `${item.name}: expected no toolErrors`);
+      if (item.expectedMessage) {
+        assert.ok(
+          record.error?.message.includes(item.expectedMessage),
+          `${item.name}: expected message to include ${item.expectedMessage}, got ${record.error?.message}`,
+        );
+      }
+      const toolErrorEvents = tasks.readEvents(queued.taskId, 0, 1000).events.filter(e => e.type === 'task.tool-errors');
+      assert.equal(toolErrorEvents.length, 0, `${item.name}: expected no task.tool-errors event`);
     });
-    const record = await waitForTask(tasks, queued.taskId);
-    assert.equal(record.status, 'failed', `${item.name}: expected failed`);
-    assert.equal(record.error?.code, 'EXECUTION_INCOMPLETE', `${item.name}: expected EXECUTION_INCOMPLETE`);
-    assert.equal(record.toolErrors, undefined, `${item.name}: expected no toolErrors`);
-    if (item.expectedMessage) {
-      assert.ok(
-        record.error?.message.includes(item.expectedMessage),
-        `${item.name}: expected message to include ${item.expectedMessage}, got ${record.error?.message}`,
-      );
-    }
-    const toolErrorEvents = tasks.readEvents(queued.taskId, 0, 1000).events.filter(e => e.type === 'task.tool-errors');
-    assert.equal(toolErrorEvents.length, 0, `${item.name}: expected no task.tool-errors event`);
   }
 });
 

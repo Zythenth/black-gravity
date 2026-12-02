@@ -117,11 +117,25 @@ claude mcp list
 agy mcp add black-gravity -- node "$server"
 ```
 
+### OpenCode as a delegated write executor
+
+OpenCode 2.4.3 can remove Git worktrees through its file-edit permission. The bridge denies edits to the worktree root and requires OS containment for writes. Use Linux with Bubblewrap that supports `--overlay`, working unprivileged user namespaces, and a kernel and filesystems that can mount the overlay. Windows and macOS support read-only delegation; `agy` remains available for writes there and when Linux containment is unavailable.
+
+The bridge uses private configuration with fixed file-tool rules, without project/global MCP servers or plugins. Native account connections stored by OpenCode can be reused. A provider defined only in the user's global OpenCode configuration is unavailable to delegated writes. An explicit, saved or resumed model must be listed by the contained `models --standalone` catalog before the task is admitted (`MODEL_NOT_AVAILABLE` if absent).
+
+Keep the project, bridge state, and native data in separate directories. The native `opencode` data directory and its SQLite files must belong to the current user, with no group/other write permissions; the files must be regular and have no aliases or extra links. The bridge mounts the native data as a read-only lower layer. The private writable upper layer can contain the database, session history and credentials; retained tasks keep it until discard. A task does not write a credential change back to the native store.
+
+- `OPENCODE_WRITE_UNCONTAINED`: unsupported platform, unavailable Bubblewrap, or unsafe path overlap/alias. Use a supported Linux setup or separate the affected paths, as indicated.
+- `OPENCODE_WRITE_RUNTIME_UNAVAILABLE`: the private overlay or native data could not be prepared. Check the mount requirements and the location, owner and types of the database files. `OPENCODE_NATIVE_DATA_UNSAFE_MODE` identifies group/other writability specifically; verify the owner and group before applying the suggested permission change.
+- `OPENCODE_CONFIG_REFUSED`: the bridge could not verify that the effective configuration excludes inherited MCP servers and plugins. `OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED` means the bridge could not remove the private overlay storage.
+- `OPENCODE_COPY_DAMAGED`: the damaged copy cannot be previewed, integrated, reused, or removed by retention. Use `black_gravity_discard` for manual removal. If process cleanup is unverified, `PROCESS_CLEANUP_UNVERIFIED` can also block copy operations.
+- `openCodeCredentialCheck` reports `unchanged`, `changed` with counts and available original account labels, or `unavailable` when the comparison could not be verified. Labels are bounded and filtered; a new connection without an original account cannot be identified, and legacy account rows may lack a provider. Affected connections may need a new login outside the task.
+
 ### Linux Bubblewrap test executor (`linux-bwrap`)
 
-**Verified in CI (`ubuntu-24.04`) and on an Ubuntu 26.04 server (kernel 7.0, Bubblewrap 0.11.1, user without root); other distributions are not verified.** When `BRIDGE_TEST_EXECUTOR` is unset on Linux, `black_gravity_test` uses `linux-bwrap` only if startup detection finds `bwrap` and passes the user-namespace probe; otherwise it stays on `agy` (also selectable explicitly with `BRIDGE_TEST_EXECUTOR=agy`).
+When `BRIDGE_TEST_EXECUTOR` is unset on Linux, `black_gravity_test` uses `linux-bwrap` only if startup detection finds `bwrap` and passes the user-namespace probe; otherwise it stays on `agy` (also selectable explicitly with `BRIDGE_TEST_EXECUTOR=agy`).
 
-Install Bubblewrap if `bwrap --version` does not find it. The commands below require root and were not run on the verified server; other installation methods were not verified. Without Bubblewrap, and with `BRIDGE_TEST_EXECUTOR` unset, `black_gravity_test` stays on `agy`.
+Use a distribution package if it supplies a usable Bubblewrap. For OpenCode writes, use the commands below only if the resulting version supports overlay mounts and the host can mount them. A version or `--help` check alone does not establish mount support. Without working Bubblewrap, `black_gravity_test` stays on `agy` when `BRIDGE_TEST_EXECUTOR` is unset.
 
 ```bash
 sudo apt install bubblewrap    # Debian / Ubuntu
@@ -137,7 +151,7 @@ bwrap --unshare-user --ro-bind / / true && echo ok
 
 If it prints `ok`, skip the next step. On the verified Ubuntu 26.04.1 server, the `apparmor` package ships and loads a `bwrap` profile (`/etc/apparmor.d/bwrap-userns-restrict`) that allows user namespaces and confines the processes started by `bwrap`. Do not add the profile below where such a profile is loaded: `apparmor_parser -r` replaces any loaded profile with the same name, whatever the file name.
 
-The profile below is the one CI loads on the GitHub Actions `ubuntu-24.04` runner, where the check fails because AppArmor restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`); it was not run on the verified server. Its `flags=(unconfined)` confines neither `bwrap` nor the processes it starts, unlike the Ubuntu 26.04 profile. It grants `userns` only to `/usr/bin/bwrap` and requires root; without root, leave `BRIDGE_TEST_EXECUTOR` unset and `black_gravity_test` stays on `agy`:
+Where AppArmor restricts unprivileged user namespaces and no suitable profile is loaded, an administrator can grant `userns` specifically to `/usr/bin/bwrap`. This profile uses `flags=(unconfined)`, so it does not add AppArmor confinement to `bwrap` or its children. It leaves the system-wide user-namespace policy in place:
 
 ```bash
 sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'

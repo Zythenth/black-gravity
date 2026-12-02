@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { isAgentConfigPath, isProtectedPatchPath } from '../src/agent-config.js';
 import type { Model } from '../src/cli-adapter.js';
 import { loadConfig } from '../src/config.js';
@@ -25,12 +27,15 @@ import {
   type OpenCodePermissionRule,
 } from '../src/opencode-execution-adapter.js';
 import { StateStore } from '../src/state-store.js';
+import { OPEN_CODE_RUNTIME, openCodeWriteSandbox } from '../src/opencode-write-sandbox.js';
+import { prepareOpenCodeWriteData } from '../src/opencode-write-credentials.js';
 import { decodeJsonEscapes } from '../src/subprocess.js';
 import { TaskManager } from '../src/task-manager.js';
 import { BridgeError } from '../src/types.js';
 import { taskTokenUsage } from '../src/usage.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
 import { assertReadFixtureOutcome, createReadFixture } from './read-fixture.js';
+import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +82,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
     } catch {
       // Cleanup ignores missing or partially initialized test snapshots.
     }
+    discardFixtureOverlays(stateDir);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -380,18 +386,14 @@ test('f) capability gates and invalid model names reject before spawning', async
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'read'],
   });
 
-  const writeResumeRes = await resumeAdapter.execute({
+  await assert.rejects(resumeAdapter.execute({
     taskId: 'gate-write-resume',
     prompt: 'write resume',
     workingDirectory: ws.repoDir,
     role: 'implementer',
     mode: 'write',
     session: { id: 'ses_prev' },
-  });
-  assert.equal(writeResumeRes.status, 'failed');
-  if (writeResumeRes.status === 'failed') {
-    assert.equal(writeResumeRes.error.code, OPENCODE_RESUME_REQUIRES_PID_NAMESPACE);
-  }
+  }), { code: 'OPENCODE_WRITE_UNCONTAINED' });
 
   const readResumeRes = await resumeAdapter.execute({
     taskId: 'gate-resume',
@@ -434,17 +436,17 @@ test('f) capability gates and invalid model names reject before spawning', async
 });
 
 test('f2) resume inside the PID namespace checks session list before run', async t => {
-  if (process.platform !== 'linux' || !detectBubblewrap().available) {
-    t.skip('Linux bubblewrap PID namespace unavailable');
-    return;
-  }
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
-  const rec = path.join(ws.root, 'f2-should-not-run.json');
-  const spawnLog = path.join(ws.root, 'f2-spawn-log.jsonl');
+  const { bwrapPath, telemetry, env } = openCodeBwrapFixture(ws.root, hostDetection!);
+  const rec = path.join(telemetry, 'f2-should-not-run.json');
+  const spawnLog = path.join(telemetry, 'f2-spawn-log.jsonl');
   const resumeAdapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--spawn-log', spawnLog, '--record', rec, '--scenario', 'read'],
     containment: 'auto',
+    bwrapPath,
+    env,
   });
 
   const writeResumeRes = await resumeAdapter.execute({
@@ -454,7 +456,7 @@ test('f2) resume inside the PID namespace checks session list before run', async
     role: 'implementer',
     mode: 'write',
     session: { id: 'ses_prev' },
-  });
+  }, { writeRuntime: fixtureWriteRuntime(ws.stateDir) });
   assert.equal(writeResumeRes.status, 'failed');
   if (writeResumeRes.status === 'failed') {
     assert.equal(writeResumeRes.error.code, 'OPENCODE_SESSION_NOT_FOUND');
@@ -477,8 +479,8 @@ test('f2) resume inside the PID namespace checks session list before run', async
     .trim()
     .split(/\r?\n/)
     .map(line => JSON.parse(line) as { argv: string[] });
-  assert.equal(spawnEntries.length, 2);
-  assert.ok(spawnEntries.every(entry => entry.argv[0] === 'session' && entry.argv[1] === 'list'));
+  assert.deepEqual(spawnEntries.map(entry => entry.argv[0]), ['--version', 'debug', 'session', '--version', 'debug', 'session']);
+  assert.ok(spawnEntries.filter(entry => entry.argv[0] === 'session').every(entry => entry.argv[1] === 'list'));
   assert.equal(existsSync(rec), false);
 });
 
@@ -492,7 +494,7 @@ test('g) listModels and version parse CLI output and propagate failures', async 
     { id: 'opencode-go/mock-flash' },
     { id: 'opencode-go/mock-pro' },
   ]);
-  assert.equal(await adapter.version(), '0.0.0-mock');
+  assert.equal(await adapter.version(), '2.4.3');
 
   const failingAdapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
@@ -744,12 +746,16 @@ test('m) JSON-escaped child environment secrets are redacted in completed respon
 });
 
 test('n) write mode creates a file only in the copy and yields a hashed patch with provenance', async t => {
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
-  const rec = path.join(ws.root, 'record-write.json');
+  const { bwrapPath, telemetry, env } = openCodeBwrapFixture(ws.root, hostDetection!);
+  const rec = path.join(telemetry, 'record-write.json');
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'write-inside'],
+    bwrapPath,
+    env,
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
@@ -789,11 +795,13 @@ test('n) write mode creates a file only in the copy and yields a hashed patch wi
 });
 
 test('o) blocked outside writes and commands fail the write task, promote nothing, and leave the original intact', async t => {
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'write-outside'],
+    ...openCodeBwrapFixture(ws.root, hostDetection!),
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
@@ -830,7 +838,7 @@ test('o) blocked outside writes and commands fail the write task, promote nothin
     workingDirectory: directDir,
     role: 'implementer',
     mode: 'write',
-  });
+  }, { writeRuntime: fixtureWriteRuntime(ws.stateDir) });
   assert.equal(direct.status, 'failed');
   if (direct.status === 'failed') {
     assert.equal(direct.error.code, 'EXECUTION_INCOMPLETE');
@@ -840,12 +848,16 @@ test('o) blocked outside writes and commands fail the write task, promote nothin
 });
 
 test('p) non-file tools such as opencode_worktree_remove are incomplete in write mode', async t => {
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
+  const { bwrapPath, env } = openCodeBwrapFixture(ws.root, hostDetection!);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const removeAdapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'worktree-remove'],
+    bwrapPath,
+    env,
   });
   const removeTasks = ws.track(new TaskManager(cli, ws.config, removeAdapter));
   const removeQueued = await removeTasks.run({
@@ -862,6 +874,8 @@ test('p) non-file tools such as opencode_worktree_remove are incomplete in write
   const editAdapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'write-succeeded'],
+    bwrapPath,
+    env,
   });
   const editTasks = ws.track(new TaskManager(cli, ws.config, editAdapter));
   const editQueued = await editTasks.run({
@@ -875,11 +889,13 @@ test('p) non-file tools such as opencode_worktree_remove are incomplete in write
 });
 
 test('q) OpenCode configuration written by the executor is refused at preview and integration', async t => {
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'write-config'],
+    ...openCodeBwrapFixture(ws.root, hostDetection!),
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
@@ -952,11 +968,20 @@ test('r) both modes deny reading env files while keeping templates readable', ()
   assert.equal(evaluatePermission(readRules, 'edit', 'src/a.ts'), 'deny');
 
   const writeConfig = JSON.parse(openCodeConfigContent('write')) as {
+    permissions: OpenCodePermissionRule[];
     agents: Record<string, { permissions: OpenCodePermissionRule[] }>;
   };
   assert.ok(writeConfig.agents[OPENCODE_WRITE_AGENT]);
   assert.deepEqual(writeConfig.agents[OPENCODE_WRITE_AGENT].permissions, writeRules);
   assert.equal(OPENCODE_READ_AGENT in writeConfig.agents, false);
+  for (const rules of [writeConfig.permissions, writeConfig.agents[OPENCODE_WRITE_AGENT].permissions]) {
+    for (const resource of ['.', '..', '../outside.txt', '/outside.txt']) {
+      assert.equal(evaluatePermission(rules, 'edit', resource), 'deny', resource);
+    }
+    for (const resource of ['plain.txt', 'nested/example.txt']) {
+      assert.equal(evaluatePermission(rules, 'edit', resource), 'allow', resource);
+    }
+  }
 
   const readConfig = JSON.parse(openCodeConfigContent()) as {
     agents: Record<string, { permissions: OpenCodePermissionRule[] }>;
@@ -965,6 +990,7 @@ test('r) both modes deny reading env files while keeping templates readable', ()
 });
 
 test('s) write mode does not convert line endings for OpenCode', async t => {
+  if (!requireLinuxBwrap(t)) return;
   const ws = createWorkspace(t);
   writeFileSync(path.join(ws.repoDir, 'crlf.txt'), 'a\r\nb\r\n', 'utf8');
   execFileSync('git', ['add', 'crlf.txt'], { cwd: ws.repoDir, stdio: 'ignore' });
@@ -974,6 +1000,7 @@ test('s) write mode does not convert line endings for OpenCode', async t => {
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'write-inside'],
+    ...openCodeBwrapFixture(ws.root, hostDetection!),
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
@@ -994,21 +1021,17 @@ test('s) write mode does not convert line endings for OpenCode', async t => {
   assert.equal(events.some(event => event.type === 'copy.line-endings-converted'), false);
 });
 
-test('t) opt-in real OpenCode write confinement with a local scripted model', {
-  skip: !process.env.BRIDGE_OPENCODE_REAL_BIN,
-  timeout: 120_000,
-}, async () => {
-  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'bg-opencode-real-'));
-  const FORMATTER_MARKER = path.join(tmpRoot, 'formatter-ran.txt');
-  const requestBodies: string[] = [];
-  let currentScript: Array<{ name: string; args: Record<string, unknown> }> = [];
-
-  const server = createServer((req, res) => {
+function scriptedOpenCodeModel(
+  script: () => ReadonlyArray<{ name: string; args: Record<string, unknown> }>,
+  observe: (request: string) => void,
+) {
+  return createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
-      const rawBody = Buffer.concat(chunks).toString('utf8');
-      requestBodies.push(rawBody);
+      const bytes = Buffer.concat(chunks);
+      const rawBody = (req.headers['content-encoding'] === 'gzip' ? gunzipSync(bytes) : bytes).toString('utf8');
+      observe(rawBody);
       if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
         res.writeHead(404);
         res.end();
@@ -1047,7 +1070,7 @@ test('t) opt-in real OpenCode write confinement with a local scripted model', {
       }
 
       const assistantTurns = (body.messages ?? []).filter(m => m.role === 'assistant').length;
-      const step = currentScript[assistantTurns];
+      const step = script()[assistantTurns];
       if (step) {
         sendChunk({
           choices: [{
@@ -1074,6 +1097,17 @@ test('t) opt-in real OpenCode write confinement with a local scripted model', {
       res.end();
     });
   });
+}
+
+test('t) opt-in real OpenCode write confinement with a local scripted model', {
+  skip: !process.env.BRIDGE_OPENCODE_REAL_BIN,
+  timeout: 120_000,
+}, async () => {
+  const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'bg-opencode-real-'));
+  const FORMATTER_MARKER = path.join(tmpRoot, 'formatter-ran.txt');
+  const requestBodies: string[] = [];
+  let currentScript: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const server = scriptedOpenCodeModel(() => currentScript, body => requestBodies.push(body));
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1205,23 +1239,120 @@ test('t) opt-in real OpenCode write confinement with a local scripted model', {
   }
 });
 
-const requireBwrap = process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1';
-const hostDetection = process.platform === 'linux' ? detectBubblewrap() : undefined;
+test('real OpenCode denies its worktree removal tool for the fixture root and edits an internal file', {
+  skip: !process.env.OPENCODE_PHASE2_FIXTURE_CLI && 'requires the real fixture CLI',
+  timeout: 90_000,
+}, async t => {
+  if (!requireLinuxBwrap(t)) return;
+  const bwrap = hostDetection!.path!;
+  const cli = realpathSync(process.env.OPENCODE_PHASE2_FIXTURE_CLI!);
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'bg-oc-tool-auth-')));
+  const copy = path.join(root, 'copy');
+  const state = path.join(root, 'state');
+  const configHome = path.join(root, 'config');
+  const config = path.join(configHome, 'opencode');
+  const data = path.join(root, 'data');
+  for (const dir of [copy, state, config, path.join(data, 'opencode')]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  t.after(() => {
+    discardFixtureOverlays(state);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const git = (...args: string[]) => execFileSync('/usr/bin/git', ['-C', copy, ...args], { encoding: 'utf8' });
+  git('init', '-q');
+  writeFileSync(path.join(copy, 'inner.txt'), 'fixture initial\n');
+  git('add', 'inner.txt');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
+  const registry = git('worktree', 'list', '--porcelain');
+  const baseline = git('rev-parse', 'HEAD');
+
+  let tool = { name: 'opencode_worktree_remove', args: { directory: copy } as Record<string, unknown> };
+  let sent = 0;
+  const server = scriptedOpenCodeModel(() => [tool], body => {
+    const { tools } = JSON.parse(body) as { tools?: Array<{ function?: { name?: string } }> };
+    if (tools?.some(item => item.function?.name === tool.name)) sent++;
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  // Test-only endpoint: the adapter correctly refuses an added config source.
+  // Run the real CLI in the production mounts with the untouched fixed rules.
+  writeFileSync(path.join(config, 'opencode.json'), JSON.stringify({
+    policies: [
+      { action: 'mcp.use', resource: '*', effect: 'deny' },
+      { action: 'plugin.use', resource: '*', effect: 'deny' },
+    ],
+    providers: {
+      bgmock: {
+        package: '@ai-sdk/openai-compatible',
+        settings: { baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: 'fictional-loopback-key' },
+        models: { m1: { name: 'Fixture', capabilities: { tools: true } } },
+      },
+    },
+  }), { mode: 0o600 });
+  const env = openCodeEnvironment([], { XDG_DATA_HOME: data }, 'linux', 'write');
+  env.XDG_CONFIG_HOME = configHome;
+  env.XDG_CONFIG_DIRS = configHome;
+  env.OPENCODE_MODELS_PATH = `${OPEN_CODE_RUNTIME}/catalog.json`;
+  const catalog = path.join(root, 'catalog.json');
+  writeFileSync(catalog, JSON.stringify({}));
+  const runtime = fixtureWriteRuntime(state, 'authorization');
+  const release = runtime.acquire();
+  try {
+    const sandbox = openCodeWriteSandbox(copy, cli, config, env, runtime);
+    await prepareOpenCodeWriteData(bwrap, sandbox.dataArgs, sandbox.fresh);
+    sandbox.markReady();
+    const launch = async (prompt: string) => {
+      const { stdout, code } = await promisify(execFile)(bwrap, [
+        ...sandbox.args, '--ro-bind', catalog, env.OPENCODE_MODELS_PATH!,
+        '--bind', copy, copy, '--ro-bind', path.join(copy, '.git'), path.join(copy, '.git'),
+        '--remount-ro', '/', '--chdir', copy, '--', cli,
+        'run', '--standalone', '--format', 'json', '--archived', '--agent', OPENCODE_WRITE_AGENT,
+        '--model', 'bgmock/m1', prompt,
+      ], { cwd: copy, env, timeout: 30_000, maxBuffer: 512_000 }).then(
+        result => ({ stdout: result.stdout, code: 0 }),
+        error => ({ stdout: String(error.stdout ?? ''), code: typeof error.code === 'number' ? error.code : null }),
+      );
+      assert.ok(code !== null, 'isolated CLI was started and exited');
+      return stdout.split('\n').flatMap(line => {
+        try {
+          return [JSON.parse(line) as { type: string; part?: { tool?: string; state?: { status: string; error?: string } } }];
+        } catch {
+          return [];
+        }
+      });
+    };
+    const refused = (await launch('Authorization fixture.')).find(event =>
+      event.type === 'tool_use' && event.part?.tool === tool.name && event.part?.state?.status === 'error');
+    assert.ok(sent > 0, 'the loopback model saw the real worktree tool');
+    assert.ok(refused?.part?.state?.error?.includes('Permission denied: edit'), 'the real tool refused at its edit permission check');
+    assert.equal(readFileSync(path.join(copy, 'inner.txt'), 'utf8'), 'fixture initial\n');
+    assert.equal(git('worktree', 'list', '--porcelain'), registry);
+    assert.equal(git('rev-parse', 'HEAD'), baseline);
+
+    tool = { name: 'edit', args: { path: 'inner.txt', oldString: 'fixture initial', newString: 'fixture edited' } };
+    sent = 0;
+    const edited = (await launch('Internal file fixture.')).some(event =>
+      event.type === 'tool_use' && event.part?.tool === 'edit' && event.part.state?.status === 'completed');
+    assert.ok(sent > 0 && edited, 'the real edit tool ran successfully under the same rules');
+    assert.equal(readFileSync(path.join(copy, 'inner.txt'), 'utf8'), 'fixture edited\n');
+    assert.equal(git('worktree', 'list', '--porcelain'), registry);
+    t.diagnostic('Real tool events: opencode_worktree_remove denied by edit; edit completed; Git worktree registry unchanged.');
+  } finally {
+    release();
+  }
+});
+
+const hostDetection = detectBubblewrap();
 
 function requireLinuxBwrap(t: TestContext): boolean {
-  if (process.platform !== 'linux') {
-    if (requireBwrap) assert.fail('BLACK_GRAVITY_REQUIRE_BWRAP=1 requires Linux');
-    t.skip('Linux Bubblewrap executor requires Linux');
-    return false;
-  }
-  if (!hostDetection?.available) {
-    if (requireBwrap) {
-      assert.fail(`BLACK_GRAVITY_REQUIRE_BWRAP=1 but Bubblewrap is unavailable (${hostDetection?.code}: ${hostDetection?.reason})`);
-    }
-    t.skip(`Bubblewrap unavailable: ${hostDetection?.code} (${hostDetection?.reason})`);
-    return false;
-  }
-  return true;
+  return requireOpenCodeOverlay(t, hostDetection);
 }
 
 test('u) both modes disable OpenCode formatters and language servers', () => {
@@ -1249,6 +1380,7 @@ test('v) local test repair does not convert line endings for OpenCode', async t 
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'write-succeeded'],
+    ...openCodeBwrapFixture(ws.root, hostDetection!),
   });
   const tasks = ws.track(new TaskManager(cli, config, adapter, { linuxBwrapDetection: hostDetection }));
 
@@ -1310,7 +1442,6 @@ test('x) write mode refuses non-UTF-8 text before starting OpenCode', async t =>
     prompt: 'Create created-by-opencode.txt',
     workingDirectory: ws.repoDir,
     mode: 'write',
-    model: 'opencode-go/mock-flash',
   });
   const record = await waitForTask(tasks, queued.taskId);
 

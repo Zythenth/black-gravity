@@ -66,15 +66,15 @@ test('a denied concurrent resume preserves the retained task while another serve
     const finished = await until(tasks, task.taskId, done);
     const other = new TaskManager(adapter, config); managers.push(other);
     const preview = await other.preview(task.taskId);
-    await verifyTask(other, task.taskId, preview.sha256);
+    await verifyTask(tasks, task.taskId, preview.sha256);
     let deny!: (value: boolean) => void;
     let waiting!: () => void;
     const awaitingApproval = new Promise<void>(resolve => { waiting = resolve; });
-    const integration = other.integrate(task.taskId, preview.sha256, async () => {
+    const integration = tasks.integrate(task.taskId, preview.sha256, async () => {
       waiting(); return new Promise<boolean>(resolve => { deny = resolve; });
     });
     await awaitingApproval;
-    await assert.rejects(tasks.run({ prompt: 'resume', workingDirectory: dir, sessionId: finished.sessionId }), { code: 'STATE_BUSY' });
+    await assert.rejects(other.run({ prompt: 'resume', workingDirectory: dir, sessionId: finished.sessionId }), { code: 'STATE_BUSY' });
     assert.equal(tasks.status(task.taskId).status, 'completed');
     deny(false);
     await assert.rejects(integration, { code: 'APPROVAL_DENIED' });
@@ -129,15 +129,16 @@ test('CLI success and fabricated reviews cannot bypass acceptance verification',
     await assert.rejects(tasks.verify(task.taskId, preview.sha256, [{ ...fabricated, criterionId: 'unknown' }]), { code: 'INVALID_REVIEW' });
     const verification = await verifyTask(tasks, task.taskId, preview.sha256);
     assert.equal(verification.status, 'passed');
+    await tasks.shutdown();
     const recovered = new TaskManager(adapter, config); managers.push(recovered);
     assert.deepEqual(recovered.status(task.taskId).verification, JSON.parse(JSON.stringify(verification)));
     await recovered.integrate(task.taskId, preview.sha256, async () => true);
     assert.equal(await readFile(path.join(dir, 'BLACK_GRAVITY_TEST.md'), 'utf8'), 'Antigravity MCP bridge test successful.');
-    const noCriteria = await tasks.run({ prompt: 'write-many:test', workingDirectory: dir });
-    await until(tasks, noCriteria.taskId, done);
-    const unchecked = await tasks.preview(noCriteria.taskId);
-    assert.equal((await tasks.verify(noCriteria.taskId, unchecked.sha256)).status, 'unverified');
-    await assert.rejects(tasks.integrate(noCriteria.taskId, unchecked.sha256, async () => true), { code: 'VERIFICATION_REQUIRED' });
+    const noCriteria = await recovered.run({ prompt: 'write-many:test', workingDirectory: dir });
+    await until(recovered, noCriteria.taskId, done);
+    const unchecked = await recovered.preview(noCriteria.taskId);
+    assert.equal((await recovered.verify(noCriteria.taskId, unchecked.sha256)).status, 'unverified');
+    await assert.rejects(recovered.integrate(noCriteria.taskId, unchecked.sha256, async () => true), { code: 'VERIFICATION_REQUIRED' });
   } finally { await tasks.shutdown(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -394,8 +395,8 @@ test('test evidence persists, keeps failed results and marks stale hashes withou
     await writeFile(path.join(finished.copyDirectory!, 'source.txt'), 'changed');
     const changed = await recovered.preview(task.taskId);
     assert.equal(changed.tests[0]?.stale, true);
-    await assert.rejects(recovered.recordTest(task.taskId, preview.sha256, 'old check', 0), { code: 'REVIEW_CHANGED' });
-    await recovered.recordTest(task.taskId, changed.sha256, 'failed check', 1, 'assertion failed');
+    await assert.rejects(tasks.recordTest(task.taskId, preview.sha256, 'old check', 0), { code: 'REVIEW_CHANGED' });
+    await tasks.recordTest(task.taskId, changed.sha256, 'failed check', 1, 'assertion failed');
     const tests = (await recovered.preview(task.taskId)).tests;
     assert.equal(tests.length, 2);
     assert.equal(tests[1]?.exitCode, 1);
@@ -449,6 +450,8 @@ test('change limits reject preview, integration and successful CLI output above 
 after(async () => {
   for (const tasks of managers) {
     await tasks.shutdown();
+  }
+  for (const tasks of managers) {
     for (const task of tasks.list()) if (done(task)) await tasks.discard(task.taskId);
   }
   for (const directory of stateDirectories) {
@@ -479,7 +482,7 @@ test('restart recovers tasks, bounded events, sessions and the original copy', a
     await verifyTask(recovered, next.taskId, preview.sha256);
     await recovered.integrate(next.taskId, preview.sha256, async () => true);
     assert.ok(tasks.status(first.taskId).integratedAt);
-    await tasks.discard(first.taskId);
+    await recovered.discard(first.taskId);
     assert.ok(recovered.status(next.taskId).discardedAt);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -494,6 +497,7 @@ test('recovery never replays interrupted work or terminates an unowned live PID'
     const file = path.join(config.stateDirectory, first.taskId + '.json');
     const data = JSON.parse(await readFile(file, 'utf8'));
     data.ownerPid = 99999999; data.record.status = 'queued'; delete data.record.pid;
+    delete data.ownerId; delete data.ownerStart; delete data.ownerPidNamespace;
     await writeFile(file, JSON.stringify(data));
     const recovered = new TaskManager(adapter, config); managers.push(recovered);
     assert.equal(recovered.result(first.taskId).ready, true);
@@ -790,6 +794,7 @@ test('cleanup discards every expired copy at startup and keeps copies still reta
     const retained = await until(tasks, (await tasks.run({ prompt: 'write:retained', workingDirectory: dir })).taskId, done);
     assert.ok(Date.parse(retained.completedAt!) > lastExpired);
     assert.equal(retained.copyDirectory, expired[0]!.copyDirectory);
+    await tasks.shutdown();
     const restarted = new TaskManager(adapter, config); managers.push(restarted);
     assert.deepEqual((await restarted.cleanup(lastExpired + 168 * 3600000)).discardedTaskIds.sort(), expired.map(task => task.taskId).sort());
     for (const task of expired) {
@@ -813,6 +818,7 @@ test('startup maintenance keeps a failed cleanup for health, warns once and retr
     const expiredAt = Date.parse(completed.completedAt!) + 168 * 3600000;
     const lockFile = path.join(config.stateDirectory, copyLockName(completed.copyDirectory!) + '.lock');
     await writeFile(lockFile, JSON.stringify({ pid: process.pid }));
+    await tasks.shutdown();
     const restarted = new TaskManager(adapter, config); managers.push(restarted);
     const firstWarn = await restarted.maintain(expiredAt);
     assert.ok(typeof firstWarn === 'string' && firstWarn.includes('STATE_BUSY'));

@@ -15,6 +15,7 @@ import { BridgeError, type RunOptions, type TaskRecord } from './types.js';
 import type { ProjectCopy } from './isolation.js';
 import type { BridgeEvent } from './types.js';
 import { usageCountersSchema } from './usage.js';
+import { openCodeCredentialCheckSchema } from './opencode-write-credentials.js';
 import { roleDefinitionSchema, effortSchema } from './roles.js';
 import { parseSandboxPolicySnapshot, sandboxPolicyDigest, sandboxPolicySchema, type SandboxPolicySnapshot } from './sandbox-policy.js';
 import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.js';
@@ -22,6 +23,7 @@ import { validateStateDirectory, type ConfigurationIssue } from './config.js';
 import { readMigrationMarker, samePath } from './state-migration.js';
 import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
+import { currentTaskOwner, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
 
 export { copyIdentity };
 
@@ -61,8 +63,14 @@ const deniedReadsSchema = z.object({
     reason: z.string().max(500),
   }).strict()).max(50),
 }).strict();
-const snapshotSchema = z.object({
-  version: z.literal(1), ownerPid: z.number().int().positive(),
+export const taskOwnerSchema = z.object({
+  ownerPid: z.number().int().positive(),
+  ownerStart: z.string().optional(),
+  ownerPidNamespace: z.string().optional(),
+  ownerId: z.string().uuid().optional(),
+});
+const snapshotSchema = taskOwnerSchema.extend({
+  version: z.literal(1),
   record: z.object({ taskId: z.string().uuid(), workingDirectory: z.string(), prompt: z.string(),
     status: z.enum(['queued', 'starting', 'running', 'streaming', 'completed', 'failed', 'cancelled', 'timeout']),
     createdAt: z.string().datetime(), completedAt: z.string().datetime().optional(), pid: z.number().int().positive().optional(),
@@ -78,6 +86,7 @@ const snapshotSchema = z.object({
     agentPolicyReceipt: z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), decisionCount: z.number().int().nonnegative(), deniedCount: z.number().int().nonnegative(), deniedReadCount: z.number().int().nonnegative().optional() }).strict().optional(),
     deniedReads: deniedReadsSchema.optional(),
     toolErrors: deniedReadsSchema.optional(),
+    openCodeCredentialCheck: openCodeCredentialCheckSchema.optional(),
     peerRequests: z.array(z.lazy(() => peerMessageInputSchema)).max(20).optional(),
     peerRequestsTruncated: z.boolean().optional(),
     group: z.lazy(() => groupAssignmentSchema).optional(),
@@ -116,6 +125,11 @@ const snapshotSchema = z.object({
     baseline: z.array(z.tuple([z.string(), z.string().regex(/^[a-f0-9]{64}$/)])), includedFiles: z.array(z.string()), providedSkills: stagedSkillsSchema.optional(),
     blockedFiles: z.array(blockedMetadataSchema).optional(),
     modelProofFailure: z.string().max(2000).optional(),
+    openCodeWriteIdentity: z.object({
+      copy: z.string().regex(/^\d+:\d+$/),
+      baseline: z.string().regex(/^\d+:\d+$/),
+      commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    }).strict().optional(),
   }).optional(),
   events: z.array(z.object({ taskId: z.string().uuid(), sequence: z.number().int().positive(), timestamp: z.string(), type: z.string(), data: z.unknown(), raw: z.unknown().optional(), rawIsData: z.literal(true).optional(), rawEnvelope: z.string().min(1).max(64).optional() }).refine(event => [event.raw !== undefined, event.rawIsData !== undefined, event.rawEnvelope !== undefined].filter(Boolean).length <= 1 && event.rawEnvelope !== 'event')),
   cursor: z.number().int().nonnegative(),
@@ -182,11 +196,10 @@ export function copyLockName(copyDirectory: string, platform: NodeJS.Platform = 
   return 'copy-' + createHash('sha256').update(workspaceCopyLockPath(copyDirectory, platform)).digest('hex');
 }
 
-export interface StoredTask {
+export interface StoredTask extends TaskOwner {
   record: TaskRecord;
   options: RunOptions;
   project?: ProjectCopy;
-  ownerPid: number;
   events: BridgeEvent[];
   cursor: number;
   redacted?: true;
@@ -462,6 +475,19 @@ export class StateStore {
     this.writeSnapshot(this.file(task.record.taskId), task);
   }
 
+  readTaskOwner(taskId: string): TaskOwner | undefined {
+    const file = this.file(taskId);
+    let stat;
+    try { stat = lstatSync(file); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+    if (!stat.isFile() || stat.size > 70_000_000) throw new BridgeError('STATE_BUSY', 'Task snapshot identity could not be confirmed');
+    try { return taskOwnerSchema.parse(JSON.parse(readFileSync(file, 'utf8'))); }
+    catch { throw new BridgeError('STATE_BUSY', 'Task snapshot identity could not be confirmed'); }
+  }
+
   private formatSnapshot(task: StoredTask, preserveRedacted: boolean): string {
     const snapshot: Record<string, unknown> = { ...task, version: 1, events: task.events.map(compactEvent), project: task.project && { ...task.project, baseline: [...task.project.baseline] } };
     if (!preserveRedacted) snapshot.redacted = true;
@@ -476,7 +502,11 @@ export class StateStore {
 
   // Renames across files cannot be atomic, so a failed rename can leave a prefix of
   // entries published, and callers must order entries so that the next startup can finish the rest.
-  saveBatch(entries: ReadonlyArray<{ taskId: string; content: string }>, onPublished: (taskId: string) => void): void {
+  saveBatch(
+    entries: ReadonlyArray<{ taskId: string; content: string }>,
+    beforePublish: (taskId: string) => void,
+    onPublished: (taskId: string) => void,
+  ): void {
     const targets = entries.map(entry => {
       const target = this.file(entry.taskId);
       assertReplaceable(target);
@@ -493,6 +523,7 @@ export class StateStore {
         staged.push({ temporary, target, taskId: entries[i]!.taskId });
       }
       for (const { temporary, target, taskId } of staged) {
+        beforePublish(taskId);
         replaceStateFile(temporary, target);
         onPublished(taskId);
       }
@@ -685,7 +716,7 @@ export class StateStore {
     };
   }
 
-  private readQuarantinedForDiscard(file: string, expectedFingerprint: string): z.infer<typeof snapshotSchema> {
+  private readQuarantinedForDiscard(file: string, expectedFingerprint: string, canWrite: (owner: TaskOwner) => boolean): z.infer<typeof snapshotSchema> {
     let stat;
     try {
       stat = lstatSync(file);
@@ -717,8 +748,8 @@ export class StateStore {
     } catch {
       throw new BridgeError('STATE_BUSY', 'Quarantined task snapshot changed before discard');
     }
-    if (data.ownerPid !== process.pid && processAlive(data.ownerPid)) {
-      throw new BridgeError('TASK_OWNED_BY_OTHER_SERVER', 'Discard the task in the bridge process that owns it');
+    if (!canWrite(data)) {
+      throw new BridgeError('TASK_OWNED_BY_OTHER_SERVER', 'Discard the task in the bridge that owns it');
     }
     if (!['completed', 'failed', 'cancelled', 'timeout'].includes(data.record.status)) {
       throw new BridgeError('TASK_NOT_READY', 'Cancel and wait for the task before discarding');
@@ -726,9 +757,9 @@ export class StateStore {
     return data;
   }
 
-  discardQuarantinedProject(taskId: string, expectedFingerprint: string): StoredTask {
+  discardQuarantinedProject(taskId: string, expectedFingerprint: string, canWrite: (owner: TaskOwner) => boolean): StoredTask {
     const file = this.file(taskId);
-    let data = this.readQuarantinedForDiscard(file, expectedFingerprint);
+    let data = this.readQuarantinedForDiscard(file, expectedFingerprint, canWrite);
     const lockNames = [...new Set(
       [data.project?.copyDirectory, data.record.copyDirectory]
         .filter((value): value is string => typeof value === 'string' && value.length > 0)
@@ -740,13 +771,13 @@ export class StateStore {
         releases.push(this.acquire(lockName));
       }
       if (releases.length > 0) {
-        data = this.readQuarantinedForDiscard(file, expectedFingerprint);
+        data = this.readQuarantinedForDiscard(file, expectedFingerprint, canWrite);
       }
       const record = { ...data.record, discardedAt: new Date().toISOString() } as unknown as TaskRecord;
       const updated: StoredTask = {
         record,
         options: data.options as RunOptions,
-        ownerPid: data.ownerPid,
+        ...taskOwnerSchema.parse(data),
         events: data.events.map(expandEvent),
         cursor: data.cursor,
         ...(data.redacted ? { redacted: true as const } : {}),
@@ -820,6 +851,8 @@ export class StateStore {
   acquire(name: string): () => void {
     if (!/^[a-zA-Z0-9-]+$/.test(name)) throw new BridgeError('INVALID_STATE', 'Invalid lock name');
     const file = path.join(this.directory, name + '.lock'), token = randomUUID();
+    const { ownerPid: pid, ownerStart, ownerPidNamespace } = currentTaskOwner(token);
+    const lockIdentity = { pid, ownerStart, ownerPidNamespace };
     const root = lstatSync(this.directory, { bigint: true });
     const busy = () => new BridgeError('STATE_BUSY', 'Another operation owns this task or copy, or its lock cannot be verified');
     const checkRoot = () => {
@@ -832,25 +865,27 @@ export class StateStore {
       try {
         const stat = lstatSync(target, { bigint: true });
         if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n || stat.size < 1n || stat.size > 1024n) throw busy();
-        const data = JSON.parse(readFileSync(target, 'utf8')) as { pid?: unknown; token?: unknown } | null;
+        const data = JSON.parse(readFileSync(target, 'utf8')) as { pid?: unknown; token?: unknown; ownerStart?: unknown; ownerPidNamespace?: unknown } | null;
         if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.pid !== 'number' ||
             !Number.isSafeInteger(data.pid) || data.pid < 1 ||
             (data.token !== undefined && (typeof data.token !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(data.token)))) throw busy();
-        return { stat, pid: data.pid, token: data.token as string | undefined };
+        const owner = taskOwnerSchema.parse({ ...data, ownerPid: data.pid });
+        return { stat, pid: data.pid, owner, token: data.token as string | undefined };
       } catch { throw busy(); }
     };
     const removeOwned = (target: string, owned: ReturnType<typeof inspect>) => {
       checkRoot();
       const current = inspect(target);
       if (current.stat.dev !== owned.stat.dev || current.stat.ino !== owned.stat.ino ||
-          current.pid !== owned.pid || current.token !== owned.token) throw busy();
+          current.pid !== owned.pid || current.token !== owned.token ||
+          current.owner.ownerStart !== owned.owner.ownerStart || current.owner.ownerPidNamespace !== owned.owner.ownerPidNamespace) throw busy();
       rmSync(target);
     };
     for (let attempt = 0; attempt < 3; attempt++) {
       checkRoot();
       let created = false;
       try {
-        writeFileSync(file, JSON.stringify({ pid: process.pid, token }), { flag: 'wx', mode: 0o600, flush: true });
+        writeFileSync(file, JSON.stringify({ ...lockIdentity, token }), { flag: 'wx', mode: 0o600, flush: true });
         created = true;
       } catch (error) {
         // On Windows, exclusive creation of a delete-pending lock file yields EPERM instead of EEXIST.
@@ -864,10 +899,10 @@ export class StateStore {
         return () => { if (released) return; removeOwned(file, owned); released = true; };
       }
       const observed = inspect(file);
-      if (processAlive(observed.pid)) throw busy();
+      if (!taskOwnerExitProven(observed.owner)) throw busy();
       // Serialize stale recovery. A leftover recovery gate fails closed for inspection.
       const gate = file + '.recovery', gateToken = randomUUID();
-      try { writeFileSync(gate, JSON.stringify({ pid: process.pid, token: gateToken }), { flag: 'wx', mode: 0o600, flush: true }); }
+      try { writeFileSync(gate, JSON.stringify({ ...lockIdentity, token: gateToken }), { flag: 'wx', mode: 0o600, flush: true }); }
       catch { throw busy(); }
       const ownedGate = inspect(gate);
       if (ownedGate.pid !== process.pid || ownedGate.token !== gateToken) throw busy();
@@ -875,7 +910,9 @@ export class StateStore {
         checkRoot();
         const current = inspect(file);
         if (current.stat.dev !== observed.stat.dev || current.stat.ino !== observed.stat.ino ||
-            current.pid !== observed.pid || current.token !== observed.token || processAlive(current.pid)) throw busy();
+            current.pid !== observed.pid || current.token !== observed.token ||
+            current.owner.ownerStart !== observed.owner.ownerStart || current.owner.ownerPidNamespace !== observed.owner.ownerPidNamespace ||
+            !taskOwnerExitProven(current.owner)) throw busy();
         rmSync(file);
       } finally { removeOwned(gate, ownedGate); }
     }

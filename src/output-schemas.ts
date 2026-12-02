@@ -13,6 +13,7 @@ import { plannerReportSchema, reviewerReportSchema, roleSchema, builtinRoleSchem
 import { usageCountersSchema } from './usage.js';
 import { toolProfileSchema } from './tool-profiles.js';
 import { handoffSchema } from './handoff.js';
+import { openCodeCredentialCheckSchema } from './opencode-write-credentials.js';
 import { comparisonSchema, comparisonFindingSchema } from './comparison.js';
 import { sandboxPolicySchema, sandboxSelectionSchema } from './sandbox-policy.js';
 import { WAIT_MODES, WAIT_MODE_REASONS } from './wait-profiles.js';
@@ -113,6 +114,7 @@ export const taskRecordSchema = z.object({
   agentPolicyReceipt: z.object({ sha256: hash, decisionCount: count, deniedCount: count, deniedReadCount: count.optional() }).strict().optional(),
   deniedReads: deniedReadsSchema.optional(),
   toolErrors: deniedReadsSchema.optional(),
+  openCodeCredentialCheck: openCodeCredentialCheckSchema.optional(),
   processCleanup: z.object({ verified: z.boolean(), spawnedAt: timestamp, checkedAt: timestamp, remaining: count, containment: z.enum(['contained', 'tracked', 'none']).optional(), start: z.string().min(1).max(64).optional() }).strict().optional(),
   craft: z.object({ revision: z.string(), manifestSha256: hash, permanent: z.array(z.string()), catalog: z.array(z.string()) }).strict().optional(),
   craftLoad: craftLoadSchema.optional(),

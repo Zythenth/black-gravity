@@ -117,11 +117,25 @@ claude mcp list
 agy mcp add black-gravity -- node "$server"
 ```
 
+### OpenCode como executor delegado de escrita
+
+O OpenCode 2.4.3 pode remover worktrees Git com a permissão de edição de arquivos. O bridge nega edições na raiz da worktree e exige contenção pelo sistema operacional para escrita. Use Linux com uma versão do Bubblewrap que ofereça `--overlay`, namespaces de usuário sem privilégios funcionando e um kernel e sistemas de arquivos capazes de montar o overlay. Windows e macOS permitem delegação somente para leitura; o `agy` continua disponível para escrita nesses sistemas e quando a contenção no Linux não está disponível.
+
+O bridge usa uma configuração privada com regras fixas para ferramentas de arquivo, sem servidores MCP ou plugins do projeto ou da configuração global. As conexões de conta armazenadas pelo próprio OpenCode podem ser reutilizadas. Um provedor definido apenas na configuração global do OpenCode do usuário não está disponível para escrita delegada. O modelo informado explicitamente, salvo ou herdado de uma retomada precisa constar no catálogo executado sob contenção (`models --standalone`) antes que a tarefa seja aceita (`MODEL_NOT_AVAILABLE` se estiver ausente).
+
+Mantenha o projeto, o estado do bridge e os dados nativos em diretórios separados. O diretório de dados nativo `opencode` e seus arquivos SQLite devem pertencer ao usuário atual, sem permissão de escrita para o grupo ou outros usuários. Os arquivos devem ser regulares, sem aliases nem links adicionais. O bridge monta os dados nativos como camada inferior somente para leitura. A camada superior privada e gravável pode conter o banco de dados, o histórico da sessão e credenciais; tarefas retidas a mantêm até o descarte. Alterações de credenciais feitas pela tarefa não são gravadas de volta no armazenamento nativo.
+
+- `OPENCODE_WRITE_UNCONTAINED`: plataforma sem suporte, Bubblewrap indisponível ou caminhos com sobreposição ou alias inseguros. Use um ambiente Linux compatível ou separe os caminhos afetados, conforme indicado.
+- `OPENCODE_WRITE_RUNTIME_UNAVAILABLE`: não foi possível preparar o overlay privado ou os dados nativos. Verifique os requisitos de montagem e a localização, o proprietário e o tipo dos arquivos do banco de dados. `OPENCODE_NATIVE_DATA_UNSAFE_MODE` indica especificamente permissão de escrita para o grupo ou outros usuários; verifique o proprietário e o grupo antes de aplicar a alteração de permissões sugerida.
+- `OPENCODE_CONFIG_REFUSED`: o bridge não conseguiu verificar se a configuração efetiva exclui servidores MCP e plugins herdados. `OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED` significa que o bridge não conseguiu remover o armazenamento privado do overlay.
+- `OPENCODE_COPY_DAMAGED`: a cópia danificada não pode ser visualizada, integrada, reutilizada ou removida pela política de retenção. Use `black_gravity_discard` para removê-la manualmente. Quando a limpeza dos processos não é confirmada, `PROCESS_CLEANUP_UNVERIFIED` também pode bloquear operações sobre a cópia.
+- `openCodeCredentialCheck` informa `unchanged`, `changed` com as contagens e os rótulos originais de contas disponíveis, ou `unavailable` quando não foi possível verificar a comparação. Os rótulos são limitados e filtrados; uma conexão nova sem conta original não pode ser identificada, e registros legados de contas podem não ter um provedor associado. As conexões afetadas podem exigir um novo login fora da tarefa.
+
 ### Executor de testes Linux Bubblewrap (`linux-bwrap`)
 
-**Verificado no CI (`ubuntu-24.04`) e num servidor Ubuntu 26.04 (kernel 7.0, Bubblewrap 0.11.1, usuário sem root); outras distribuições não foram verificadas.** Quando `BRIDGE_TEST_EXECUTOR` não está definido no Linux, `black_gravity_test` usa `linux-bwrap` apenas se a detecção inicial encontrar o `bwrap` e aprovar o teste de user namespace; caso contrário permanece em `agy` (também selecionável explicitamente com `BRIDGE_TEST_EXECUTOR=agy`).
+Quando `BRIDGE_TEST_EXECUTOR` não está definido no Linux, `black_gravity_test` usa `linux-bwrap` apenas se a detecção inicial encontrar o `bwrap` e aprovar o teste de user namespace; caso contrário permanece em `agy` (também selecionável explicitamente com `BRIDGE_TEST_EXECUTOR=agy`).
 
-Instale o Bubblewrap se `bwrap --version` não o encontrar. Os comandos abaixo exigem root e não foram executados no servidor verificado; outras formas de instalação não foram verificadas. Sem o Bubblewrap, e com `BRIDGE_TEST_EXECUTOR` não definido, `black_gravity_test` permanece em `agy`.
+Use o pacote da distribuição se ele fornecer uma versão funcional do Bubblewrap. Para escrita com OpenCode, use os comandos abaixo somente se a versão instalada oferecer montagens de overlay e o host conseguir realizá-las. Consultar a versão ou `--help` não basta para confirmar o suporte à montagem. Sem Bubblewrap funcionando, `black_gravity_test` permanece em `agy` quando `BRIDGE_TEST_EXECUTOR` não está definido.
 
 ```bash
 sudo apt install bubblewrap    # Debian / Ubuntu
@@ -137,7 +151,7 @@ bwrap --unshare-user --ro-bind / / true && echo ok
 
 Se aparecer `ok`, pule o próximo passo. No servidor Ubuntu 26.04.1 verificado, o pacote `apparmor` traz e carrega um perfil `bwrap` (`/etc/apparmor.d/bwrap-userns-restrict`) que permite user namespaces e confina os processos iniciados pelo `bwrap`. Não adicione o perfil abaixo onde um perfil assim estiver carregado: `apparmor_parser -r` substitui qualquer perfil carregado com o mesmo nome, seja qual for o nome do arquivo.
 
-O perfil abaixo é o que o CI carrega no runner `ubuntu-24.04` do GitHub Actions, onde a conferência falha porque o AppArmor restringe user namespaces sem privilégios (`kernel.apparmor_restrict_unprivileged_userns=1`); ele não foi executado no servidor verificado. O `flags=(unconfined)` dele não confina o `bwrap` nem os processos que ele inicia, ao contrário do perfil do Ubuntu 26.04. Ele concede `userns` apenas para `/usr/bin/bwrap` e exige root; sem root, deixe `BRIDGE_TEST_EXECUTOR` sem definir e `black_gravity_test` permanece em `agy`:
+Onde o AppArmor restringe namespaces de usuário sem privilégios e não há um perfil adequado carregado, um administrador pode conceder `userns` especificamente a `/usr/bin/bwrap`. Este perfil usa `flags=(unconfined)`, portanto não adiciona confinamento do AppArmor ao `bwrap` nem aos seus processos filhos. A política de namespaces de usuário do sistema permanece em vigor:
 
 ```bash
 sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'

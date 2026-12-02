@@ -30,6 +30,7 @@ import { TaskManager } from '../src/task-manager.js';
 import { BridgeError, type TaskRecord } from '../src/types.js';
 import { taskTokenUsage } from '../src/usage.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { createReadFixture } from './read-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
@@ -79,6 +80,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
     } catch {
       // Cleanup ignores missing or partially initialized test snapshots.
     }
+    discardFixtureOverlays(stateDir);
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -125,7 +127,11 @@ function assertProcessGone(pid: number): void {
 }
 
 function canUseLinuxBwrap(): boolean {
-  return process.platform === 'linux' && detectBubblewrap().available;
+  const detection = detectBubblewrap();
+  if (!detection.available && process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1') {
+    assert.fail(`BLACK_GRAVITY_REQUIRE_BWRAP=1: Bubblewrap is unavailable (${detection.reason})`);
+  }
+  return detection.available;
 }
 
 async function resolveHostPidInNamespace(rootPid: number, innerPid: number, timeoutMs = 5_000): Promise<number> {
@@ -195,31 +201,31 @@ async function runWaitCli(stateDir: string, taskId: string, extra: readonly stri
 
 test('L1) cancel kills the whole process tree including detached grandchildren', async t => {
   if (process.platform === 'win32') {
-    t.skip('POSIX process-tree test');
+    requireOpenCodeOverlay(t);
     return;
   }
 
   for (const mode of ['none', 'auto'] as const) {
     await t.test(`containment: ${mode}`, async st => {
-      if (mode === 'auto' && !canUseLinuxBwrap()) {
-        st.skip('Linux bubblewrap PID namespace unavailable');
-        return;
-      }
+      if (mode === 'auto' && !requireOpenCodeOverlay(st)) return;
       const ws = createWorkspace(st);
-      const rec = path.join(ws.root, `hang-cancel-${mode}.json`);
+      const contained = mode === 'auto' ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
+      const rec = path.join(contained?.telemetry ?? ws.root, `hang-cancel-${mode}.json`);
       const grandchildFile = `${rec}.grandchild-pid`;
       const cli = new OpenCodeTestCliAdapter(ws.config);
       const adapter = new OpenCodeExecutionAdapter({
         executable: process.execPath,
         prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'hang'],
         containment: mode,
+        bwrapPath: contained?.bwrapPath,
+        env: contained?.env,
       });
       const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
       const queued = await tasks.run({
         prompt: 'Hang until cancelled',
         workingDirectory: ws.repoDir,
-        mode: 'write',
+        mode: contained ? 'write' : 'read-only',
         model: 'opencode-go/mock-flash',
       });
 
@@ -257,33 +263,33 @@ test('L1) cancel kills the whole process tree including detached grandchildren',
 
 test('L2) timeout kills the whole process tree and persists cleanup', async t => {
   if (process.platform === 'win32') {
-    t.skip('POSIX process-tree test');
+    requireOpenCodeOverlay(t);
     return;
   }
 
   for (const mode of ['none', 'auto'] as const) {
     await t.test(`containment: ${mode}`, async st => {
-      if (mode === 'auto' && !canUseLinuxBwrap()) {
-        st.skip('Linux bubblewrap PID namespace unavailable');
-        return;
-      }
+      if (mode === 'auto' && !requireOpenCodeOverlay(st)) return;
       const ws = createWorkspace(st);
-      const rec = path.join(ws.root, `hang-timeout-${mode}.json`);
+      const contained = mode === 'auto' ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
+      const rec = path.join(contained?.telemetry ?? ws.root, `hang-timeout-${mode}.json`);
       const grandchildFile = `${rec}.grandchild-pid`;
       const cli = new OpenCodeTestCliAdapter(ws.config);
       const adapter = new OpenCodeExecutionAdapter({
         executable: process.execPath,
         prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'hang'],
         containment: mode,
+        bwrapPath: contained?.bwrapPath,
+        env: contained?.env,
       });
       const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
 
       const queued = await tasks.run({
         prompt: 'Hang until timeout',
         workingDirectory: ws.repoDir,
-        mode: 'write',
+        mode: contained ? 'write' : 'read-only',
         model: 'opencode-go/mock-flash',
-        timeoutSeconds: 2,
+        timeoutSeconds: contained ? 6 : 2,
       });
 
       const grandchildInnerPid = await waitForFilePid(grandchildFile);
@@ -383,12 +389,17 @@ test('L4) unknown effects, unverified cleanup, and restart recovery block unsafe
   const ws = createWorkspace(t);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
-  if (process.platform !== 'win32') {
-    const rec = path.join(ws.root, 'tool-running.json');
-    const spawnLog = path.join(ws.root, 'tool-running-spawn.jsonl');
+  const detection = detectBubblewrap();
+  await t.test('contained OpenCode write lifecycle', async st => {
+    if (!requireOpenCodeOverlay(st, detection)) return;
+    const { bwrapPath, telemetry, env } = openCodeBwrapFixture(ws.root, detection);
+    const rec = path.join(telemetry, 'tool-running.json');
+    const spawnLog = path.join(telemetry, 'tool-running-spawn.jsonl');
     const hangAdapter = new OpenCodeExecutionAdapter({
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--spawn-log', spawnLog, '--record', rec, '--scenario', 'tool-running-hang'],
+      bwrapPath,
+      env,
     });
     const hangTasks = ws.track(new TaskManager(cli, ws.config, hangAdapter));
     const queued = await hangTasks.run({
@@ -397,9 +408,9 @@ test('L4) unknown effects, unverified cleanup, and restart recovery block unsafe
       mode: 'write',
       model: 'opencode-go/mock-flash',
     });
-    while (!existsSync(rec) || hangTasks.status(queued.taskId).pid === undefined) {
-      await delay(25);
-    }
+    const waitUntilRunning = Date.now() + 10_000;
+    while (!existsSync(rec) && Date.now() < waitUntilRunning) await delay(25);
+    assert.ok(existsSync(rec), JSON.stringify(hangTasks.status(queued.taskId).error));
     await delay(250);
     await hangTasks.cancel(queued.taskId);
     const cancelled = await waitForTask(hangTasks, queued.taskId);
@@ -418,34 +429,38 @@ test('L4) unknown effects, unverified cleanup, and restart recovery block unsafe
     await hangTasks.shutdown();
 
     for (const mode of ['none', 'auto'] as const) {
-      await t.test(`write-hang (containment: ${mode})`, async st => {
-        if (mode === 'auto' && !canUseLinuxBwrap()) {
-          st.skip('Linux bubblewrap PID namespace unavailable');
-          return;
-        }
-        const hangRec = path.join(ws.root, `write-hang-${mode}.json`);
+      await st.test(`write-hang (containment: ${mode})`, async () => {
+        const hangRec = path.join(telemetry, `write-hang-${mode}.json`);
         const hangGrandchildFile = `${hangRec}.grandchild-pid`;
-        const hangSpawnLog = path.join(ws.root, `write-hang-spawn-${mode}.jsonl`);
+        const hangSpawnLog = path.join(telemetry, `write-hang-spawn-${mode}.jsonl`);
         const writeHangAdapter = new OpenCodeExecutionAdapter({
           executable: process.execPath,
           prefixArgs: [MOCK_OPENCODE, '--spawn-log', hangSpawnLog, '--record', hangRec, '--scenario', 'hang'],
           containment: mode,
+          bwrapPath,
+          env,
         });
         const writeHangTasks = ws.track(new TaskManager(cli, ws.config, writeHangAdapter));
         const writeHangQueued = await writeHangTasks.run({
           prompt: 'Hang mid-step in write mode',
           workingDirectory: ws.repoDir,
           mode: 'write',
-          model: 'opencode-go/mock-flash',
+          ...(mode === 'auto' ? { model: 'opencode-go/mock-flash' } : {}),
         });
+        if (mode === 'none') {
+          const refused = await waitForTask(writeHangTasks, writeHangQueued.taskId);
+          assert.equal(refused.error?.code, 'OPENCODE_WRITE_UNCONTAINED');
+          assert.equal(existsSync(hangSpawnLog), false);
+          assert.equal(existsSync(hangGrandchildFile), false);
+          await writeHangTasks.shutdown();
+          return;
+        }
         const writeHangGrandchildInnerPid = await waitForFilePid(hangGrandchildFile);
         while (writeHangTasks.status(writeHangQueued.taskId).pid === undefined) {
           await delay(25);
         }
         const writeHangRunningPid = writeHangTasks.status(writeHangQueued.taskId).pid!;
-        const writeHangGrandchildHostPid = mode === 'auto'
-          ? await resolveHostPidInNamespace(writeHangRunningPid, writeHangGrandchildInnerPid)
-          : writeHangGrandchildInnerPid;
+        const writeHangGrandchildHostPid = await resolveHostPidInNamespace(writeHangRunningPid, writeHangGrandchildInnerPid);
         const persistedRunning = new StateStore(ws.stateDir).load().find(item => item.record.taskId === writeHangQueued.taskId);
         assert.ok(persistedRunning);
         assert.equal(persistedRunning.record.status, 'running');
@@ -460,14 +475,14 @@ test('L4) unknown effects, unverified cleanup, and restart recovery block unsafe
           containment?: string;
           unknownEffects?: Array<{ tool: string; status: string }>;
         } | undefined;
-        assert.equal(writeHangRaw?.containment, mode === 'auto' ? 'pid-namespace' : 'process-tree');
+        assert.equal(writeHangRaw?.containment, 'pid-namespace');
         assert.deepEqual(writeHangRaw?.unknownEffects, [{ tool: 'unknown', status: 'interrupted' }]);
         assert.match(writeHangCancelled.error?.message ?? '', /effects unknown for: unknown\(interrupted\); inspect the copy before reuse/);
         assert.equal(readSpawnLog(hangSpawnLog).filter(entry => entry.argv[0] === 'run').length, 1);
         await writeHangTasks.shutdown();
       });
     }
-  }
+  });
 
   const fixture = createReadFixture(ws.repoDir);
   const throwListAdapter = new OpenCodeExecutionAdapter({
@@ -631,7 +646,7 @@ test('L5) resume without a PID namespace is refused before any process and leave
 
   const first = await runCompletedReadTask(tasks);
   const spawnLogBeforeResume = readSpawnLog(spawnLog);
-  assert.equal(spawnLogBeforeResume.length, 1);
+  assert.deepEqual(spawnLogBeforeResume.map(entry => entry.argv[0]), ['--version', 'debug', 'run']);
 
   const resumedQueued = await tasks.resume(
     { workingDirectory: ws.repoDir, prompt: fixture.prompt },
@@ -1326,7 +1341,7 @@ test('L9) containment stops and reconciles when onProcessStarted throws and conf
         prompt: 'Hang while hook throws',
         workingDirectory: ws.repoDir,
         role: 'implementer',
-        mode: 'write',
+        mode: 'read-only',
       },
       {
         onProcessStarted: pid => {
@@ -2340,10 +2355,12 @@ test('L22) a marker written by another bridge instance under the copy lock block
   aInternal.withProject = async (project: unknown, operation: () => Promise<unknown>, options?: unknown) => {
     if (!bDone) {
       bDone = true;
-      const secondQueued = await B.resume(
-        { workingDirectory: ws.repoDir, prompt: 'Resume with unverified cleanup' },
-        first.taskId,
-      );
+      const resume = { workingDirectory: ws.repoDir, prompt: 'Resume with unverified cleanup' };
+      await assert.rejects(() => B.resume(resume, first.taskId), { code: 'TASK_OWNED_BY_OTHER_SERVER' });
+      // Let B take over only after the original owner closes. A's in-flight
+      // integration must still reread the marker under the copy lock.
+      await A.shutdown();
+      const secondQueued = await B.resume(resume, first.taskId);
       const second = await waitForTask(B, secondQueued.taskId);
       secondTaskId = second.taskId;
       assert.equal(second.status, 'completed');

@@ -81,6 +81,7 @@ export type CompactTask = Pick<TaskRecord, 'taskId' | 'workingDirectory' | 'stat
   agentPolicyReceipt?: TaskRecord['agentPolicyReceipt'];
   deniedReads?: TaskRecord['deniedReads'];
   toolErrors?: TaskRecord['toolErrors'];
+  openCodeCredentialCheck?: TaskRecord['openCodeCredentialCheck'];
 };
 
 export function compactTask(task: TaskRecord): CompactTask {
@@ -95,6 +96,7 @@ export function compactTask(task: TaskRecord): CompactTask {
     ...(task.agentPolicy ? { agentPolicy: task.agentPolicy, agentPolicyReceipt: task.agentPolicyReceipt } : {}),
     ...(task.deniedReads ? { deniedReads: task.deniedReads } : {}),
     ...(task.toolErrors ? { toolErrors: task.toolErrors } : {}),
+    ...(task.openCodeCredentialCheck ? { openCodeCredentialCheck: task.openCodeCredentialCheck } : {}),
     ...(craftLoad ? { craftLoad } : {}),
     ...(task.providedSkills?.length ? { providedSkillSummaries: task.providedSkills.map(skill => ({ name: skill.name, sha256: skill.sha256, fileCount: skill.files.length })) } : {}),
     ...(task.continuationTaskId ? { continuationTaskId: task.continuationTaskId } : {}),

@@ -25,6 +25,7 @@ import { StateStore } from '../src/state-store.js';
 import { TaskManager, type ExecutorRegistration } from '../src/task-manager.js';
 import { type RunOptions } from '../src/types.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -168,7 +169,10 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 30_000): Promise<
   }
 }
 
-function mockOpenCodeAdapter(options: { scenario: string; recordFile?: string; spawnLog?: string }): OpenCodeExecutionAdapter {
+function mockOpenCodeAdapter(
+  options: { scenario: string; recordFile?: string; spawnLog?: string },
+  containment?: ReturnType<typeof openCodeBwrapFixture>,
+): OpenCodeExecutionAdapter {
   return new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [
@@ -178,6 +182,7 @@ function mockOpenCodeAdapter(options: { scenario: string; recordFile?: string; s
       '--scenario',
       options.scenario,
     ],
+    ...containment,
   });
 }
 
@@ -185,6 +190,7 @@ async function withBridge(
   opts: {
     env?: Record<string, string>;
     executors?: ReadonlyArray<ExecutorRegistration>;
+    writeOpenCode?: { scenario: string; recordFile?: string };
     extraRepos?: number;
     linuxBwrapDetection?: BubblewrapDetection;
   },
@@ -217,8 +223,11 @@ async function withBridge(
     ...opts.env,
   });
   const adapter = new MockAgyCliAdapter(config);
+  const write = opts.writeOpenCode;
   const executors = opts.executors ?? [
-    { provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'read' }) },
+    { provider: 'opencode', adapter: write
+      ? mockOpenCodeAdapter(write, openCodeBwrapFixture(root, detectBubblewrap(), write.recordFile && path.dirname(write.recordFile)))
+      : mockOpenCodeAdapter({ scenario: 'read' }) },
   ];
   const tasks = new TaskManager(adapter, config, undefined, {
     executors,
@@ -242,6 +251,7 @@ async function withBridge(
     }
     assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));
     assert.ok(path.basename(root).startsWith('black-gravity-exec-dispatch-'));
+    discardFixtureOverlays(stateDir);
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
@@ -274,9 +284,10 @@ test('M1) tools/list exposes agy and opencode providers with unchanged black_gra
   });
 });
 
-test('M2) dispatch provider opencode write -> wait -> preview -> verify -> integrate -> status/result/discard', async () => {
+test('M2) dispatch provider opencode write -> wait -> preview -> verify -> integrate -> status/result/discard', async t => {
+  if (!requireOpenCodeOverlay(t)) return;
   await withBridge({
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'write-inside' }) }],
+    writeOpenCode: { scenario: 'write-inside' },
   }, async ({ repoDir, tasks, client }) => {
     const dispatchRes = await client.callTool({
       name: 'black_gravity_dispatch',
@@ -613,12 +624,13 @@ test('M7) black_gravity_capabilities reports executors with their declared capab
   });
 });
 
-test('M8) handoff agy -> opencode carries copy files and handoff block without session reuse', async () => {
+test('M8) handoff agy -> opencode carries copy files and handoff block without session reuse', async t => {
+  if (!requireOpenCodeOverlay(t)) return;
   const root = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-exec-m8-'));
   const recFile = path.join(root, 'handoff-opencode.json');
   try {
     await withBridge({
-      executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'read', recordFile: recFile }) }],
+      writeOpenCode: { scenario: 'read', recordFile: recFile },
     }, async ({ repoDir, tasks, client }) => {
       const agyRes = await client.callTool({
         name: 'black_gravity_dispatch',
@@ -664,9 +676,10 @@ test('M8) handoff agy -> opencode carries copy files and handoff block without s
   }
 });
 
-test('M9) handoff opencode -> agy carries copy files and taskPrompt handoff without session reuse', async () => {
+test('M9) handoff opencode -> agy carries copy files and taskPrompt handoff without session reuse', async t => {
+  if (!requireOpenCodeOverlay(t)) return;
   await withBridge({
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'write-inside' }) }],
+    writeOpenCode: { scenario: 'write-inside' },
   }, async ({ repoDir, adapter, tasks, client }) => {
     const ocRes = await client.callTool({
       name: 'black_gravity_dispatch',
@@ -968,10 +981,10 @@ function requireLinuxBwrap(t: TestContext): boolean {
 }
 
 test('M15) local linux-bwrap test task on an opencode write task runs with opencode executor identity', async t => {
-  if (!requireLinuxBwrap(t)) return;
+  if (!requireOpenCodeOverlay(t)) return;
   await withBridge({
     env: { BRIDGE_TEST_EXECUTOR: 'linux-bwrap', DEFAULT_TIMEOUT_SECONDS: '30' },
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'write-succeeded' }) }],
+    writeOpenCode: { scenario: 'write-succeeded' },
     linuxBwrapDetection: hostDetection,
   }, async ({ repoDir, tasks }) => {
     const written = await tasks.run({

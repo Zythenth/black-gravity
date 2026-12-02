@@ -174,6 +174,10 @@ function normalized(dir: string): Map<string, Snapshot> {
   const result = new Map<string, Snapshot>();
   for (const [taskId, buffer] of read(dir)) {
     const parsed = JSON.parse(buffer.toString('utf8')) as Snapshot;
+    if (parsed.ownerId !== undefined) {
+      assert.match(String(parsed.ownerId), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      parsed.ownerId = '<manager instance>';
+    }
     if (parsed.record && typeof parsed.record === 'object') {
       delete parsed.record.completedAt;
       const messages = parsed.record.messages;

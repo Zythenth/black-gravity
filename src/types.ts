@@ -17,8 +17,11 @@ import type { ArtifactReference } from './artifacts.js';
 import type { AgentPolicySelection, ResolvedAgentPolicy } from './agent-policy.js';
 import type { ExecutionIdentity, ProcessContainment } from './execution-contract.js';
 import type { AgyProjectBinding } from './agy-projects.js';
+import type { OpenCodeCredentialCheck } from './opencode-write-credentials.js';
 
 export type { ArtifactReference } from './artifacts.js';
+
+export const OPENCODE_WRITE_DATA_DIRECTORY = 'opencode-data';
 
 export type TaskStatus = 'queued' | 'starting' | 'running' | 'streaming' | 'completed' | 'failed' | 'cancelled' | 'timeout';
 
@@ -68,6 +71,7 @@ export interface TaskRecord {
   error?: { code: string; message: string };
   usage?: unknown;
   result?: unknown;
+  openCodeCredentialCheck?: OpenCodeCredentialCheck;
   copyDirectory?: string;
   includedFiles?: string[];
   integratedAt?: string;

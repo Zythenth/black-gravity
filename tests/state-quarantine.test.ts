@@ -30,6 +30,9 @@ async function until(tasks: TaskManager, taskId: string, predicate: (record: Tas
 interface SnapshotFile {
   version: number;
   ownerPid: number;
+  ownerId?: string;
+  ownerStart?: string;
+  ownerPidNamespace?: string;
   record: {
     taskId: string;
     workingDirectory: string;
@@ -499,6 +502,9 @@ test('record-only discard refuses live ownerPid with TASK_OWNED_BY_OTHER_SERVER 
     const liveFile = path.join(fixture.stateDirectory, `${liveOwnerTask.taskId}.json`);
     const liveSnapshot = JSON.parse(await readFile(liveFile, 'utf8')) as SnapshotFile;
     liveSnapshot.ownerPid = child.pid!;
+    delete liveSnapshot.ownerId;
+    delete liveSnapshot.ownerStart;
+    delete liveSnapshot.ownerPidNamespace;
     liveSnapshot.project!.copyDirectory = decoyCopy;
     const liveBytes = JSON.stringify(liveSnapshot);
     await writeFile(liveFile, liveBytes);
@@ -515,6 +521,12 @@ test('record-only discard refuses live ownerPid with TASK_OWNED_BY_OTHER_SERVER 
 
     await assert.rejects(recovered.discard(liveOwnerTask.taskId), { code: 'TASK_OWNED_BY_OTHER_SERVER' });
     assert.equal(await readFile(liveFile, 'utf8'), liveBytes);
+
+    liveSnapshot.record.status = 'running';
+    const liveRunningBytes = JSON.stringify(liveSnapshot);
+    await writeFile(liveFile, liveRunningBytes);
+    await assert.rejects(recovered.discard(liveOwnerTask.taskId), { code: 'TASK_OWNED_BY_OTHER_SERVER' });
+    assert.equal(await readFile(liveFile, 'utf8'), liveRunningBytes);
 
     await assert.rejects(recovered.discard(runningTask.taskId), { code: 'TASK_NOT_READY' });
     assert.equal(await readFile(runningFile, 'utf8'), runningBytes);
@@ -925,6 +937,9 @@ test('record-only discard closes pending inbox entries and dispatching claim and
     const dispatchingId = randomUUID();
     const now = new Date().toISOString();
     snapshot.ownerPid = 99999999;
+    delete snapshot.ownerId;
+    delete snapshot.ownerStart;
+    delete snapshot.ownerPidNamespace;
     snapshot.project!.copyDirectory = decoyCopy;
     snapshot.record.dispatching = { messageId: dispatchingId, ownerId: randomUUID() };
     snapshot.record.inbox = [

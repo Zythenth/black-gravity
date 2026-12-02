@@ -19,6 +19,7 @@ import { TaskManager } from '../src/task-manager.js';
 import type { RunOptions, TaskRecord } from '../src/types.js';
 import type { AcceptanceCriterion } from '../src/verification.js';
 import { waitForTask } from './wait-for-task.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay, supportsOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 
 const cliFixture = fileURLToPath(new URL('../../tests/session-delivery-cli.mjs', import.meta.url));
 const shipped = fileURLToPath(new URL('../../plugin/anti-ai-craft/', import.meta.url));
@@ -47,14 +48,17 @@ async function setup(t: TestContext, { overrideReference, overrideResource, bubb
   overrideReference?: string; overrideResource?: string; bubblewrap?: BubblewrapDetection; agyFlags?: string[]; customRole?: RoleDefinition;
 } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'bg-session-delivery-')));
+  const state = path.join(root, 'state');
   let tasks: TaskManager | undefined;
   t.after(async () => {
     await tasks?.shutdown();
+    discardFixtureOverlays(state);
     await rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
   });
   const source = path.join(root, 'source');
-  const state = path.join(root, 'state');
-  const log = path.join(root, 'turns.jsonl');
+  const writeContainment = bubblewrap ?? detectBubblewrap();
+  const contained = supportsOpenCodeOverlay(writeContainment) ? openCodeBwrapFixture(root, writeContainment) : undefined;
+  const log = path.join(contained?.telemetry ?? root, 'turns.jsonl');
   await mkdir(source);
   execFileSync('git', ['init', '--quiet'], { cwd: source });
   await writeFile(path.join(source, 'source.txt'), 'fixture source\n');
@@ -86,7 +90,7 @@ async function setup(t: TestContext, { overrideReference, overrideResource, bubb
   });
   const agy = new CliAdapter(config, [cliFixture, 'agy', log, ...agyFlags]);
   const opencode = new OpenCodeExecutionAdapter({ executable: process.execPath, prefixArgs: [cliFixture, 'opencode', log],
-    containment: bubblewrap ? 'auto' : 'none', bwrapPath: bubblewrap?.path });
+    containment: contained ? 'auto' : 'none', bwrapPath: contained?.bwrapPath, env: contained?.env });
   const manager = tasks = new TaskManager(agy, config, undefined, {
     executors: [{ provider: 'opencode', adapter: opencode }], linuxBwrapDetection: bubblewrap,
     agyProjectsDirectory: path.join(root, 'agy-projects'),
@@ -131,6 +135,7 @@ function assertDelivery(record: TaskRecord, provider: Provider) {
 for (const provider of ['agy', 'opencode'] as const) {
   for (const role of ['implementer', 'reviewer'] as const) {
     test(`${provider} ${role} receives the contract on stdin and can read pinned inputs`, async t => {
+      if (provider === 'opencode' && role === 'implementer' && !requireOpenCodeOverlay(t)) return;
       const f = await setup(t);
       const extra = provider === 'agy' ? { allowedTools: ['view_file' as const] } : {};
       const done = await f.submit(provider, role, 'Inspect this task independently.', extra);
@@ -428,11 +433,8 @@ test('workflow implementer and reviewer use independent prompts and current node
 });
 
 test('OpenCode resume and local-test repair both deliver the implementer contract', async t => {
-  const bubblewrap = process.platform === 'linux' ? detectBubblewrap() : undefined;
-  if (!bubblewrap?.available) {
-    if (process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1') assert.fail('Linux Bubblewrap was required');
-    return t.skip('Resume and this local test backend both require Linux Bubblewrap');
-  }
+  const bubblewrap = detectBubblewrap();
+  if (!requireOpenCodeOverlay(t, bubblewrap)) return;
   const f = await setup(t, { bubblewrap });
   const original = await f.submit('opencode', 'implementer', 'Original task.');
   assert.equal(original.status, 'completed', JSON.stringify(original.error));

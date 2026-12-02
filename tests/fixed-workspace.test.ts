@@ -918,10 +918,16 @@ test('recovery: interrupted SERVER_RESTARTED task commits first verified archive
   const snapshotPath = path.join(stateDir, `${first.taskId}.json`);
   const snap = JSON.parse(readFileSync(snapshotPath, 'utf8')) as {
     ownerPid: number;
+    ownerId?: string;
+    ownerStart?: string;
+    ownerPidNamespace?: string;
     record: { status: string; completedAt?: string; pid?: number };
     project: { archivedAt?: string; archiveSha256?: string };
   };
   snap.ownerPid = deadPid();
+  delete snap.ownerId;
+  delete snap.ownerStart;
+  delete snap.ownerPidNamespace;
   snap.record.status = 'running';
   delete snap.record.completedAt;
   delete snap.record.pid;
@@ -1003,6 +1009,9 @@ test('recovery: interrupted SERVER_RESTARTED task refuses reuse without touching
   const snapshotPath = path.join(stateDir, `${first.taskId}.json`);
   const origSnap = JSON.parse(readFileSync(snapshotPath, 'utf8')) as {
     ownerPid: number;
+    ownerId?: string;
+    ownerStart?: string;
+    ownerPidNamespace?: string;
     record: { status: string; completedAt?: string; pid?: number };
     project: { archivedAt?: string; archiveSha256?: string; baseline: Array<[string, string]>; executionPolicy?: { receiptPath: string } };
   };
@@ -1012,6 +1021,9 @@ test('recovery: interrupted SERVER_RESTARTED task refuses reuse without touching
   const makeInterrupted = (mutate?: (copy: typeof origSnap) => void) => {
     const copy = structuredClone(origSnap);
     copy.ownerPid = deadPid();
+    delete copy.ownerId;
+    delete copy.ownerStart;
+    delete copy.ownerPidNamespace;
     copy.record.status = 'running';
     delete copy.record.completedAt;
     delete copy.record.pid;

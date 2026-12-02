@@ -2,12 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { printConfig } from './opencode-config-fixture.mjs';
 
 const [provider, log, ...args] = process.argv.slice(2);
 const agy = provider === 'agy';
 const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 if (args.includes('--version')) {
-  console.log(agy ? '1.2.11' : 'opencode v2.4.0');
+  console.log(agy ? '1.2.11' : 'opencode v2.4.3');
 } else if (args.includes('--help')) {
   console.log('--input-format stream-json --output-format stream-json --sandbox --conversation --json-schema --mode accept-edits plan models' +
     (args.includes('no-add-dir') ? '' : ' --add-dir'));
@@ -15,6 +16,8 @@ if (args.includes('--version')) {
   console.log(agy ? 'fixture Fixture' : 'fixture/model');
 } else if (args[0] === 'session') {
   console.log(JSON.stringify([{ id: 'ses_delivery', directory: process.cwd() }]));
+} else if (!agy && args[0] === 'debug' && args[1] === 'config') {
+  printConfig();
 } else {
   appendFileSync(log, JSON.stringify({ launch: true, args }) + '\n');
   let stdin = '';

@@ -130,6 +130,22 @@ test('a previous root alone is copied once, without locks, and is left untouched
   } finally { cleanup(); }
 });
 
+test('legacy state migration leaves the private OpenCode overlay in the old root', () => {
+  const { legacy, target, cleanup } = sandbox();
+  try {
+    const taskId = saveTask(legacy, 'completed', DEAD_PID);
+    const upper = path.join(legacy, 'opencode-data', taskId, 'upper');
+    mkdirSync(upper, { recursive: true });
+    const file = path.join(upper, 'opencode.db');
+    writeFileSync(file, 'fictional SQLite bytes');
+    const before = tree(legacy);
+    assert.equal(migrateLegacyState({ legacy, target, isProcessAlive: dead }).status, 'migrated');
+    assert.equal(existsSync(path.join(target, 'opencode-data')), false);
+    assert.deepEqual(tree(legacy), before);
+    assert.deepEqual(new StateStore(target).load().map(task => task.record.taskId), [taskId]);
+  } finally { cleanup(); }
+});
+
 test('a current root alone needs no migration and no previous root is created', () => {
   const { legacy, target, cleanup } = sandbox();
   try {

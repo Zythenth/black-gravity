@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -217,6 +217,87 @@ export function recordedProcessStart(
   if (!boot) return BOOT_UNAVAILABLE_START;
   const ticks = readProcessStart(pid, platform);
   return ticks !== undefined ? `${boot}:${ticks}` : undefined;
+}
+
+export interface TaskOwner {
+  ownerPid: number;
+  ownerStart?: string;
+  ownerPidNamespace?: string;
+  ownerId?: string;
+}
+
+function linuxPidNamespace(): string | undefined {
+  try {
+    // /proc can be mounted for an ancestor namespace; its numeric PIDs then
+    // cannot be compared with PID values recorded by this bridge.
+    if (readlinkSync('/proc/self') !== String(process.pid)) return undefined;
+    const status = readFileSync('/proc/self/status', 'utf8');
+    if (!new RegExp(`^NSpid:[\\t ]+${process.pid}[\\t ]*$`, 'm').test(status)) return undefined;
+    const namespace = readlinkSync('/proc/self/ns/pid');
+    return /^pid:\[\d+\]$/.test(namespace) ? namespace : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function currentTaskOwner(ownerId: string): TaskOwner {
+  return {
+    ownerPid: process.pid,
+    ownerStart: process.platform === 'linux' ? recordedProcessStart(process.pid) ?? BOOT_UNAVAILABLE_START : undefined,
+    ownerPidNamespace: process.platform === 'linux' ? linuxPidNamespace() : undefined,
+    ownerId,
+  };
+}
+
+export function taskOwnerExitProven(owner: TaskOwner, platform: NodeJS.Platform = process.platform): boolean {
+  const { ownerPid: pid, ownerStart: start, ownerPidNamespace } = owner;
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  if (platform === 'linux') {
+    const identity = start === undefined ? undefined : LINUX_START_RE.exec(start);
+    if (start !== undefined && !identity) return false;
+    if (identity) {
+      const currentBoot = readBootId();
+      if (!currentBoot) return false;
+      if (identity[1] !== currentBoot) return true;
+    }
+    const namespace = linuxPidNamespace();
+    // Linux reserves this inode for the initial PID namespace. Legacy state
+    // has no namespace witness and cannot be recovered from a nested view.
+    if (!namespace || namespace !== (ownerPidNamespace ?? 'pid:[4026531836]')) return false;
+    if (!ownerPidNamespace && (identity || owner.ownerId)) return false;
+    try {
+      const proc = parseLinuxProcStat(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+      return !!identity && !!proc && /^\d+$/.test(proc.start) && identity[2] !== proc.start;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ESRCH') return false;
+      try {
+        const mount = readFileSync('/proc/self/mountinfo', 'utf8').split('\n')
+          .filter(line => line.split(' ')[4] === '/proc');
+        return mount.length === 1 && mount[0]!.includes(' - proc ') &&
+          !/(?:[, ])hidepid=(?!0(?:[, ]|$)|off(?:[, ]|$))/.test(mount[0]!);
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (start !== undefined || ownerPidNamespace !== undefined || pid === process.pid) return false;
+  if (platform === 'win32') {
+    if (pid > 0x7fffffff) return false;
+    // On Windows libuv's signal-zero path queries the process handle without
+    // sending a signal. Access denied is distinct from an absent/exited PID.
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  }
+  if (platform !== 'darwin') return false;
+  const probe = spawnSync('/bin/ps', ['-A', '-o', 'pid='], { encoding: 'utf8', timeout: 3000, maxBuffer: 1048576 });
+  if (probe.error || probe.status !== 0 || probe.stderr?.trim()) return false;
+  const pids = probe.stdout.trim().split(/\s+/);
+  return pids.every(value => /^\d+$/.test(value)) && pids.includes(String(process.pid)) && !pids.includes(String(pid));
 }
 
 export function launchHasIdentity(launch: RecordedLaunch, _platform: NodeJS.Platform = process.platform): boolean {

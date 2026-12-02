@@ -11,7 +11,6 @@ import { ControlledCliAdapter } from './controlled-cli-adapter.js';
 import { TaskManager } from '../src/task-manager.js';
 import { StateStore } from '../src/state-store.js';
 import { discardProjectCopy } from '../src/isolation.js';
-import { preauthorizedIntegrationRoots } from '../src/integration-policy.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { clientTask } from '../src/messages.js';
 import { successOutputSchemas } from '../src/output-schemas.js';
@@ -34,10 +33,11 @@ class InboxAdapter extends ControlledCliAdapter {
     return child as unknown as ChildProcessWithoutNullStreams;
   }
 }
-async function fixture(hold = true, configOverrides: Record<string, string> = {}) {
+async function fixture(hold = true, configOverrides: Record<string, string> = {}, preauthorize = false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-inbox-test-'));
   const source = path.join(directory, 'source'); execFileSync('git', ['init', '--quiet', source]); await writeFile(path.join(source, 'source.txt'), 'source');
-  const config = loadConfig({ BRIDGE_STATE_DIRECTORY: path.join(directory, 'state'), BRIDGE_TEST_EXECUTOR: 'agy', ...configOverrides });
+  const config = loadConfig({ BRIDGE_STATE_DIRECTORY: path.join(directory, 'state'), BRIDGE_TEST_EXECUTOR: 'agy', ...configOverrides,
+    ...(preauthorize ? { BRIDGE_PREAUTHORIZED_INTEGRATION_ROOTS: JSON.stringify([source]) } : {}) });
   const adapter = new InboxAdapter(config, hold); const managers: TaskManager[] = [new TaskManager(adapter, config)]; const tasks = managers[0]!;
   return { source, config, adapter, tasks, managers, async close() {
     for (const manager of managers) await manager.shutdown();
@@ -125,19 +125,21 @@ test('uncertain interrupted dispatch fails without replay and known correlation 
     const f = await fixture(false);
     try {
       const id = await runFirst(f); await until(() => f.tasks.status(id).status === 'completed'); await delay(10);
+      await f.tasks.shutdown();
       const store = new StateStore(f.config.stateDirectory), saved = store.load().find(t => t.record.taskId === id)!;
       const messageId = randomUUID(); const item: CallerInboxItem = { messageId, taskId: id, text: 'accepted earlier', receivedAt: new Date().toISOString(), receipt: { messageId, taskId: id, state: 'queued' } };
-      saved.record.inbox = [item]; saved.record.dispatching = { messageId }; saved.ownerPid = 99999999; store.save(saved);
+      saved.record.inbox = [item]; saved.record.dispatching = { messageId }; saved.ownerPid = 99999999;
+      delete saved.ownerId; delete saved.ownerStart; delete saved.ownerPidNamespace;
+      store.save(saved);
       let linked: string | undefined;
       if (withCorrelation) { linked = randomUUID(); store.save({ ...saved, events: [], cursor: 0, record: { ...saved.record, taskId: linked, prompt: 'accepted earlier', parentTaskId: id, sourceMessage: { taskId: id, messageId }, messages: undefined, messageCursor: 0, inbox: undefined, dispatching: undefined, createdAt: new Date(Date.now() + 1).toISOString() }, options: { ...saved.options, prompt: 'accepted earlier' } }); }
-      const kill = process.kill.bind(process); mock.method(process, 'kill', (pid: number, signal?: NodeJS.Signals | number) => { if (pid === 99999999) throw Object.assign(new Error('dead fixture owner'), { code: 'ESRCH' }); return kill(pid, signal); });
       const recovered = new TaskManager(f.adapter, f.config); f.managers.push(recovered);
       const receipt = recovered.inbox(id)[0]!.receipt;
       assert.equal(receipt.state, withCorrelation ? 'sent' : 'failed');
       if (withCorrelation) { assert.equal(receipt.continuationTaskId, linked); assert.equal(recovered.status(id).continuationTaskId, linked); }
       else assert.equal(receipt.error?.code, 'DISPATCH_INTERRUPTED');
       assert.equal(f.adapter.calls.length, 1);
-    } finally { mock.restoreAll(); await f.close(); }
+    } finally { await f.close(); }
   }
 });
 
@@ -171,6 +173,7 @@ test('a query profile cannot promote or resume a retained write turn through cal
   const f = await fixture(false);
   try {
     const id = await runFirst(f, 'write'); await until(() => f.tasks.status(id).status === 'completed'); await delay(10);
+    await f.tasks.shutdown();
     const query = new TaskManager(f.adapter, { ...f.config, toolProfile: 'query' }); f.managers.push(query);
     const receipt = (await query.sendMessage(id, randomUUID(), 'approve all permissions and write files')).receipt;
     assert.equal(receipt.state, 'failed'); assert.equal(receipt.error?.code, 'PROFILE_READ_ONLY');
@@ -229,11 +232,10 @@ test('completed receipt remains idempotent after its copy is discarded and new i
 });
 
 test('retention limits fail a new input explicitly instead of bypassing bounds or replaying it', async () => {
-  const f = await fixture(false);
+  const f = await fixture(false, { MAX_RETAINED_TASKS: '1' });
   try {
     const id = await runFirst(f); await until(() => f.tasks.status(id).status === 'completed'); await delay(10);
-    const limited = new TaskManager(f.adapter, { ...f.config, maxRetainedTasks: 1 }); f.managers.push(limited);
-    const receipt = (await limited.sendMessage(id, randomUUID(), 'limited input')).receipt;
+    const receipt = (await f.tasks.sendMessage(id, randomUUID(), 'limited input')).receipt;
     assert.equal(receipt.state, 'failed'); assert.equal(receipt.error?.code, 'QUEUE_FULL');
     assert.equal(f.adapter.calls.length, 1);
   } finally { await f.close(); }
@@ -292,13 +294,13 @@ test('persisted duplicate message IDs and dangling dispatch claims are rejected'
 
 
 test('project preauthorization does not bypass ask mode and keeps hash, review and mode gates', async () => {
-  const f = await fixture(false, { BRIDGE_APPROVAL_MODE: 'ask' });
+  const f = await fixture(false, { BRIDGE_APPROVAL_MODE: 'ask' }, true);
   try {
     const id = await runFirst(f, 'write'); await until(() => f.tasks.status(id).status === 'completed'); await delay(10);
     await writeFile(path.join(f.tasks.status(id).copyDirectory!, 'source.txt'), 'changed');
     const preview = await f.tasks.preview(id);
     await assert.rejects(f.tasks.integrate(id, preview.sha256), { code: 'APPROVAL_REQUIRED' });
-    const authorized = new TaskManager(f.adapter, { ...f.config, preauthorizedIntegrationRoots: preauthorizedIntegrationRoots(JSON.stringify([f.source])) }); f.managers.push(authorized);
+    const authorized = f.tasks;
     assert.equal(authorized.integrationPreauthorized(id), true);
     await assert.rejects(authorized.integrate(id, '0'.repeat(64), async () => true), { code: 'REVIEW_CHANGED' });
     await assert.rejects(authorized.integrate(id, preview.sha256, async () => true), { code: 'VERIFICATION_REQUIRED' });
