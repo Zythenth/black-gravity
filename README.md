@@ -188,6 +188,8 @@ In a new Codex conversation, try:
 
 The skill guides model selection, waiting, and review. For a standalone MCP setup, call `black_gravity_health` to check the CLI, tool profile, and approval mode, then call `black_gravity_list_models` before choosing a model. See [task management](documentation/task-management.md) and [review and integration](documentation/review-and-integration.md).
 
+Managed `agy` tasks can create and reuse a project even when the Antigravity app has unrelated records named like `owner/repo`. Those names cannot be selected through `BRIDGE_AGY_PROJECTS`, but the records still count in ID and folder conflict checks. The bridge reads the registry without editing it and never falls back to the default project. See [Antigravity project setup](documentation/configuration-and-security.md#register-an-antigravity-project-for-a-repository).
+
 ## Requirements
 
 - Node.js 24 or newer, with npm. Windows LPAC has [additional runtime requirements](documentation/windows-runtime.md).

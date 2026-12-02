@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import fs, { writeFileSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -28,6 +28,14 @@ import { canonicalWorkspacePaths, copyIdentity } from '../src/workspace-paths.js
 
 const mockPath = fileURLToPath(new URL('../../tests/mock-agy.mjs', import.meta.url));
 const projectName = 'Repository Project';
+const appProject = {
+  id: 'b38da906-b09a-4e6d-bb0f-c2f9d735bc15',
+  name: 'dono/repo_algo',
+  projectResources: {},
+  permissionGrants: { permissionGrants: {}, v2Migrated: true },
+  settings: { artifactReviewMode: 'always' },
+  sidecar: { sidecarId: 'dono/repo_algo' },
+};
 const writePrompt = 'write: fixture';
 const command = { executable: process.execPath, args: ['-e', 'console.log("test passed")'] };
 interface Launch { cwd: string; selectedProject?: string; args: string[] }
@@ -226,6 +234,37 @@ test('automatic project creation serializes same-root launches and reuses the pi
   assert.deepEqual(await readFile(f.projectFile('default-cli-project')), defaultBytes);
 });
 
+test('Windows creates and reuses a project with a two-slash drive URI', { skip: process.platform !== 'win32' }, async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['version=1.5.21', 'write-project-registry=windows-drive-uri']);
+  const created = await f.complete(tasks, (await f.run(tasks)).taskId);
+  const binding = created.agyProject;
+  assert.ok(binding?.automatic);
+  assert.match(binding.folderUri, /^file:\/\/[A-Za-z]:\//);
+  assert.equal(copyIdentity(fileURLToPath(binding.folderUri)), copyIdentity(f.copy()));
+  const file = f.projectFile(binding.id);
+  const original = await readFile(file, 'utf8');
+  assert.equal(JSON.parse(original).projectResources.resources[0].folderUri, binding.folderUri);
+  await tasks.shutdown();
+
+  const restarted = f.manager({}, ['version=1.5.21', 'no-new-project-flag']).tasks;
+  const reused = await f.complete(restarted, (await f.run(restarted)).taskId);
+  assert.deepEqual(reused.agyProject, binding);
+  assert.equal(await readFile(file, 'utf8'), original);
+
+  const canonicalUri = new URL(binding.folderUri).href;
+  assert.match(canonicalUri, /^file:\/\/\//);
+  await f.register({ ...f.metadata(binding.id, binding.name), projectResources: { resources: [{ folderUri: canonicalUri }] } });
+  await assert.rejects(f.run(restarted), { code: 'AGY_PROJECT_REPLACED' });
+  const [create, reuse, ...unexpected] = await f.spawns();
+  assert.deepEqual(unexpected, []);
+  assert.ok(create && reuse);
+  assert.ok(create.args.includes('--new-project'));
+  assert.ok(!create.args.includes('--project'));
+  assert.equal(create.selectedProject, binding.name);
+  assertLaunch(reuse, f.copy(), binding.name);
+});
+
 test('automatic project admission refuses known registry conflicts and unsupported creation before launch', async t => {
   const f = await fixture(t);
   const target = path.basename(f.copy());
@@ -242,7 +281,8 @@ test('automatic project admission refuses known registry conflicts and unsupport
   await rm(f.projectFile('folder-one'));
   await rm(f.projectFile('folder-two'));
   await writeFile(f.projectFile('unknown'), JSON.stringify({ id: 'unknown', name: 'Other Project', resourcesV2: [] }));
-  await assert.rejects(f.run(f.manager({}).tasks), (error: BridgeError) => code(error) && error.message.includes('registry format'));
+  await assert.rejects(f.run(f.manager({}).tasks), (error: BridgeError) =>
+    code(error) && error.message.includes('unrecognized-project-resources (unknown.json)'));
   assert.deepEqual(await f.spawns(), []);
 });
 
@@ -272,6 +312,91 @@ test('registry discovery permits unrelated Git and empty resources during automa
   assert.ok(!create.args.includes('--project'));
   assertLaunch(reuse!, f.copy(), first.agyProject.name);
   assert.deepEqual(await Promise.all(['unrelated-git', 'unrelated-empty'].map(id => readFile(f.projectFile(id)))), unrelated);
+});
+
+test('automatic creation and reuse leave an unrelated Antigravity app record unchanged', async t => {
+  const f = await fixture(t);
+  const appFile = f.projectFile(appProject.id);
+  await writeFile(appFile, JSON.stringify(appProject));
+  const original = await readFile(appFile);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const created = await f.complete(tasks, (await f.run(tasks)).taskId);
+  const name = path.basename(f.copy());
+  assert.ok(created.agyProject?.automatic);
+  assert.equal(created.agyProject.name, name);
+  assert.notEqual(created.agyProject.id, appProject.id);
+  assert.deepEqual(await readFile(appFile), original);
+  await tasks.shutdown();
+
+  const restarted = f.manager({}, ['no-new-project-flag']).tasks;
+  const reused = await f.complete(restarted, (await f.run(restarted)).taskId);
+  assert.deepEqual(reused.agyProject, created.agyProject);
+  const launches = await f.spawns();
+  assert.equal(launches.length, 2);
+  assert.ok(launches[0]!.args.includes('--new-project'));
+  assert.ok(!launches[0]!.args.includes('--project'));
+  assert.equal(launches[0]!.selectedProject, name);
+  assert.equal(copyIdentity(launches[0]!.cwd), copyIdentity(f.copy()));
+  assertLaunch(launches[1]!, f.copy(), name);
+  assert.deepEqual(await readFile(appFile), original);
+});
+
+test('invalid registry names cannot satisfy an explicit project selector', async t => {
+  const f = await fixture(t);
+  await f.register(f.metadata('default-cli-project', 'default-cli-project', f.root));
+  await writeFile(f.projectFile(appProject.id), JSON.stringify(appProject));
+  await assert.rejects(f.run(f.manager({ [f.root]: appProject.name }).tasks), { code: 'INVALID_CONFIGURATION' });
+  const { tasks } = f.manager();
+  for (const name of [appProject.name, 'dono\\repo_algo', `${projectName}\n`, 'Repository\u0085Project', 42]) {
+    await writeFile(f.projectFile(appProject.id), JSON.stringify({ ...appProject, name }));
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_MISSING' });
+  }
+  assert.deepEqual(await f.spawns(), []);
+  await f.register();
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  const launches = await f.spawns();
+  assert.equal(launches.length, 1);
+  assertLaunch(launches[0]!, f.copy());
+});
+
+test('automatic admission refuses conflicts from ineligible project IDs and folders', async t => {
+  const f = await fixture(t);
+  const workspace = path.dirname(f.copy());
+  const alias = path.join(f.dir, 'workspace-alias');
+  await mkdir(workspace, { recursive: true });
+  await symlink(workspace, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const id = path.basename(f.copy()).toUpperCase();
+  for (const record of [
+    { ...appProject, id },
+    { ...appProject, projectResources: f.metadata().projectResources },
+    { ...appProject, projectResources: gitProjectResources(pathToFileURL(path.join(alias, 'copy')).href) },
+  ]) {
+    await writeFile(f.projectFile(record.id), JSON.stringify(record));
+    await assert.rejects(f.run(tasks), (error: BridgeError) =>
+      error.code === 'AGY_PROJECT_REQUIRED' && /conflicts/.test(error.message) && /\/projects/.test(error.message));
+    await rm(f.projectFile(record.id));
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('a pinned project refuses ineligible folder and ID conflicts and an invalid pinned name', async t => {
+  const f = await fixture(t);
+  await f.register();
+  const { tasks } = f.manager();
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  await f.register(f.metadata(appProject.id, appProject.name));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await rm(f.projectFile(appProject.id));
+  const collidingId = projectName.toUpperCase();
+  await f.register(f.metadata(collidingId, appProject.name, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS' });
+  await rm(f.projectFile(collidingId));
+  await f.register(f.metadata('registered-id', appProject.name));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED' });
+  const launches = await f.spawns();
+  assert.equal(launches.length, 1);
+  assertLaunch(launches[0]!, f.copy());
 });
 
 test('registry discovery counts Git resources targeting the named, legacy, or aliased fixed folder', async t => {
@@ -306,7 +431,8 @@ test('registry discovery refuses missing, malformed, and unknown project resourc
   ]) {
     await writeFile(f.projectFile('unverified'), JSON.stringify({ id: 'unverified', name: 'Unverified', projectResources }));
     await assert.rejects(f.run(tasks), (error: BridgeError) =>
-      error.code === 'AGY_PROJECT_REQUIRED' && /registry format/.test(error.message) && /\/projects/.test(error.message));
+      error.code === 'AGY_PROJECT_REQUIRED' && error.message.includes('unrecognized-project-resources (unverified.json)') &&
+      /\/projects/.test(error.message));
   }
   assert.deepEqual(await f.spawns(), []);
 });
@@ -595,6 +721,44 @@ test('validates the entire target JSON, including settings, folder list and loca
   }
   await f.register(f.metadata(undefined, undefined, f.root));
   await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_UNVERIFIED' });
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('managed project selection rejects unsafe drive and host URI spellings', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  for (const folderUri of [
+    'file://servidor/compartilhamento',
+    'file://localhost/',
+    'file://user:pass@C:/fixture',
+    'file://C|/fixture',
+    'file://%43:/fixture',
+    'file://C:fixture',
+    'file://C:/fixture?',
+    'file://C:/fixture#',
+    'file://C:/fixture\\folder',
+    'file://C:/some folder',
+    'file://C:/some\u0001folder',
+    'file://C:/%folder',
+    'file://C:/%00folder',
+    'file://C:/%2f%2fservidor/compartilhamento',
+    'file://C:/%5c%5cservidor/compartilhamento',
+    'file:////servidor/compartilhamento',
+    ...(process.platform === 'win32' ? [] : ['file://C:/fixture']),
+  ]) {
+    await f.register({ ...f.metadata(), projectResources: { resources: [{ folderUri }] } });
+    await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_SETTINGS_UNSUPPORTED', message: /invalid-project-folder-uri/ });
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('managed project selection rejects a UNC-like path exposed by URL normalization', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  // On POSIX, the normalized leading double slash can otherwise resolve to the fixed copy.
+  const folderUri = `file:///./${pathToFileURL(f.copy()).pathname}`;
+  await f.register({ ...f.metadata(), projectResources: { resources: [{ folderUri }] } });
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_SETTINGS_UNSUPPORTED', message: /invalid-project-folder-uri/ });
   assert.deepEqual(await f.spawns(), []);
 });
 
@@ -915,10 +1079,14 @@ test('registry rejects unsafe metadata, invalid identities and linked configurat
   const f = await fixture(t);
   const verify = () => inspectAgyProjectsRegistry(f.registry);
   const file = f.projectFile();
-  for (const value of ['', '{bad json', '[]', '{"id":"x","name":"A"}', '{"id":"registered-id","name":""}', ' '.repeat(1024 * 1024 + 1)]) {
+  for (const value of ['', '{bad json', '[]', '{"id":"x","name":"A"}', ' '.repeat(1024 * 1024 + 1)]) {
     await writeFile(file, value);
     assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
   }
+  await writeFile(file, '{"id":"registered-id","name":""}');
+  const [ineligible] = verify();
+  assert.equal(ineligible?.id, 'registered-id');
+  assert.equal(ineligible?.name, undefined);
   await rm(file);
   await mkdir(file);
   assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
@@ -947,6 +1115,250 @@ test('registry rejects unsafe metadata, invalid identities and linked configurat
   await rename(gemini, movedGemini);
   await symlink(movedGemini, gemini, process.platform === 'win32' ? 'junction' : 'dir');
   assert.throws(verify, { code: 'AGY_PROJECT_UNVERIFIED' });
+});
+
+test('automatic admission reports safe registry rules and basenames without launching', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const privateValue = 'fixture-private-payload';
+  for (const [basename, contents, diagnostic] of [
+    ['broken.json', `{"id":"broken","name":"${privateValue}"`, 'invalid-json (broken.json)'],
+    [`${appProject.id}.json`, JSON.stringify(appProject).replace('"artifactReviewMode":"always"',
+      `"artifactReviewMode":"always","artifactReviewMode":"${privateValue}"`), `duplicate-json-key (${appProject.id}.json)`],
+    ['mismatch.json', JSON.stringify(appProject), 'filename-id-mismatch (mismatch.json)'],
+    ['bad-id.json', JSON.stringify({ ...appProject, id: '/' + privateValue }), 'invalid-project-id (bad-id.json)'],
+    [`${appProject.id}.json`, JSON.stringify({ ...appProject, projectResources: { unknown: privateValue } }),
+      `unrecognized-project-resources (${appProject.id}.json)`],
+    ['strange.pending', privateValue, 'unexpected-registry-entry (strange.pending)'],
+    ['unsafe@basename.json', `{"name":"${privateValue}"`, 'invalid-json'],
+  ] as const) {
+    const file = path.join(f.registry, basename);
+    await writeFile(file, contents);
+    await assert.rejects(f.run(tasks), (error: BridgeError) => {
+      assert.equal(error.code, 'AGY_PROJECT_REQUIRED');
+      assert.ok(error.message.startsWith(`Antigravity project registry refused: ${diagnostic}.`), error.message);
+      assert.match(error.message, /\/projects.*BRIDGE_AGY_PROJECTS/);
+      assert.ok(!error.message.includes(f.registry));
+      assert.ok(!error.message.includes(privateValue));
+      return true;
+    });
+    await rm(file);
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('registry refuses case-insensitive duplicate IDs even for ineligible names', async t => {
+  const f = await fixture(t);
+  const first = 'record-id.json';
+  const second = 'RECORD-ID.json';
+  const backingFile = f.projectFile('second-record');
+  const projectedFile = path.join(f.registry, second);
+  await writeFile(path.join(f.registry, first), JSON.stringify({ ...appProject, id: 'record-id' }));
+  await writeFile(backingFile, JSON.stringify({ ...appProject, id: 'RECORD-ID' }));
+
+  // Present distinct directory entries even on volumes that cannot store both spellings.
+  const { readdirSync, lstatSync, openSync } = fs;
+  t.mock.method(fs, 'readdirSync', ((directory: string) =>
+    directory === f.registry ? [first, second] : readdirSync(directory)) as typeof readdirSync);
+  t.mock.method(fs, 'lstatSync', ((file: string) =>
+    lstatSync(file === projectedFile ? backingFile : file)) as typeof lstatSync);
+  t.mock.method(fs, 'openSync', (...args: Parameters<typeof openSync>) => {
+    const [file, ...options] = args;
+    return openSync(file === projectedFile ? backingFile : file, ...options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => inspectAgyProjectsRegistry(f.registry, true), {
+      code: 'AGY_PROJECT_UNVERIFIED',
+      message: `Antigravity project registry refused: duplicate-project-id (${second}).`,
+    });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test('registry reports an unreadable file without exposing filesystem diagnostics', async t => {
+  const f = await fixture(t);
+  const file = f.projectFile();
+  await f.register();
+  const { openSync } = fs;
+  const open = t.mock.method(fs, 'openSync', (...args: Parameters<typeof openSync>) => {
+    if (args[0] === file) throw Object.assign(new Error(`Fixture access denied: ${file}`), { code: 'EACCES' });
+    return openSync(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => inspectAgyProjectsRegistry(f.registry), {
+      code: 'AGY_PROJECT_UNVERIFIED',
+      message: 'Antigravity project registry refused: unreadable-file (registered-id.json).',
+    });
+  } finally {
+    open.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('automatic conflict diagnostics distinguish the predicted name, ID and both copy folders', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager({}, ['write-project-registry=valid']);
+  const target = path.basename(f.copy()).toUpperCase();
+  const legacy = path.join(path.dirname(f.copy()), 'copy');
+  for (const [record, diagnostic] of [
+    [f.metadata('name-owner', target, f.root), 'project-name-conflict (name-owner.json)'],
+    [f.metadata(target, appProject.name, f.root), `project-id-conflict (${target}.json)`],
+    [f.metadata('copy-owner', appProject.name), 'fixed-copy-conflict (copy-owner.json)'],
+    [f.metadata('legacy-owner', appProject.name, legacy), 'legacy-copy-conflict (legacy-owner.json)'],
+    [f.metadata('unsafe@owner', appProject.name), 'fixed-copy-conflict'],
+  ] as const) {
+    await f.register(record);
+    await assert.rejects(f.run(tasks), (error: BridgeError) => {
+      assert.equal(error.code, 'AGY_PROJECT_REQUIRED');
+      assert.ok(error.message.includes(`Antigravity project registry refused: ${diagnostic}.`));
+      assert.ok(error.message.includes('/projects') && error.message.includes(f.copy()) && error.message.includes(f.root));
+      assert.ok(!error.message.includes(f.registry) && !error.message.includes(appProject.name));
+      assert.ok(!error.message.includes('unsafe@owner'));
+      return true;
+    });
+    await rm(f.projectFile(record.id));
+  }
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('selected project diagnostics identify the competing or changed registry file', async t => {
+  const f = await fixture(t);
+  const { tasks } = f.manager();
+  await f.register();
+  await f.register(f.metadata('alternate-name', projectName.toUpperCase(), f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS', message: /project-name-conflict \(alternate-name\.json\)/ });
+  await rm(f.projectFile('alternate-name'));
+  assert.deepEqual(await f.spawns(), []);
+  await f.complete(tasks, (await f.run(tasks)).taskId);
+  await f.register(f.metadata(projectName.toUpperCase(), appProject.name, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS', message: /project-id-conflict \(REPOSITORY PROJECT\.json\)/ });
+  await rm(f.projectFile(projectName.toUpperCase()));
+  await f.register(f.metadata('copy-owner', appProject.name));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_AMBIGUOUS', message: /fixed-copy-conflict \(copy-owner\.json\)/ });
+  await rm(f.projectFile('copy-owner'));
+  await f.register(f.metadata('registered-id', appProject.name));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED', message: /pinned-project-name-changed \(registered-id\.json\)/ });
+  await f.register(f.metadata('registered-id', projectName, f.root));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED', message: /pinned-project-folder-uri-changed \(registered-id\.json\)/ });
+  await f.register(f.metadata('registered-id', projectName, path.join(path.dirname(f.copy()), 'copy')));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED', message: /legacy-project-folder \(registered-id\.json\)/ });
+  await rm(f.projectFile());
+  await f.register(f.metadata('replacement-id'));
+  await assert.rejects(f.run(tasks), { code: 'AGY_PROJECT_REPLACED', message: /pinned-project-id-changed \(replacement-id\.json\)/ });
+  const launches = await f.spawns();
+  assert.equal(launches.length, 1);
+  assertLaunch(launches[0]!, f.copy());
+});
+
+test('creation verification identifies a competing record and distinguishes missing registration', async t => {
+  const f = await fixture(t);
+  const { cli } = f.manager({});
+  await cli.discover();
+  const workspace = canonicalWorkspacePaths(f.state, f.root);
+  const store = new AgyProjectStore(f.state, f.root);
+  const check = { cli, store, workspace, registryDirectory: f.registry, sourceDirectory: f.root, continuation: false };
+  await mkdir(f.copy(), { recursive: true });
+  await f.register(f.metadata('reused-id', 'Unrelated', f.root));
+  const plan = planAgyProjectLaunch(check);
+  assert.ok(plan?.mode === 'create');
+  assert.equal(verifyAgyProjectCreation(check, plan, true), undefined);
+  assert.throws(() => verifyAgyProjectCreation(check, plan, false), {
+    code: 'AGY_PROJECT_REQUIRED', message: /missing-new-project-record\./,
+  });
+  const unexpected = f.metadata('unrelated-new-record', appProject.name, f.root);
+  await f.register(unexpected);
+  assert.throws(() => verifyAgyProjectCreation(check, plan, true), {
+    code: 'AGY_PROJECT_REQUIRED', message: /unexpected-new-project-record \(unrelated-new-record\.json\)/,
+  });
+  await rm(f.projectFile(unexpected.id));
+  await f.register(f.metadata('reused-id', path.basename(f.copy())));
+  assert.throws(() => verifyAgyProjectCreation(check, plan, false), {
+    code: 'AGY_PROJECT_REQUIRED', message: /new-project-reused-id \(reused-id\.json\)/,
+  });
+  await rm(f.projectFile('reused-id'));
+  const name = path.basename(f.copy());
+  await f.register(f.metadata('registered-id', name));
+  for (const [record, diagnostic] of [
+    [f.metadata('another-name', name.toUpperCase(), f.root), 'project-name-conflict (another-name.json)'],
+    [f.metadata(name.toUpperCase(), appProject.name, f.root), `project-id-conflict (${name.toUpperCase()}.json)`],
+    [f.metadata('another-owner', appProject.name), 'fixed-copy-conflict (another-owner.json)'],
+  ] as const) {
+    await f.register(record);
+    assert.throws(() => verifyAgyProjectCreation(check, plan, false), (error: BridgeError) =>
+      error.code === 'AGY_PROJECT_REQUIRED' && error.message.includes(`${diagnostic}.`));
+    await rm(f.projectFile(record.id));
+  }
+  assert.equal(store.read(), undefined);
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('creation verification reports the failed validation rule for the newly registered file', async t => {
+  const f = await fixture(t);
+  const { cli } = f.manager({});
+  await cli.discover();
+  const workspace = canonicalWorkspacePaths(f.state, f.root);
+  const store = new AgyProjectStore(f.state, f.root);
+  const check = { cli, store, workspace, registryDirectory: f.registry, sourceDirectory: f.root, continuation: false };
+  await mkdir(f.copy(), { recursive: true });
+  const plan = planAgyProjectLaunch(check);
+  assert.ok(plan?.mode === 'create');
+  const name = path.basename(f.copy());
+  const record = f.metadata('newly-registered', name);
+  const folderUri = record.projectResources.resources[0]!.folderUri;
+  const alias = path.join(f.dir, 'copy-alias');
+  await symlink(f.copy(), alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const privateValue = 'fixture-private-setting';
+  for (const [invalid, rule] of [
+    [{ ...record, name: `${appProject.name}\u0001` }, 'new-project-name-mismatch'],
+    [{ ...record, settings: { custom: privateValue } }, 'unsupported-project-settings'],
+    [{ ...record, sidecar: { sidecarId: privateValue } }, 'unexpected-project-field'],
+    [{ ...record, projectResources: {} }, 'expected-single-project-resource'],
+    [{ ...record, projectResources: gitProjectResources(folderUri) }, 'expected-direct-folder-resource'],
+    [{ ...record, projectResources: { resources: [{ folderUri: `${folderUri}#${privateValue}` }] } }, 'invalid-project-folder-uri'],
+    [f.metadata(record.id, name, f.root), 'project-folder-in-source'],
+    [f.metadata(record.id, name, f.dir), 'project-folder-mismatch'],
+    [f.metadata(record.id, name, alias), 'noncanonical-project-folder'],
+  ] as const) {
+    await writeFile(f.projectFile(record.id), JSON.stringify(invalid));
+    assert.throws(() => verifyAgyProjectCreation(check, plan, false), (error: BridgeError) => {
+      assert.equal(error.code, 'AGY_PROJECT_REQUIRED');
+      assert.ok(error.message.includes(`${rule} (newly-registered.json).`));
+      assert.match(error.message, /\/projects.*BRIDGE_AGY_PROJECTS/);
+      assert.ok(!error.message.includes(privateValue) && !error.message.includes(folderUri));
+      assert.ok(!error.message.includes(f.registry) && !error.message.includes(appProject.name));
+      assert.doesNotMatch(error.message, /\p{Cc}/u);
+      return true;
+    });
+  }
+  assert.equal(store.read(), undefined);
+  assert.deepEqual(await f.spawns(), []);
+});
+
+test('registry limits identify an oversized file and an actual over-limit entry', async t => {
+  const f = await fixture(t);
+  const notDirectory = path.join(f.dir, 'not-a-registry');
+  await writeFile(notDirectory, '{}');
+  assert.throws(() => inspectAgyProjectsRegistry(notDirectory), {
+    code: 'AGY_PROJECT_UNVERIFIED', message: 'Antigravity project registry refused: unsafe-registry-directory.',
+  });
+  await writeFile(f.projectFile('large'), ' '.repeat(1024 * 1024 + 1));
+  assert.throws(() => inspectAgyProjectsRegistry(f.registry), {
+    code: 'AGY_PROJECT_UNVERIFIED', message: 'Antigravity project registry refused: file-size-limit (large.json).',
+  });
+  await rm(f.projectFile('large'));
+  for (let i = 0; i <= 1000; i++) {
+    const id = `fixture-${i}`;
+    writeFileSync(f.projectFile(id), JSON.stringify({ id, name: appProject.name, projectResources: {} }));
+  }
+  const overLimit = fs.readdirSync(f.registry)[1000];
+  assert.ok(overLimit);
+  assert.throws(() => inspectAgyProjectsRegistry(f.registry, true), {
+    code: 'AGY_PROJECT_UNVERIFIED', message: `Antigravity project registry refused: registry-file-limit (${overLimit}).`,
+  });
 });
 
 test('a legacy version banner can include a program name and version label', async t => {

@@ -43,7 +43,10 @@ if (args.includes('--new-project') && registration && registration !== 'missing'
   const register = name => {
     const id = randomUUID();
     const folder = registration === 'wrong-folder' ? path.dirname(process.cwd()) : process.cwd();
-    const record = { id, name, projectResources: { resources: [{ folderUri: pathToFileURL(folder).href }] } };
+    const canonicalUri = pathToFileURL(folder).href;
+    const folderUri = process.platform === 'win32' && registration === 'windows-drive-uri'
+      ? canonicalUri.replace(/^file:\/\/\/(?=[A-Za-z]:\/)/, 'file://') : canonicalUri;
+    const record = { id, name, projectResources: { resources: [{ folderUri }] } };
     const temp = path.join(path.dirname(directory), `${id}.tmp`);
     writeFileSync(temp, JSON.stringify(record), { flag: 'wx' });
     renameSync(temp, path.join(directory, `${id}.json`));

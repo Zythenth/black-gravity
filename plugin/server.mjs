@@ -31983,6 +31983,13 @@ var isMissing = (error62) => error62.code === "ENOENT";
 var unverified = (message) => new BridgeError("AGY_PROJECT_UNVERIFIED", message);
 var replaced = () => new BridgeError("AGY_PROJECT_REPLACED", "The pinned Antigravity project identity or folder has changed.");
 var unsupportedSettings = () => new BridgeError("AGY_PROJECT_SETTINGS_UNSUPPORTED", "The Antigravity project must contain exactly one local folder and no custom settings, permissions, grants, or extra fields.");
+var MetadataReadError = class extends Error {
+  rule;
+  constructor(rule) {
+    super(rule);
+    this.rule = rule;
+  }
+};
 function assertUniqueJsonKeys(text) {
   const stack = [];
   for (const token of text.matchAll(/("[^"\\]*(?:\\[\s\S][^"\\]*)*")\s*(:)?|[{}\[\]]/g)) {
@@ -31998,21 +32005,23 @@ function assertUniqueJsonKeys(text) {
         continue;
       const key = JSON.parse(token[1]);
       if (keys2.has(key))
-        throw new Error("Duplicate JSON object key");
+        throw new MetadataReadError("duplicate-json-key");
       keys2.add(key);
     }
   }
 }
 function readBoundedJson(file3, limit) {
   const before = lstatSync4(file3);
-  if (!before.isFile() || before.nlink !== 1 || before.size < 2 || before.size > limit)
-    throw new Error("Unsafe metadata file");
+  if (!before.isFile() || before.nlink !== 1 || before.size < 2)
+    throw new MetadataReadError("unsafe-file");
+  if (before.size > limit)
+    throw new MetadataReadError("file-size-limit");
   const flags = process.platform === "win32" ? constants2.O_RDONLY : constants2.O_RDONLY | constants2.O_NOFOLLOW | constants2.O_NONBLOCK;
   const fd = openSync2(file3, flags);
   try {
     const opened = fstatSync2(fd);
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size)
-      throw new Error("Metadata file changed");
+      throw new MetadataReadError("file-changed");
     const bytes = Buffer.alloc(opened.size + 1);
     let size = 0;
     while (size < bytes.length) {
@@ -32023,54 +32032,88 @@ function readBoundedJson(file3, limit) {
     }
     const after = lstatSync4(file3);
     if (size !== opened.size || !after.isFile() || after.nlink !== 1 || after.ino !== opened.ino || after.dev !== opened.dev || after.size !== opened.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
-      throw new Error("Metadata file changed");
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
-    assertUniqueJsonKeys(text);
-    return JSON.parse(text);
+      throw new MetadataReadError("file-changed");
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+      assertUniqueJsonKeys(text);
+      return JSON.parse(text);
+    } catch (error62) {
+      if (error62 instanceof MetadataReadError)
+        throw error62;
+      throw new MetadataReadError("invalid-json");
+    }
   } finally {
     closeSync2(fd);
   }
 }
-function inspectAgyProjectsRegistry(directory, forCreation = false) {
-  try {
-    const parent = path6.dirname(directory);
-    assertNoLinkAncestrySync(directory, path6.dirname(parent));
-    let entries2;
-    try {
-      if (!lstatSync4(directory).isDirectory())
-        throw new Error("Unsafe registry directory");
-      const names = readdirSync4(directory);
-      entries2 = names.filter((name) => /\.json$/i.test(name));
-      if (forCreation && entries2.length !== names.length)
-        throw new Error("Unrecognized registry entries");
-    } catch (error62) {
-      if (isMissing(error62))
-        return [];
-      throw error62;
-    }
-    if (entries2.length > 1e3)
-      throw new Error("Registry file limit exceeded");
-    const ids = /* @__PURE__ */ new Set();
-    return entries2.map((file3) => {
-      const raw = readBoundedJson(path6.join(directory, file3), 1024 * 1024);
-      if (!isObject2(raw) || !validAgyProjectName(raw.id) || !validAgyProjectName(raw.name) || file3 !== `${raw.id}.json` || ids.has(raw.id.toLowerCase()))
-        throw new Error("Invalid project metadata");
-      if (forCreation) {
-        const project = raw.projectResources;
-        if (!isObject2(project) || Object.keys(project).length !== 0 && (Object.keys(project).length !== 1 || !Array.isArray(project.resources) || !project.resources.every((resource) => {
-          if (!isObject2(resource))
-            return false;
-          const uri = Object.hasOwn(resource, "gitFolder") ? gitResourceFolderUri(resource) : resource.folderUri;
-          return typeof uri === "string" && referencesResolvableFolder(uri);
-        })))
-          throw new Error("Unrecognized project resources");
-      }
-      ids.add(raw.id.toLowerCase());
-      return { id: raw.id, name: raw.name, raw };
-    });
-  } catch {
-    throw unverified("Antigravity project registry contains unsafe, unreadable, invalid, or excessive metadata.");
+function safeRegistryBasename(file3) {
+  return file3.length > 0 && file3.length <= 256 && !/[^A-Za-z0-9._ -]/.test(file3);
+}
+function registryDiagnostic(rule, file3) {
+  const basename2 = file3 && safeRegistryBasename(file3) ? ` (${file3})` : "";
+  return `Antigravity project registry refused: ${rule}${basename2}.`;
+}
+var RegistryRefusal = class extends BridgeError {
+  constructor(rule, file3, context) {
+    const diagnostic = registryDiagnostic(rule, file3);
+    super(context?.code ?? "AGY_PROJECT_UNVERIFIED", context ? `${context.message} ${diagnostic}` : diagnostic);
   }
+};
+function inspectAgyProjectsRegistry(directory, forCreation = false) {
+  const parent = path6.dirname(directory);
+  try {
+    assertNoLinkAncestrySync(directory, path6.dirname(parent));
+  } catch (error62) {
+    throw new RegistryRefusal(error62 instanceof BridgeError && error62.code === "UNSAFE_PROJECT_PATH" ? "unsafe-registry-ancestry" : "unreadable-registry");
+  }
+  let names;
+  try {
+    if (!lstatSync4(directory).isDirectory())
+      throw new RegistryRefusal("unsafe-registry-directory");
+    names = readdirSync4(directory);
+  } catch (error62) {
+    if (isMissing(error62))
+      return [];
+    if (error62 instanceof RegistryRefusal)
+      throw error62;
+    throw new RegistryRefusal("unreadable-registry");
+  }
+  const entries2 = names.filter((name) => /\.json$/i.test(name));
+  if (forCreation && entries2.length !== names.length) {
+    throw new RegistryRefusal("unexpected-registry-entry", names.find((name) => !/\.json$/i.test(name) && safeRegistryBasename(name)));
+  }
+  const maxFiles = 1e3;
+  if (entries2.length > maxFiles) {
+    throw new RegistryRefusal("registry-file-limit", entries2.find((file3, index) => index >= maxFiles && safeRegistryBasename(file3)));
+  }
+  const ids = /* @__PURE__ */ new Set();
+  return entries2.map((file3) => {
+    let raw;
+    try {
+      raw = readBoundedJson(path6.join(directory, file3), 1024 * 1024);
+    } catch (error62) {
+      throw new RegistryRefusal(error62 instanceof MetadataReadError ? error62.rule : "unreadable-file", file3);
+    }
+    if (!isObject2(raw) || !validAgyProjectName(raw.id))
+      throw new RegistryRefusal("invalid-project-id", file3);
+    if (file3 !== `${raw.id}.json`)
+      throw new RegistryRefusal("filename-id-mismatch", file3);
+    const idKey = raw.id.toLowerCase();
+    if (ids.has(idKey))
+      throw new RegistryRefusal("duplicate-project-id", file3);
+    if (forCreation) {
+      const project = raw.projectResources;
+      if (!isObject2(project) || Object.keys(project).length !== 0 && (Object.keys(project).length !== 1 || !Array.isArray(project.resources) || !project.resources.every((resource) => {
+        if (!isObject2(resource))
+          return false;
+        const uri = Object.hasOwn(resource, "gitFolder") ? gitResourceFolderUri(resource) : resource.folderUri;
+        return typeof uri === "string" && referencesResolvableFolder(uri);
+      })))
+        throw new RegistryRefusal("unrecognized-project-resources", file3);
+    }
+    ids.add(idKey);
+    return { id: raw.id, name: validAgyProjectName(raw.name) ? raw.name : void 0, raw, file: file3 };
+  });
 }
 function assertNoCopyProjectConfig(copyDirectory, allowMissing = false) {
   try {
@@ -32113,11 +32156,19 @@ function assertNoCopyProjectConfig(copyDirectory, allowMissing = false) {
   }
 }
 function localFolderPath(value) {
-  if (typeof value !== "string" || value.length > 32768 || !/^file:\/\/\/(?!\/)/i.test(value) || /[?#\\\s\p{Cc}]/u.test(value))
+  if (typeof value !== "string" || value.length > 32768 || /[?#\\\s\p{Cc}]/u.test(value))
+    return void 0;
+  const windows = process.platform === "win32";
+  if (!/^file:\/\/\/(?!\/)/i.test(value) && !(windows && /^file:\/\/[A-Za-z]:\//i.test(value)))
     return void 0;
   try {
-    const folder = fileURLToPath(value);
-    if (path6.isAbsolute(folder) && !folder.includes("\0"))
+    const uri = new URL(value);
+    if (uri.hostname !== "")
+      return void 0;
+    const folder = fileURLToPath(uri);
+    if (!path6.isAbsolute(folder) || folder.includes("\0"))
+      return void 0;
+    if (windows ? /^[A-Za-z]:[\\/]/.test(folder) : !folder.startsWith("//"))
       return folder;
   } catch {
   }
@@ -32177,35 +32228,43 @@ function referencesCopy(record2, expected) {
   });
 }
 function validateManagedProjectRecord(record2, expected, sourceDirectory, pinned) {
+  if (!selectableAgyProjectName(record2.name)) {
+    throw new RegistryRefusal("unselectable-project-name", record2.file, pinned ? replaced() : unverified("The Antigravity project name is not selectable."));
+  }
   for (const [key, value] of Object.entries(record2.raw)) {
     if (key === "id" || key === "name" || key === "projectResources")
       continue;
-    if (!["settings", "permissions", "grants", "permissionGrants"].includes(key) || !(Array.isArray(value) ? value.length === 0 : isObject2(value) && Object.keys(value).length === 0)) {
-      throw unsupportedSettings();
+    if (!["settings", "permissions", "grants", "permissionGrants"].includes(key)) {
+      throw new RegistryRefusal("unexpected-project-field", record2.file, unsupportedSettings());
+    }
+    if (!(Array.isArray(value) ? value.length === 0 : isObject2(value) && Object.keys(value).length === 0)) {
+      throw new RegistryRefusal("unsupported-project-settings", record2.file, unsupportedSettings());
     }
   }
   const project = record2.raw.projectResources;
   if (!isObject2(project) || Object.keys(project).length !== 1 || !Array.isArray(project.resources) || project.resources.length !== 1) {
-    throw unsupportedSettings();
+    throw new RegistryRefusal("expected-single-project-resource", record2.file, unsupportedSettings());
   }
   const resource = project.resources[0];
-  if (!isObject2(resource) || Object.keys(resource).length !== 1 || !Object.hasOwn(resource, "folderUri"))
-    throw unsupportedSettings();
-  if (pinned && resource.folderUri !== pinned.folderUri)
-    throw replaced();
+  if (!isObject2(resource) || Object.keys(resource).length !== 1 || !Object.hasOwn(resource, "folderUri")) {
+    throw new RegistryRefusal("expected-direct-folder-resource", record2.file, unsupportedSettings());
+  }
+  if (pinned && resource.folderUri !== pinned.folderUri) {
+    throw new RegistryRefusal("pinned-project-folder-uri-changed", record2.file, replaced());
+  }
   const folder = localFolderPath(resource.folderUri);
   if (!folder)
-    throw unsupportedSettings();
+    throw new RegistryRefusal("invalid-project-folder-uri", record2.file, unsupportedSettings());
   let canonical;
   try {
     canonical = canonicalFolder(folder);
   } catch {
-    throw pinned ? replaced() : unverified("The Antigravity project folder cannot be resolved.");
+    throw new RegistryRefusal("unresolvable-project-folder", record2.file, pinned ? replaced() : unverified("The Antigravity project folder cannot be resolved."));
   }
   const relative2 = path6.relative(copyIdentity(sourceDirectory), canonical);
   const insideSource = !relative2 || relative2 !== ".." && !relative2.startsWith(`..${path6.sep}`) && !path6.isAbsolute(relative2);
   if (canonical !== expected || insideSource) {
-    throw pinned ? replaced() : unverified("The Antigravity project must point exclusively to the fixed copy, not the source repository.");
+    throw new RegistryRefusal(insideSource ? "project-folder-in-source" : "project-folder-mismatch", record2.file, pinned ? replaced() : unverified("The Antigravity project must point exclusively to the fixed copy, not the source repository."));
   }
   return {
     id: record2.id,
@@ -32293,40 +32352,59 @@ function verifyProject(check2, records) {
   const targetName = binding?.name ?? configuredName;
   records ??= binding?.automatic && configuredName === void 0 ? creationRegistry(check2) : inspectAgyProjectsRegistry(check2.registryDirectory);
   const targetKey = targetName.toLowerCase();
-  const names = records.filter((record3) => record3.name.toLowerCase() === targetKey);
-  const ambiguous = () => new BridgeError("AGY_PROJECT_AMBIGUOUS", "Antigravity project selection is ambiguous by name, ID, or fixed copy.");
+  const names = records.filter((record3) => record3.name?.toLowerCase() === targetKey);
+  const ambiguous = (rule, offender) => new RegistryRefusal(rule, offender.file, new BridgeError("AGY_PROJECT_AMBIGUOUS", "Antigravity project selection is ambiguous by name, ID, or fixed copy."));
+  const record2 = binding ? records.find((candidate) => candidate.id === binding.id) : names.find((candidate) => candidate.name === targetName) ?? names[0];
   if (names.length > 1)
-    throw ambiguous();
-  const record2 = binding ? records.find((candidate) => candidate.id === binding.id) : names[0];
-  if (records.some((candidate) => candidate !== record2 && candidate.id.toLowerCase() === targetKey))
-    throw ambiguous();
+    throw ambiguous("project-name-conflict", names.find((candidate) => candidate !== record2));
+  const idConflict = records.find((candidate) => candidate !== record2 && candidate.id.toLowerCase() === targetKey);
+  if (idConflict)
+    throw ambiguous("project-id-conflict", idConflict);
   if (!record2) {
-    if (names.length || records.some((candidate) => binding && candidate.id.toLowerCase() === binding.id.toLowerCase() || referencesCopy(candidate, expected)))
-      throw binding ? replaced() : ambiguous();
+    const changedId = names[0] ?? (binding && records.find((candidate) => candidate.id.toLowerCase() === binding.id.toLowerCase()));
+    if (changedId)
+      throw new RegistryRefusal("pinned-project-id-changed", changedId.file, replaced());
+    const folderConflict2 = records.find((candidate) => referencesCopy(candidate, expected));
+    if (folderConflict2)
+      throw binding ? new RegistryRefusal("fixed-copy-conflict", folderConflict2.file, replaced()) : ambiguous("fixed-copy-conflict", folderConflict2);
     throw new BridgeError("AGY_PROJECT_MISSING", `${binding ? "The pinned Antigravity project is missing. A replacement cannot continue this binding. " : ""}${registrationGuide(check2, targetName)}`);
   }
   if (record2.name !== targetName)
-    throw binding ? replaced() : ambiguous();
+    throw binding ? new RegistryRefusal("pinned-project-name-changed", record2.file, replaced()) : ambiguous("project-name-mismatch", record2);
   const resource = record2.raw.projectResources;
   const entry2 = isObject2(resource) && Array.isArray(resource.resources) ? resource.resources[0] : void 0;
   const folder = isObject2(entry2) ? entry2.folderUri : void 0;
   const legacy = copyIdentity(legacyWorkspaceCopyPath(workspace.copyDirectory));
   const resolved = localFolderPath(folder);
   if (resolved && copyIdentity(resolved) === legacy) {
-    throw new BridgeError(binding ? "AGY_PROJECT_REPLACED" : "AGY_PROJECT_UNVERIFIED", `The Antigravity project still points at the old fixed copy. Use interactive agy /projects to move the existing project to "${workspace.copyDirectory}" without changing its identity.`);
+    throw new RegistryRefusal("legacy-project-folder", record2.file, new BridgeError(binding ? "AGY_PROJECT_REPLACED" : "AGY_PROJECT_UNVERIFIED", `The Antigravity project still points at the old fixed copy. Use interactive agy /projects to move the existing project to "${workspace.copyDirectory}" without changing its identity.`));
   }
   const upgrading = binding && typeof folder === "string" && legacyPinMatches(binding, { ...binding, folderUri: folder }, workspace);
   const verified = validateManagedProjectRecord(record2, expected, sourceDirectory, upgrading ? void 0 : binding);
-  if (records.some((candidate) => candidate !== record2 && referencesCopy(candidate, expected)))
-    throw ambiguous();
+  const folderConflict = records.find((candidate) => candidate !== record2 && referencesCopy(candidate, expected));
+  if (folderConflict)
+    throw ambiguous("fixed-copy-conflict", folderConflict);
   return verified;
 }
 function creationRegistry(check2) {
   try {
     return inspectAgyProjectsRegistry(check2.registryDirectory, true);
-  } catch {
-    throw creationRequired(check2, "The Antigravity project registry format or contents could not be verified.");
+  } catch (error62) {
+    if (error62 instanceof RegistryRefusal)
+      throw creationRequired(check2, error62.message);
+    throw error62;
   }
+}
+function creationConflictRule(record2, nameKey, expected, legacy) {
+  if (record2.name?.toLowerCase() === nameKey)
+    return "project-name-conflict";
+  if (record2.id.toLowerCase() === nameKey)
+    return "project-id-conflict";
+  if (referencesCopy(record2, expected))
+    return "fixed-copy-conflict";
+  if (referencesCopy(record2, legacy))
+    return "legacy-copy-conflict";
+  return void 0;
 }
 function planAgyProjectLaunch(options) {
   const persisted = options.store.read();
@@ -32371,33 +32449,59 @@ function planAgyProjectLaunch(options) {
   const nameKey = name.toLowerCase();
   const expected = copyIdentity(options.workspace.copyDirectory);
   const legacy = copyIdentity(legacyWorkspaceCopyPath(options.workspace.copyDirectory));
-  if (records.some((record2) => record2.name.toLowerCase() === nameKey || record2.id.toLowerCase() === nameKey || referencesCopy(record2, expected) || referencesCopy(record2, legacy))) {
-    throw creationRequired(options, "An existing Antigravity project conflicts with the fixed copy or its project name.");
+  for (const record2 of records) {
+    const rule = creationConflictRule(record2, nameKey, expected, legacy);
+    if (rule)
+      throw creationRequired(options, `An existing Antigravity project conflicts with the fixed copy or its project name. ${registryDiagnostic(rule, record2.file)}`);
   }
-  if (persisted && records.some((record2) => record2.id.toLowerCase() === persisted.id.toLowerCase()))
-    throw replaced();
+  if (persisted) {
+    const oldRecord = records.find((record2) => record2.id.toLowerCase() === persisted.id.toLowerCase());
+    if (oldRecord)
+      throw new RegistryRefusal("pinned-project-id-still-present", oldRecord.file, replaced());
+  }
   return { mode: "create", name, priorIds: new Set(records.map((record2) => record2.id.toLowerCase())), previous: persisted };
 }
 function verifyAgyProjectCreation(check2, plan, allowPending) {
   const records = creationRegistry(check2);
   const expected = copyIdentity(check2.workspace.copyDirectory);
   const legacy = copyIdentity(legacyWorkspaceCopyPath(check2.workspace.copyDirectory));
-  const candidates = records.filter((record2) => record2.name.toLowerCase() === plan.name.toLowerCase() || record2.id.toLowerCase() === plan.name.toLowerCase() || referencesCopy(record2, expected) || referencesCopy(record2, legacy));
-  if (!candidates.length && allowPending && !records.some((record2) => !plan.priorIds.has(record2.id.toLowerCase())))
-    return void 0;
-  if (candidates.length !== 1 || candidates[0].name !== plan.name || plan.priorIds.has(candidates[0].id.toLowerCase()) || candidates[0].id.toLowerCase() === plan.previous?.id.toLowerCase()) {
-    throw creationRequired(check2, "agy did not register one new, uniquely named project for the fixed copy.");
+  const nameKey = plan.name.toLowerCase();
+  const candidates = records.flatMap((record3) => {
+    const rule = creationConflictRule(record3, nameKey, expected, legacy);
+    return rule ? [{ record: record3, rule }] : [];
+  });
+  const invalidRegistration = (rule, file3) => creationRequired(check2, `agy did not register one new, uniquely named project for the fixed copy. ${registryDiagnostic(rule, file3)}`);
+  const [first, second] = candidates;
+  if (!first) {
+    const unexpected = records.find((record3) => !plan.priorIds.has(record3.id.toLowerCase()));
+    if (unexpected)
+      throw invalidRegistration("unexpected-new-project-record", unexpected.file);
+    if (allowPending)
+      return void 0;
+    throw invalidRegistration("missing-new-project-record");
   }
+  const reusedId = (record3) => plan.priorIds.has(record3.id.toLowerCase()) || record3.id.toLowerCase() === plan.previous?.id.toLowerCase();
+  if (second) {
+    const offender = candidates.find(({ record: record3 }) => record3.name !== plan.name || reusedId(record3)) ?? second;
+    throw invalidRegistration(offender.rule, offender.record.file);
+  }
+  const { record: record2 } = first;
+  if (record2.name !== plan.name)
+    throw invalidRegistration("new-project-name-mismatch", record2.file);
+  if (reusedId(record2))
+    throw invalidRegistration("new-project-reused-id", record2.file);
   try {
     checkCopy(check2);
-    const binding = validateManagedProjectRecord(candidates[0], expected, check2.sourceDirectory);
-    if (copyIdentity(localFolderPath(binding.folderUri)) !== expected)
-      throw unverified("New project folder is not canonical.");
+    const binding = validateManagedProjectRecord(record2, expected, check2.sourceDirectory);
+    if (copyIdentity(localFolderPath(binding.folderUri)) !== expected) {
+      throw new RegistryRefusal("noncanonical-project-folder", record2.file);
+    }
     return { ...binding, automatic: true };
   } catch (error62) {
     if (error62 instanceof BridgeError && error62.code === "AGENT_CONFIG_IN_COPY")
       throw error62;
-    throw creationRequired(check2, "The project registered by agy does not have the required canonical folder and clean settings.");
+    const reason = "The project registered by agy does not have the required canonical folder and clean settings.";
+    throw creationRequired(check2, error62 instanceof RegistryRefusal ? `${reason} ${error62.message}` : reason);
   }
 }
 function verifyAgyProjectPostLaunch(options) {
@@ -32405,8 +32509,10 @@ function verifyAgyProjectPostLaunch(options) {
   if (!current || !sameProject(current, options.binding))
     throw replaced();
   checkCopy(options);
-  if (!sameProject(verifyProject({ ...options, binding: current }), options.binding))
-    throw replaced();
+  const verified = verifyProject({ ...options, binding: current });
+  if (!sameProject(verified, options.binding)) {
+    throw new RegistryRefusal("pinned-project-folder-uri-changed", `${verified.id}.json`, replaced());
+  }
 }
 
 // dist/src/agent-policy.js
