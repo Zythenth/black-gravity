@@ -196,6 +196,8 @@ Tarefas gerenciadas do `agy` podem criar e reutilizar um projeto mesmo quando o 
 - Git 2.32 ou mais recente em uma entrada absoluta do `PATH`.
 - [CLI oficial do Antigravity](https://www.antigravity.google/docs/cli/install/) no `PATH` ou configurado com `AGY_PATH` absoluto, com a autenticação concluída no próprio `agy`.
 
+O Black Gravity [desativa as atualizações automáticas](https://antigravity.google/docs/cli/troubleshooting/) apenas para os processos `agy` que ele inicia. Para atualizar a CLI fora do bridge, abra `agy` diretamente no terminal ou execute `agy update`.
+
 ## Permissões do host
 
 `black-gravity permissions` imprime regras para revisar e incorporar à configuração do host. Na cópia do código-fonte:

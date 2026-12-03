@@ -179,7 +179,15 @@ export class CliAdapter {
   }
 
   private environment(): NodeJS.ProcessEnv {
-    return cliEnvironment(this.config.allowedEnvVars);
+    const env = cliEnvironment(this.config.allowedEnvVars);
+    const updateFlag = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+    if (process.platform === 'win32') {
+      for (const key of Object.keys(env)) {
+        if (key.toUpperCase() === updateFlag) delete env[key];
+      }
+    }
+    env[updateFlag] = 'true';
+    return env;
   }
 
   private probe(args: string[], timeoutMs = 10000): Promise<ProbeResult> {

@@ -196,6 +196,8 @@ Managed `agy` tasks can create and reuse a project even when the Antigravity app
 - Git 2.32 or newer on an absolute `PATH` entry.
 - The [official Antigravity CLI](https://www.antigravity.google/docs/cli/install/) on `PATH` or configured by absolute `AGY_PATH`, with authentication completed in `agy`.
 
+Black Gravity [disables automatic updates](https://antigravity.google/docs/cli/troubleshooting/) only for `agy` processes it starts. To update the CLI outside the bridge, open `agy` directly in your terminal or run `agy update`.
+
 ## Host permissions
 
 `black-gravity permissions` prints host rules to review and merge into the host configuration. From the source checkout:

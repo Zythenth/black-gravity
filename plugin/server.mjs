@@ -40921,7 +40921,16 @@ var CliAdapter = class {
     return this.lastDiscovery;
   }
   environment() {
-    return cliEnvironment(this.config.allowedEnvVars);
+    const env = cliEnvironment(this.config.allowedEnvVars);
+    const updateFlag = "AGY_CLI_DISABLE_AUTO_UPDATE";
+    if (process.platform === "win32") {
+      for (const key of Object.keys(env)) {
+        if (key.toUpperCase() === updateFlag)
+          delete env[key];
+      }
+    }
+    env[updateFlag] = "true";
+    return env;
   }
   probe(args, timeoutMs = 1e4) {
     return new Promise((resolve2, reject) => {
