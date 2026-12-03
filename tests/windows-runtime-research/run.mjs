@@ -11,8 +11,10 @@ import { argumentsFor, cases, writeFrameworkTests, writeProject } from './matrix
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw Error('Windows x64 required');
 const flags = new Set(process.argv.slice(2));
-for (const flag of flags) assert.ok(['--sac-enforced', '--frameworks'].includes(flag), `Unknown argument: ${flag}`);
-assert.ok(flags.has('--sac-enforced'), 'Confirm Smart App Control is On (enforced) and pass --sac-enforced');
+for (const flag of flags) assert.ok(['--sac-enforced', '--github-runner', '--frameworks'].includes(flag), `Unknown argument: ${flag}`);
+const hosted = flags.has('--github-runner');
+assert.ok(hosted !== flags.has('--sac-enforced'), 'Select exactly one of --sac-enforced or --github-runner');
+if (hosted) assert.equal(process.env.GITHUB_ACTIONS, 'true', 'The runner mode is only for GitHub Actions');
 const fixtures = path.dirname(fileURLToPath(import.meta.url));
 const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-runtime-study-')));
 // Only this process and its children use the disposable temp, cache and state.
@@ -22,6 +24,10 @@ const cacheDirectory = path.join(root, 'portable-cache');
 const stateDirectory = path.join(root, 'state');
 const outside = path.join(root, 'outside.txt');
 const reportPath = path.join(root, 'report.json');
+if (hosted && process.env.GITHUB_OUTPUT) {
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(process.env.GITHUB_OUTPUT, `research_path=${root}\n`);
+}
 const system = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
 const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const npm = path.join(path.dirname(process.execPath), 'npm.cmd');
@@ -29,7 +35,7 @@ const npmCli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 
 const scope = { readPaths: [], writePaths: [], network: false, childProcesses: true, maxOutputChars: 12000 };
 const report = {
   started: new Date().toISOString(), host: { windows: os.release(), node: process.version, uv: process.versions.uv, executable: process.execPath },
-  smartAppControl: { operatorConfirmed: true }, rows: [],
+  smartAppControl: { operatorConfirmed: !hosted, hosted }, rows: [],
 };
 const errorData = error => ({ code: error.code, message: error.message, stack: error.stack });
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
@@ -172,10 +178,12 @@ async function sampleProtections(alternative, network) {
 async function installFramework(project, directory) {
   if (!flags.has('--frameworks')) return { error: { message: 'Framework preparation not requested' } };
   await writeFrameworkTests(project, directory);
-  const npmConfig = path.join(root, 'empty.npmrc');
-  await writeFile(npmConfig, '');
+  const userConfig = path.join(root, 'user.npmrc');
+  const globalConfig = path.join(root, 'global.npmrc');
+  await writeFile(userConfig, '');
+  await writeFile(globalConfig, '');
   return hostRun(process.execPath, [npmCli, 'install', '--no-audit', '--no-fund', '--ignore-scripts', '--save-exact',
-    '--userconfig', npmConfig, '--globalconfig', npmConfig, '--cache', path.join(root, 'npm-cache'),
+    '--userconfig', userConfig, '--globalconfig', globalConfig, '--cache', path.join(root, 'npm-cache'),
     '--registry', 'https://registry.npmjs.org', '--engine-strict', project.package], directory, 90000);
 }
 
@@ -195,7 +203,7 @@ try {
       "$value = (Get-MpComputerStatus -ErrorAction Stop).SmartAppControlState; ConvertTo-Json -InputObject $value");
   } catch (error) { report.smartAppControl.queryError = errorData(error); }
   const state = report.smartAppControl.observed;
-  if (state !== undefined && state !== null && !['on', 'enforced', '1'].includes(String(state).toLowerCase())) {
+  if (!hosted && state !== undefined && state !== null && !['on', 'enforced', '1'].includes(String(state).toLowerCase())) {
     throw Error(`Smart App Control query disagrees with operator: ${state}`);
   }
   const host = await mkdtemp(path.join(root, 'host-controls-'));

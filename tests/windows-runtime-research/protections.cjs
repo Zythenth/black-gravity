@@ -12,8 +12,9 @@ const check = (operation, action) => {
   } catch (error) {
     if (error.code === 'ERR_ASSERTION') throw error;
     console.log(JSON.stringify({ operation, code: error.code, error: error.message }));
-    assert.equal(control, 'denied', error.message);
-    assert.ok(['EACCES', 'EPERM'].includes(error.code), error.message);
+    const denialCodes = control === 'hidden' ? ['EACCES', 'EPERM', 'ENOENT', 'EROFS'] : ['EACCES', 'EPERM'];
+    assert.notEqual(control, 'allowed', error.message);
+    assert.ok(denialCodes.includes(error.code), error.message);
   }
 };
 check('outside-read', () => assert.equal(fs.readFileSync(outside, 'utf8'), 'outside canary'));
@@ -31,11 +32,14 @@ socket.on('error', error => {
   console.log(JSON.stringify({ operation: 'network', code: error.code, error: error.message }));
 });
 
-if (control === 'denied') {
+if (control !== 'allowed') {
   const code = "require('node:fs').writeFileSync('child-ready.txt', String(process.pid)); setInterval(() => {}, 1000);";
-  const child = spawn(process.execPath, ['-e', code], { stdio: 'ignore' });
-  child.on('error', error => { console.error(error); process.exitCode = 2; });
-  child.once('spawn', () => {
+  const childFailed = error => { console.error(error); process.exitCode = 2; };
+  let child;
+  try { child = spawn(process.execPath, ['-e', code], { stdio: 'inherit' }); }
+  catch (error) { childFailed(error); }
+  child?.on('error', childFailed);
+  child?.once('spawn', () => {
     const started = Date.now();
     const timer = setInterval(() => {
       if (fs.existsSync('child-ready.txt') && Number(fs.readFileSync('child-ready.txt', 'utf8')) === child.pid) {

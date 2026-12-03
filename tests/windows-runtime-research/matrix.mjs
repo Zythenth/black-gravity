@@ -25,7 +25,7 @@ export const cases = [
 
 export function argumentsFor(project, singleProcess) {
   if (project.files) {
-    return ['--require', './start.cjs', ...(singleProcess ? ['--test-isolation=none'] : []), '--test', ...project.files];
+    return ['--require', './start.cjs', ...(singleProcess ? ['--test-isolation=none'] : []), '--test-reporter=tap', '--test', ...project.files];
   }
   return project.args;
 }
@@ -38,7 +38,7 @@ export async function writeProject(directory, singleProcess, fixtures) {
         pretest: 'node -e "console.log(\'LIFECYCLE_PRE\')"',
         test: 'node start.cjs',
         posttest: 'node -e "console.log(\'LIFECYCLE_POST\')"',
-        check: `node --require ./start.cjs ${singleProcess ? '--test-isolation=none ' : ''}--test plain.test.cjs`,
+        check: `node --require ./start.cjs ${singleProcess ? '--test-isolation=none ' : ''}--test-reporter=tap --test plain.test.cjs`,
       },
     }),
     'start.cjs': start,

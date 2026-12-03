@@ -22,3 +22,23 @@ The generated projects cover `node:test` with and without captured subprocesses,
 Collect `report.json` and `processes.jsonl` from the printed temp directory. The report retains each exit code, literal diagnostic, bounded output, elapsed time and the native receipt when available. Controls include an unsigned harmless executable, an intentional timeout and an existing host canary that must be readable and writable on the host and denied in LPAC. The kit also reuses the suite's C# pipe probe to distinguish Win32 `ACCESS_DENIED` on global pipes from success under `LOCAL`, if the probe is allowed to load. The child in the job control confirms it executed before the host checks for its disappearance. The network control compares the same reachable host TCP listener with capability off and on. A timeout, connection refusal, or failure even with capability on is not proof of general LAN/internet isolation; report the scope and exact error. The network-enabled control uses only the synthetic project and the temporary listener.
 
 Record Smart App Control notifications separately: UTC time, dialog text and affected executable, or state explicitly that none were observed. A launched PID, signature result, and Code Integrity denial are distinct evidence. The process sampler may miss short-lived executables; the helper spawn records, native receipts and Code Integrity XML supplement it. A disabled or inaccessible event channel, a blocked unsigned control without corroboration, or a controller block before the project starts must not count as a passing compatibility or isolation result. Keep the report local until paths and event details have been reviewed.
+
+## WSL2 and MXC probes
+
+Run these on the user Windows machine, in a standard-user terminal with Smart App Control On. The GitHub runner results for the LPAC matrix cannot stand in for these probes.
+
+**WSL2 + Bubblewrap:** Requires an existing WSL2 distribution and ordinary Linux user, Node 24/npm, and Bubblewrap able to create the required namespaces without elevation. Record `wsl.exe --version`, `wsl.exe --list --verbose`, the signature of the actual `wsl.exe` used, Smart App Control notifications, and Code Integrity events in the test window. Place a disposable checkout on the distribution's Linux filesystem, then from PowerShell:
+
+```powershell
+wsl.exe -d <Distribution> --cd <LinuxCheckout> -- bash -lc 'npm ci && npm run build && node tests/windows-runtime-research/wsl.mjs'
+```
+
+The report includes a positive host-access control, deny/no-deny TCP runs, file denials plus a writable inside file, a child that confirms it ran before cleanup, the Bubblewrap process-reaping receipt, captured subprocess and timeout. These are Linux workload results; they do not certify execution of native Windows projects. Do not install system features or change distribution policy to get a passing result.
+
+**MXC:** Use a dedicated prefix with Microsoft SDK `1.1.0` already installed and Node 24. The probe reads the host edition, build, elevation, Smart App Control and Authenticode results for the npm package assets. It tests the standalone executor separately from the SDK's in-process path. Run it as follows:
+
+```powershell
+node .\tests\windows-runtime-research\mxc.mjs <DisposableSdkPrefix> <NodeImageName> <LocalImageTar>
+```
+
+The last two arguments are optional together. WSLC needs a compatible existing WSL runtime and a local image containing Node; the probe does not install WSL or pull an image. If missing, record WSLC as untested. Keep the Windows probe reports and any dialogs local. Note that the MXC release describes required diagnostic telemetry for eligible Windows builds, independently of the workload's network-deny policy. A passing probe for an explicitly denied path does not establish all-filesystem equivalence with LPAC; inspect the unlisted-path result independently.

@@ -1,0 +1,34 @@
+name: Windows LPAC runtime research
+
+on:
+  push:
+    branches: [teste/e118-pesquisa]
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: npm ci
+      - run: npm run build
+      - id: research
+        run: node tests/windows-runtime-research/run.mjs --github-runner --frameworks
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && steps.research.outputs.research_path != '' }}
+        with:
+          name: windows-runtime-matrix
+          path: |
+            ${{ steps.research.outputs.research_path }}/report.json
+            ${{ steps.research.outputs.research_path }}/processes.jsonl
+          retention-days: 3
