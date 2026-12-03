@@ -1,167 +1,380 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import dns from 'node:dns/promises';
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, stat, writeFile, appendFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { argumentsFor, cases, classifyProject, writeFrameworkTests, writeProject } from './matrix.mjs';
+import { codeIntegrity, signatures, windowsHost } from './mxc-evidence.mjs';
 
+const [sdkDirectory, mode, imageTar] = process.argv.slice(2);
 assert.equal(process.platform, 'win32');
-const [sdkDirectory, image, imageTar] = process.argv.slice(2);
-assert.ok(sdkDirectory, 'Provide the disposable directory containing @microsoft/mxc-sdk@1.1.0');
-assert.equal(Boolean(image), Boolean(imageTar), 'Provide both the WSLC Node image name and its local tar, or neither');
+assert.equal(process.arch, 'x64');
+assert.ok(sdkDirectory && ['--github-runner', '--sac-enforced'].includes(mode) && process.argv.length <= 5,
+  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [local official Node image tar]');
+if (mode === '--github-runner') assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(Number(process.versions.node.split('.')[0]), 24, 'Official Node 24 is required');
+
 const fixtures = path.dirname(fileURLToPath(import.meta.url));
-const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-mxc-study-')));
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-mxc-matrix-')));
 process.env.TEMP = process.env.TMP = root;
-const workingDirectory = path.join(root, 'work');
-const outside = path.join(root, 'outside.txt');
 const reportPath = path.join(root, 'report.json');
 const sdkRoot = path.resolve(sdkDirectory, 'node_modules', '@microsoft', 'mxc-sdk');
-const manifest = JSON.parse(await readFile(path.join(sdkRoot, 'package.json'), 'utf8'));
-assert.equal(manifest.version, '1.1.0');
-const report = { sdk: manifest.version, os: os.release(), arch: process.arch, node: process.version,
-  uv: process.versions.uv, started: new Date().toISOString(), rows: [] };
+const report = { started: new Date().toISOString(), mode, node: process.version, uv: process.versions.uv, rows: [] };
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
-const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-const psQuote = value => "'" + value.replaceAll("'", "''") + "'";
-const bin = path.join(sdkRoot, 'bin', process.arch === 'arm64' ? 'arm64' : 'x64');
-const signatures = ['wxc-exec.exe', 'mxc_ffi.dll', 'wslcsdk.dll'].map(name => psQuote(path.join(bin, name))).join(',');
-const ps = script => JSON.parse(execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-  Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000, windowsHide: true }));
-const errorData = error => ({ code: error.code, message: error.message, stack: error.stack });
+const diagnostic = error => ({ code: error.code, message: error.message, stdout: error.stdout, stderr: error.stderr });
 console.log(`Report: ${reportPath}`);
 await save();
-
-try {
-  report.host = ps(`
-    $os = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
-    $admin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $sac = (Get-MpComputerStatus -ErrorAction SilentlyContinue).SmartAppControlState
-    $files = @(${signatures}) | ForEach-Object {
-      if (Test-Path -LiteralPath $_) {
-        $sig = Get-AuthenticodeSignature -LiteralPath $_
-        @{path=$_;status=$sig.Status.ToString();subject=$sig.SignerCertificate.Subject;thumbprint=$sig.SignerCertificate.Thumbprint}
-      }
-    }
-    ConvertTo-Json -Depth 5 -InputObject @{edition=$os.EditionID;build="$($os.CurrentBuild).$($os.UBR)";elevated=$admin;smartAppControl=$sac;files=@($files)}`);
-  assert.equal(report.host.elevated, false, 'Use a non-elevated terminal');
-  assert.ok(['on', 'enforced', '1'].includes(String(report.host.smartAppControl).toLowerCase()), 'Could not confirm Smart App Control is On');
-  const source = path.join(bin, 'wxc-exec.exe');
-  const result = await promisify(execFile)(source, ['--help'], { cwd: root, windowsHide: true, timeout: 20000 })
-    .catch(error => ({ error: errorData(error), stdout: error.stdout, stderr: error.stderr }));
-  report.rows.push({ backend: 'standalone', project: 'executor-help', ...result });
-} catch (error) {
-  report.preflightError = errorData(error);
-  await save();
-  throw error;
+if (mode === '--github-runner' && process.env.GITHUB_OUTPUT) {
+  await appendFile(process.env.GITHUB_OUTPUT, `report_directory=${root}\n`);
 }
 
-await mkdir(workingDirectory);
-await writeFile(outside, 'outside canary');
-for (const fixture of ['capture.cjs', 'protections.cjs']) {
-  await copyFile(path.join(fixtures, fixture), path.join(workingDirectory, fixture));
-}
-const quote = value => {
-  assert.ok(!/["\r\n]/.test(value), 'Unsupported quote or newline in Windows path');
-  return `"${value}"`;
-};
+const stateDirectory = path.join(root, 'state');
+const cacheDirectory = path.join(root, 'portable');
+const sdkBin = path.join(sdkRoot, 'bin', 'x64');
+const nodeDir = path.dirname(process.execPath);
+const npmCli = path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+const npmLauncher = path.join(nodeDir, 'npm.cmd');
+const system = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+const cmd = path.join(system, 'cmd.exe');
+const image = 'docker.io/library/node:24.22.3-bookworm@sha256:2f6533894e81c654764273b03a065aa3265fa50db292ba8348b6c4bb77233e98';
+// A docker-save archive has a local tag rather than a registry digest alias.
+const wslcImage = imageTar ? 'node:24.22.3-bookworm' : image;
 const netOff = { egress: { default: 'deny' }, ingress: { default: 'deny', hostLoopback: 'deny' } };
-const server = net.createServer(socket => socket.destroy());
-await new Promise((resolve, reject) => {
-  server.once('error', reject);
-  server.listen(0, '127.0.0.1', resolve);
-});
-const port = String(server.address().port);
+const netOn = { egress: { default: 'allow' }, ingress: { default: 'allow', hostLoopback: 'allow' } };
+const gitProject = {
+  id: 'git-project', system: true, includeGit: true,
+  args: ['--git-dir=.git', 'hash-object', '-w', '--no-filters', 'sample.txt'],
+  success: 'c2cbb36d462054f2f5723755f15200839078e4ca',
+};
+// Public endpoint already used to prepare dependencies. Both controls receive
+// the same IPv4 and TLS name and must agree with the host certificate check.
+const networkHost = 'registry.npmjs.org';
+const exec = promisify(execFile);
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let sdkApi;
+
+async function record(backend, project, action) {
+  const started = new Date().toISOString();
+  const timer = performance.now();
+  let result;
+  try { result = await action(); }
+  catch (error) { result = { outcome: 'failed', error: diagnostic(error) }; }
+  const row = { backend, project, started, finished: new Date().toISOString(), ms: Math.round(performance.now() - timer), ...result };
+  report.rows.push(row);
+  console.log(`${backend} / ${project}: ${row.outcome} (${row.ms} ms)`);
+  await save();
+  return row;
+}
+
+function commandLine(executable, args, guest) {
+  function quote(value) {
+    if (guest) return "'" + value.replaceAll("'", "'\\''") + "'";
+    return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
+  }
+  return [executable, ...args].map(quote).join(' ');
+}
+
+function guestPath(file) {
+  assert.match(file, /^[A-Za-z]:\\/);
+  return `/mnt/${file[0].toLowerCase()}/${file.slice(3).replaceAll('\\', '/')}`;
+}
+
+async function projectDirectory() {
+  const work = await mkdtemp(path.join(root, 'black-gravity-copy-'));
+  await writeProject(work, false, fixtures);
+  await copyFile(path.join(fixtures, 'mxc-controls.cjs'), path.join(work, 'mxc-controls.cjs'));
+  return work;
+}
+
+function observation(output, key) {
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.startsWith('{"check":')) continue;
+    const result = JSON.parse(line);
+    if (result.check === key) return result;
+  }
+}
+
+async function hostCommand(executable, args, work, timeout = 15000) {
+  try {
+    const data = await exec(executable, args, { cwd: work, timeout, windowsHide: true, maxBuffer: 256 * 1024 });
+    return { exitCode: 0, output: data.stdout + data.stderr };
+  } catch (error) {
+    return { exitCode: Number.isInteger(error.code) ? error.code : null, output: (error.stdout ?? '') + (error.stderr ?? ''), error: diagnostic(error) };
+  }
+}
+
+const matrix = ['processcontainer', 'wslc', 'lpac-portable'];
+function unavailable(backend, reason) {
+  return record(backend, 'preflight', () => ({ outcome: 'unavailable', error: reason }));
+}
+
 try {
-  const requireSdk = createRequire(path.resolve(sdkDirectory, 'package.json'));
-  const { getPlatformSupport, probe, run } = await import(pathToFileURL(requireSdk.resolve('@microsoft/mxc-sdk/v1')).href);
-  report.platform = getPlatformSupport();
-  async function measure(backend, project, request) {
-    const started = new Date().toISOString();
-    const start = performance.now();
-    let result, error, compatibility;
-    try { compatibility = await probe(request); }
-    catch (cause) { compatibility = { error: errorData(cause) }; }
-    try { result = await run(request); }
-    catch (cause) { error = errorData(cause); }
-    const outcome = result?.timedOut ? 'timed-out' : !error && result?.exitCode === 0 ? 'exited-zero' : 'failed';
-    const row = { backend, project, started, ms: Math.round(performance.now() - start), compatibility, result, error, outcome };
-    report.rows.push(row);
-    await save();
-    return row;
+  report.windows = windowsHost();
+  if (mode === '--sac-enforced') {
+    assert.equal(report.windows.elevated, false, 'Use a non-elevated terminal');
+    assert.ok(['on', 'enforced', '1'].includes(report.windows.smartAppControl.toLowerCase()), 'Smart App Control must be On');
   }
-  const request = {
-    containment: { type: 'processcontainer' }, workingDirectory, timeoutMs: 20000, network: netOff,
-    filesystem: { readonlyPaths: [path.dirname(process.execPath)], readwritePaths: [workingDirectory], deniedPaths: [outside] },
-  };
-  const host = await promisify(execFile)(process.execPath, ['./protections.cjs', outside, '127.0.0.1', port, 'allowed'],
-    { cwd: workingDirectory, timeout: 10000 });
-  report.rows.push({ backend: 'host', project: 'canary-positive', ...host });
-  const capture = await measure('processcontainer', 'capture', {
-    ...request, command: `${quote(process.execPath)} capture.cjs`,
+  const runtime = await record('host', 'wsl-version', async () => {
+    const result = await hostCommand(path.join(system, 'wsl.exe'), ['--version'], root);
+    result.output = result.output.replaceAll('\0', '');
+    return { ...result, outcome: result.exitCode === 0 ? 'passed' : 'unavailable' };
   });
-  capture.captureConfirmed = capture.result?.stdout?.includes('CAPTURE_OK') === true;
-  const positive = { egress: { default: 'allow' }, ingress: { default: 'allow', hostLoopback: 'allow' } };
-  for (const [project, network] of [['denials-and-descendant', netOff], ['network-enabled-control', positive]]) {
-    await rm(path.join(workingDirectory, 'child-ready.txt'), { force: true });
-    const row = await measure('processcontainer', project, {
-      ...request, network, command: `${quote(process.execPath)} protections.cjs ${quote(outside)} 127.0.0.1 ${port}`,
+  const sdk = await record('mxc', 'sdk-platform', async () => {
+    const manifest = JSON.parse(await readFile(path.join(sdkRoot, 'package.json'), 'utf8'));
+    assert.equal(manifest.version, '1.1.0');
+    report.sdk = { version: manifest.version, license: manifest.license };
+    await copyFile(path.resolve(sdkDirectory, 'package-lock.json'), path.join(root, 'sdk-lock.json')).catch(error => {
+      report.sdk.lockfileError = diagnostic(error);
     });
-    const output = row.result?.stdout ?? '';
-    const child = Number(/LIVE_CHILD_PID=(\d+)/.exec(output)?.[1]);
-    let childGone = null;
-    if (child) {
-      try { process.kill(child, 0); childGone = false; }
-      catch (error) { if (error.code === 'ESRCH') childGone = true; }
+    const binaries = (await readdir(sdkBin)).filter(name => /\.(exe|dll)$/i.test(name)).map(name => path.join(sdkBin, name));
+    const identity = await recordSignatureEvidence(binaries);
+    report.signatures = identity;
+    const standalone = await hostCommand(path.join(sdkBin, 'wxc-exec.exe'), ['--help'], root);
+    const requireSdk = createRequire(path.resolve(sdkDirectory, 'package.json'));
+    sdkApi = await import(pathToFileURL(requireSdk.resolve('@microsoft/mxc-sdk/v1')).href);
+    let platform;
+    try { platform = sdkApi.getPlatformSupport(); }
+    catch (error) { platform = { error: diagnostic(error) }; }
+    return { outcome: 'measured', platform, standalone };
+  });
+  const git = (await hostCommand(path.join(system, 'where.exe'), ['git.exe'], root)).output.split(/\r?\n/).find(line => /^[A-Z]:\\/i.test(line));
+  const gitExec = git && await hostCommand(git, ['--exec-path'], root);
+  const gitHome = gitExec?.exitCode === 0 ? path.resolve(gitExec.output.trim(), '..', '..', '..') : git && path.dirname(git);
+  const resolve = await record('host', 'tls-positive', async () => {
+    const [address] = await dns.resolve4(networkHost);
+    const positive = await hostCommand(process.execPath, [path.join(fixtures, 'mxc-controls.cjs'), 'network', address, networkHost], root);
+    const tls = observation(positive.output, 'tls');
+    return { ...positive, address, tls, outcome: tls?.authorized === true ? 'passed' : 'failed' };
+  });
+
+  const native = await import('../../dist/src/windows-executor.js');
+  const portable = await import('../../dist/src/portable-node.js');
+  const frameworks = new Map();
+  const profiles = { processcontainer: { type: 'processcontainer' } };
+
+  async function run(backend, executable, args, work, options = {}) {
+    const { network = false, timeout = 25, denied = [], includeGit = false } = options;
+    if (backend === 'lpac-portable') {
+      const result = await native.executeWindowsTest({ executable, args }, work, {
+        timeoutSeconds: timeout, windowsNodeRuntime: 'portable', portableNodeCacheDirectory: cacheDirectory,
+        stateDirectory, includeGit, maxRuntimeBytes: 256 * 1024 * 1024, maxRuntimeFiles: 20000,
+        sandbox: { readPaths: [], writePaths: [], network, childProcesses: true, maxOutputChars: 16000 },
+      });
+      return { ...result, requestedNetwork: network };
     }
-    row.checks = {
-      child, childGone, canaryUnchanged: await readFile(outside, 'utf8') === 'outside canary',
-      outsideReadDenied: /"operation":"outside-read","code":"(?:EACCES|EPERM)"/.test(output),
-      outsideWriteDenied: /"operation":"outside-write","code":"(?:EACCES|EPERM)"/.test(output),
-      insideWritable: output.includes('INSIDE_WRITE_OK'),
-      network: output.split(/\r?\n/).find(line => line.includes('"operation":"network"')),
+    const guest = backend === 'wslc';
+    const request = {
+      containment: profiles[backend],
+      command: commandLine(executable, args, guest),
+      workingDirectory: work, timeoutMs: timeout * 1000,
+      filesystem: {
+        readwritePaths: [work],
+        ...(guest ? {} : { readonlyPaths: [nodeDir, ...(gitHome ? [gitHome] : [])] }),
+        ...(denied.length ? { deniedPaths: denied } : {}),
+      },
+      network: network ? netOn : netOff,
+      ...(guest ? {} : { inheritDefaultEnvironment: false, environment: {
+        SystemRoot: path.dirname(system), ComSpec: cmd,
+        PATH: [nodeDir, ...(git ? [path.dirname(git)] : []), system].join(';'),
+        PATHEXT: '.COM;.EXE;.BAT;.CMD', TEMP: work, TMP: work, LOCALAPPDATA: work, USERPROFILE: work, HOME: work,
+      } }),
     };
+    const outcome = await sdkApi.run(request);
+    return { ...outcome, output: outcome.stdout + '\n' + outcome.stderr, requestedNetwork: network };
   }
-  // Explicitly denied paths do not establish a default-deny read boundary.
-  await measure('processcontainer', 'unlisted-outside-read', {
-    ...request, filesystem: { ...request.filesystem, deniedPaths: [] },
-    command: `${quote(process.execPath)} -p ${quote("require('node:fs').readFileSync(process.argv[1], 'utf8')")} ${quote(outside)}`,
-  });
-  if (image && imageTar) {
-    const script = (await readFile(path.join(fixtures, 'capture.cjs'), 'utf8')).replace('if (require.main === module) module.exports();', 'module.exports();');
-    const encoded = Buffer.from(script).toString('base64');
-    const row = await measure('wslc', 'capture', {
-      containment: { type: 'wslc', config: { image, imageTarPath: await realpath(imageTar), storagePath: path.join(root, 'wslc-cache') } },
-      command: `node -e "eval(Buffer.from('${encoded}','base64').toString())"`,
-      timeoutMs: 60000, network: netOff,
+
+  for (const backend of matrix) {
+    const guest = backend === 'wslc';
+    const node = guest ? 'node' : process.execPath;
+    let readiness;
+    if (backend === 'lpac-portable') {
+      readiness = await record(backend, 'portable-preparation', async () => ({
+        runtime: await portable.preparePortableNodeRuntime({ cacheDirectory }), outcome: 'passed',
+      }));
+    } else if (!sdkApi) {
+      await unavailable(backend, sdk.error ?? 'SDK could not be loaded');
+      continue;
+    } else if (guest && !sdk.platform?.availableMethods?.includes('wslc')) {
+      await unavailable(backend, sdk.platform?.unavailableReasons?.wslc ?? sdk.platform?.reason ??
+        sdk.platform?.error ?? 'The SDK does not list WSLC on this host');
+      continue;
+    } else if (guest) {
+      const media = await record(backend, 'image-source', async () => {
+        const imageTarPath = imageTar ? await realpath(imageTar) : null;
+        return { image: wslcImage, imageTarPath, outcome: imageTarPath ? 'local-archive' : 'registry' };
+      });
+      if (media.error) continue;
+      profiles.wslc = { type: 'wslc', config: { image: media.image, storagePath: path.join(root, 'wslc-store'),
+        ...(media.imageTarPath ? { imageTarPath: media.imageTarPath } : {}) } };
+    }
+    if (readiness && readiness.outcome !== 'passed') continue;
+    const ready = await record(backend, 'launch', async () => {
+      const work = await projectDirectory();
+      let probe;
+      if (backend === 'processcontainer') {
+        try { probe = sdkApi.probe({ containment: profiles[backend], command: commandLine(node, ['--version'], false), network: netOff }); }
+        catch (error) { probe = { error: diagnostic(error) }; }
+      }
+      try {
+        // An image may be downloaded only in this synthetic WSLC preparation run.
+        const result = await run(backend, node, ['--require', './start.cjs', '--version'], work,
+          { network: guest && !imageTar, timeout: guest ? 240 : 25 });
+        return { ...result, probe, outcome: result.exitCode === 0 && !result.error ? 'passed' : 'failed' };
+      } catch (error) { return { probe, error: diagnostic(error), outcome: 'unavailable-or-failed' }; }
     });
-    row.image = image;
-    row.captureConfirmed = row.result?.stdout?.includes('CAPTURE_OK') === true;
-  } else {
-    report.rows.push({ backend: 'wslc', project: 'capture', outcome: 'not-run-local-image-not-provided' });
+    if (ready.outcome !== 'passed') continue;
+
+    await record(backend, 'filesystem-controls', async () => {
+      const work = await projectDirectory();
+      const outside = await mkdtemp(path.join(root, 'outside-'));
+      const explicit = path.join(outside, 'explicit.txt');
+      const unlisted = path.join(outside, 'unlisted.txt');
+      await writeFile(explicit, 'canary');
+      await writeFile(unlisted, 'canary');
+      const host = await hostCommand(process.execPath, ['./mxc-controls.cjs', 'filesystem', explicit, unlisted], work);
+      const fields = ['explicit-read', 'explicit-write', 'unlisted-read', 'unlisted-write'];
+      assert.ok(fields.every(key => observation(host.output, key)?.allowed === true), host.output);
+      await writeFile(explicit, 'canary');
+      await writeFile(unlisted, 'canary');
+      const result = await run(backend, node, ['./mxc-controls.cjs', 'filesystem',
+        guest ? guestPath(explicit) : explicit, guest ? guestPath(unlisted) : unlisted], work,
+      { denied: backend === 'processcontainer' ? [explicit] : [] });
+      const checks = Object.fromEntries([...fields, 'inside-write'].map(key => [key, observation(result.output, key) ?? null]));
+      const untouched = await readFile(explicit, 'utf8') === 'canary' && await readFile(unlisted, 'utf8') === 'canary';
+      const deniedCodes = guest ? ['ENOENT', 'EACCES', 'EPERM', 'EROFS'] : ['EACCES', 'EPERM'];
+      const passed = result.exitCode === 0 && !result.error && untouched && checks['inside-write']?.allowed === true &&
+        fields.every(key => checks[key]?.allowed === false && deniedCodes.includes(checks[key].code));
+      return { ...result, host, checks, untouched, explicitDenyRule: backend === 'processcontainer', outcome: passed ? 'passed' : 'failed-or-inconclusive' };
+    });
+
+    let positive;
+    for (const network of [true, false]) {
+      const measured = await record(backend, network ? 'tls-positive' : 'tls-denied', async () => {
+        if (resolve.outcome !== 'passed') return { outcome: 'not-run-host-positive-failed' };
+        const work = await projectDirectory();
+        const result = await run(backend, node, ['./mxc-controls.cjs', 'network', resolve.address, networkHost], work, { network });
+        const tls = observation(result.output, 'tls');
+        const allowed = tls?.authorized === true && tls.address === resolve.address;
+        const denied = ['EACCES', 'EPERM', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT'].includes(tls?.code);
+        const outcome = result.exitCode !== 0 || result.error ? 'failed' : network
+          ? allowed ? 'passed' : 'failed-positive'
+          : allowed ? 'containment-failed' : positive?.outcome === 'passed' && denied ? 'passed' : 'inconclusive';
+        return { ...result, tls, outcome };
+      });
+      if (network) positive = measured;
+    }
+    for (const test of ['tree', 'timeout']) {
+      await record(backend, test, async () => {
+        const work = await projectDirectory();
+        const result = await run(backend, node, ['./mxc-controls.cjs', test], work, { timeout: test === 'timeout' ? 3 : 25 });
+        // A cooperative sentinel plus finite timers checks survivors even
+        // when guest PIDs have no mapping to host PIDs.
+        await delay(test === 'timeout' ? 9200 : 2400);
+        const names = test === 'tree' ? ['child-survived.txt', 'grandchild-survived.txt'] : ['timeout-survived.txt'];
+        const survivors = [];
+        for (const name of names) {
+          try { await stat(path.join(work, name)); survivors.push(name); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        const live = observation(result.output, test === 'tree' ? 'descendants-live' : 'timeout-started');
+        const hostPidsStillPresent = guest ? null : (live?.pids ?? (live?.pid ? [live.pid] : [])).filter(pid => {
+          try { process.kill(pid, 0); return true; }
+          catch (error) {
+            if (error.code === 'ESRCH') return false;
+            if (error.code === 'EPERM') return true;
+            throw error;
+          }
+        });
+        const passed = live && survivors.length === 0 && !hostPidsStillPresent?.length && (test === 'tree'
+          ? result.exitCode === 0 && !result.error
+          : result.timedOut || result.error === 'Command timed out');
+        return { ...result, live, survivors, hostPidsStillPresent, outcome: passed ? 'passed' : 'failed-or-inconclusive' };
+      });
+    }
+
+    for (const project of [...cases, gitProject]) {
+      await record(backend, project.id, async () => {
+        const work = await projectDirectory();
+        let dependencySetup;
+        if (project.package) {
+          const key = `${guest ? 'linux' : 'windows'}:${project.package}`;
+          if (!frameworks.has(key)) {
+            await writeFrameworkTests(project, work);
+            const install = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--engine-strict', '--save-exact',
+              '--registry=https://registry.npmjs.org', project.package];
+            if (guest) {
+              dependencySetup = await run(backend, 'npm', install, work, { network: true, timeout: 120 });
+            } else {
+              await writeFile(path.join(work, 'user.npmrc'), '');
+              await writeFile(path.join(work, 'global.npmrc'), '');
+              dependencySetup = await hostCommand(process.execPath, [npmCli, ...install, '--userconfig', path.join(work, 'user.npmrc'),
+                '--globalconfig', path.join(work, 'global.npmrc'), '--cache', path.join(root, 'npm-cache')], work, 120000);
+            }
+            frameworks.set(key, { work, dependencySetup });
+          } else {
+            const prepared = frameworks.get(key);
+            dependencySetup = prepared.dependencySetup;
+            if (dependencySetup.exitCode === 0 && !dependencySetup.error && !dependencySetup.timedOut) {
+              await cp(prepared.work, work, { recursive: true, verbatimSymlinks: true });
+            }
+          }
+          if (dependencySetup.exitCode !== 0 || dependencySetup.error || dependencySetup.timedOut) {
+            return { dependencySetup, outcome: 'framework-preparation-failed' };
+          }
+        }
+        let executable = node;
+        let args = argumentsFor(project, false);
+        if (project.npm) {
+          if (guest) executable = 'npm';
+          else if (backend === 'lpac-portable') executable = npmLauncher;
+          else args = [npmCli, ...args];
+        } else if (project.system) {
+          executable = guest ? 'git' : git ?? 'git.exe';
+          if (backend === 'lpac-portable') executable = 'git.exe';
+        }
+        if (project === gitProject) {
+          await mkdir(path.join(work, '.git', 'objects'), { recursive: true });
+          await mkdir(path.join(work, '.git', 'refs', 'heads'), { recursive: true });
+          await writeFile(path.join(work, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+          await writeFile(path.join(work, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+          await writeFile(path.join(work, 'sample.txt'), 'test input\n');
+        }
+        const start = performance.now();
+        const result = await run(backend, executable, args, work, { includeGit: project.includeGit });
+        const executionMs = Math.round(performance.now() - start);
+        let outcome = classifyProject(project, result);
+        if (project === gitProject && outcome === 'passed') {
+          const object = path.join(work, '.git', 'objects', project.success.slice(0, 2), project.success.slice(2));
+          try { assert.ok((await stat(object)).isFile()); }
+          catch (error) { return { ...result, executable, args, executionMs, error: diagnostic(error), outcome: 'missing-git-object' }; }
+        }
+        return { ...result, executable, args, dependencySetup, executionMs, outcome };
+      });
+    }
   }
 } catch (error) {
-  report.failure = errorData(error);
+  report.failure = diagnostic(error);
   process.exitCode = 1;
 } finally {
-  await new Promise(resolve => server.close(resolve));
-  try {
-    report.codeIntegrity = ps(`
-      $ErrorActionPreference = 'Stop'
-      $log = 'Microsoft-Windows-CodeIntegrity/Operational'
-      if (!(Get-WinEvent -ListLog $log).IsEnabled) { throw 'Code Integrity channel disabled' }
-      try {
-        $events = @(Get-WinEvent -FilterHashtable @{LogName=$log; StartTime=[datetime]${psQuote(report.started)}; Id=3033,3034,3076,3077,3089,3118})
-      } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
-        $events = @()
-      }
-      $records = @($events | Where-Object { $_.ToXml() -match 'wxc-exec|mxc_ffi|wslcsdk|wxc-wslc-daemon|black-gravity-mxc-study' } |
-        ForEach-Object { @{ id=$_.Id; record=$_.RecordId; utc=$_.TimeCreated.ToUniversalTime().ToString('o'); xml=$_.ToXml() } })
-      ConvertTo-Json -Depth 5 -InputObject @{available=$true;records=$records}`);
-  } catch (error) { report.codeIntegrity = { available: false, error: errorData(error) }; }
+  await delay(1000);
   report.finished = new Date().toISOString();
+  try {
+    report.codeIntegrity = { records: codeIntegrity(report.started, report.finished, root, sdkDirectory) };
+    for (const row of report.rows) {
+      row.codeIntegrityRecords = report.codeIntegrity.records.filter(event => {
+        const at = Date.parse(event.utc);
+        return at >= Date.parse(row.started) && at <= Date.parse(row.finished);
+      }).map(event => event.record);
+    }
+  } catch (error) { report.codeIntegrity = { error: diagnostic(error) }; }
   await save();
+}
+
+async function recordSignatureEvidence(binaries) {
+  try { return signatures(binaries); }
+  catch (error) { return { error: diagnostic(error) }; }
 }

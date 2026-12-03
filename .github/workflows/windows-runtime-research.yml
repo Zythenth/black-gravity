@@ -1,4 +1,4 @@
-name: Windows LPAC runtime research
+name: Windows MXC runtime research
 
 on:
   push:
@@ -8,27 +8,61 @@ permissions:
   contents: read
 
 jobs:
+  wslc-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Save pinned official Node image for offline WSLC
+        run: |
+          source='docker.io/library/node@sha256:2f6533894e81c654764273b03a065aa3265fa50db292ba8348b6c4bb77233e98'
+          docker pull --platform linux/amd64 "$source"
+          docker tag "$source" node:24.22.3-bookworm
+          docker save -o "$RUNNER_TEMP/node-wslc.tar" node:24.22.3-bookworm
+          cd "$RUNNER_TEMP"
+          sha256sum node-wslc.tar > node-wslc.tar.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: official-node-wslc-image
+          path: |
+            ${{ runner.temp }}/node-wslc.tar
+            ${{ runner.temp }}/node-wslc.tar.sha256
+          retention-days: 7
   matrix:
+    needs: wslc-image
+    if: ${{ always() && !cancelled() }}
     runs-on: windows-latest
-    timeout-minutes: 50
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: '24'
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.4'
-          cache: false
+          node-version: '24.22.3'
       - run: npm ci
       - run: npm run build
-      - id: research
-        run: node tests/windows-runtime-research/run.mjs --github-runner --frameworks
-      - uses: actions/upload-artifact@v7
-        if: ${{ always() && steps.research.outputs.research_path != '' }}
+      - uses: actions/download-artifact@v8
+        if: ${{ needs.wslc-image.result == 'success' }}
         with:
-          name: windows-runtime-matrix
+          name: official-node-wslc-image
+          path: ${{ runner.temp }}/wslc-image
+      - id: research
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'mxc-sdk-research'
+          npm install --prefix $sdk --ignore-scripts --no-audit --no-fund --save-exact @microsoft/mxc-sdk@1.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $image = Join-Path $env:RUNNER_TEMP 'wslc-image\node-wslc.tar'
+          if (Test-Path -LiteralPath $image) {
+            $expected = ((Get-Content -LiteralPath "$image.sha256") -split '\s+')[0]
+            if ((Get-FileHash -LiteralPath $image).Hash -ine $expected) { throw 'WSLC image checksum mismatch' }
+            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner $image
+          } else {
+            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner
+          }
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() && steps.research.outputs.report_directory != '' }}
+        with:
+          name: windows-mxc-matrix
           path: |
-            ${{ steps.research.outputs.research_path }}/report.json
-            ${{ steps.research.outputs.research_path }}/processes.jsonl
+            ${{ steps.research.outputs.report_directory }}/report.json
+            ${{ steps.research.outputs.report_directory }}/sdk-lock.json
           retention-days: 3

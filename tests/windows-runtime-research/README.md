@@ -35,10 +35,20 @@ wsl.exe -d <Distribution> --cd <LinuxCheckout> -- bash -lc 'npm ci && npm run bu
 
 The report includes a positive host-access control, deny/no-deny TCP runs, file denials plus a writable inside file, a child that confirms it ran before cleanup, the Bubblewrap process-reaping receipt, captured subprocess and timeout. These are Linux workload results; they do not certify execution of native Windows projects. Do not install system features or change distribution policy to get a passing result.
 
-**MXC:** Use a dedicated prefix with Microsoft SDK `1.1.0` already installed and Node 24. The probe reads the host edition, build, elevation, Smart App Control and Authenticode results for the npm package assets. It tests the standalone executor separately from the SDK's in-process path. Run it as follows:
+**MXC preferred comparison:** In a disposable checkout in a non-elevated Windows PowerShell with Smart App Control On, use official Node 24 x64 with adjacent npm and Git for Windows on `PATH`:
 
 ```powershell
-node .\tests\windows-runtime-research\mxc.mjs <DisposableSdkPrefix> <NodeImageName> <LocalImageTar>
+$sdk = Join-Path $env:TEMP ('mxc-matrix-sdk-' + [guid]::NewGuid().ToString('N'))
+npm.cmd ci
+npm.cmd run build
+npm.cmd install --prefix $sdk --ignore-scripts --no-audit --no-fund --save-exact @microsoft/mxc-sdk@1.1.0
+node .\tests\windows-runtime-research\mxc.mjs $sdk --sac-enforced
 ```
 
-The last two arguments are optional together. WSLC needs a compatible existing WSL runtime and a local image containing Node; the probe does not install WSL or pull an image. If missing, record WSLC as untested. Keep the Windows probe reports and any dialogs local. Note that the MXC release describes required diagnostic telemetry for eligible Windows builds, independently of the workload's network-deny policy. A passing probe for an explicitly denied path does not establish all-filesystem equivalence with LPAC; inspect the unlisted-path result independently.
+For the full WSLC comparison, add the path to the `node-wslc.tar` artifact from the same Windows research run as the final argument. Verify it against the accompanying `node-wslc.tar.sha256` before use. The workflow builds this archive from the official `linux/amd64` Node `24.22.3-bookworm` image pinned by digest and saves it under the tag `node:24.22.3-bookworm`. Without a tar the kit tries a pinned registry pull when WSLC is available; a cache miss in the network-denied profile will block those cases. The kit does not install or update WSL. Linux and Windows npm addons are prepared separately; the workload matrix uses denied networking after preparation. The reference may be blocked under Smart App Control; its outcome is reported independently of the two SDK backends.
+
+Collect the printed `report.json` and the SDK lockfile beside it. The report contains host edition/build/SAC, standalone executable and SDK discovery results, Authenticode for executable and DLL assets, per-backend outcomes and literal errors, elapsed times, and Code Integrity records correlated by time. Record any Smart App Control notifications with UTC time and target image separately. The TLS control uses the same IPv4 and server name in the host and each backend with networking on/off; the denied run is inconclusive unless that backend also completes a certificate-validated handshake with networking enabled. The detached tree control uses live child/grandchild PIDs inside the workload and time-bounded survivor markers on the granted copy, also usable in a guest PID namespace. A canary denial is evidence about that path, not general filesystem equivalence. Compare the explicitly denied and unlisted canaries independently.
+
+In addition to the original `git --version` and Node-to-Git capture cases, `git-project` runs Git directly in a disposable repository and verifies the hash and persisted object for a fixture file. WSLC uses Linux runtimes from the official Node image; its results cover Linux workloads.
+
+The MXC release describes required diagnostic telemetry for eligible Windows builds, independently of the workload's network-deny policy. The kit neither changes system security policies nor modifies official bridge state.

@@ -55,6 +55,21 @@ export async function writeProject(directory, singleProcess, fixtures) {
   await copyFile(path.join(fixtures, 'protections.cjs'), path.join(directory, 'protections.cjs'));
 }
 
+export function classifyProject(project, result) {
+  if (result.timedOut || result.error === 'Command timed out') return 'timed-out';
+  if (project.id === 'node-test-hidden-dependency' && result.exitCode === 1 &&
+      result.output.includes('undeclared dependency on other file') && result.output.includes('ERR_ASSERTION')) {
+    return 'expected-failure';
+  }
+  if (result.exitCode !== 0 || result.error) return 'failed';
+  if (project.id === 'node-test-hidden-dependency') return 'isolation-control-failed';
+  if (project.capture && !result.output.includes('CAPTURE_OK')) return 'missing-capture-evidence';
+  if (project.success && !result.output.includes(project.success)) return 'missing-project-evidence';
+  if (project.id === 'npm-lifecycle' && !/LIFECYCLE_PRE[\s\S]*PROJECT_STARTED[\s\S]*LIFECYCLE_POST/.test(result.output)) return 'missing-lifecycle-evidence';
+  if ((project.files || project.nestedTest) && !/# pass [1-9]/.test(result.output)) return 'missing-test-evidence';
+  return 'passed';
+}
+
 export async function writeFrameworkTests(project, directory) {
   await mkdir(path.join(directory, 'framework'));
   const isJest = project.id === 'jest';
