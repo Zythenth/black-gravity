@@ -1,29 +1,33 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import dns from 'node:dns/promises';
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, stat, writeFile, appendFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile, appendFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { argumentsFor, cases, classifyProject, writeFrameworkTests, writeProject } from './matrix.mjs';
-import { codeIntegrity, signatures, windowsHost } from './mxc-evidence.mjs';
+import { codeIntegrity, signatures, tokenReader, windowsHost } from './mxc-evidence.mjs';
+import { adversarial } from './adversarial.mjs';
 
-const [sdkDirectory, mode, imageTar] = process.argv.slice(2);
+const requested = process.argv.slice(2);
+const adversarialOnly = requested.includes('--adversarial');
+const [sdkDirectory, mode, imageTar, extra] = requested.filter(value => value !== '--adversarial');
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
-assert.ok(sdkDirectory && ['--github-runner', '--sac-enforced'].includes(mode) && process.argv.length <= 5,
-  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [local official Node image tar]');
+assert.ok(sdkDirectory && ['--github-runner', '--sac-enforced'].includes(mode) && !extra,
+  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [--adversarial] [local official Node image tar]');
 if (mode === '--github-runner') assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(Number(process.versions.node.split('.')[0]), 24, 'Official Node 24 is required');
 
 const fixtures = path.dirname(fileURLToPath(import.meta.url));
-const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-mxc-matrix-')));
+const hostTemp = os.tmpdir();
+const root = await realpath(await mkdtemp(path.join(hostTemp, 'black-gravity-mxc-matrix-')));
 process.env.TEMP = process.env.TMP = root;
 const reportPath = path.join(root, 'report.json');
 const sdkRoot = path.resolve(sdkDirectory, 'node_modules', '@microsoft', 'mxc-sdk');
-const report = { started: new Date().toISOString(), mode, node: process.version, uv: process.versions.uv, rows: [] };
+const report = { started: new Date().toISOString(), mode, adversarialOnly, node: process.version, uv: process.versions.uv, rows: [] };
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
 const diagnostic = error => ({ code: error.code, message: error.message, stdout: error.stdout, stderr: error.stderr });
 console.log(`Report: ${reportPath}`);
@@ -144,7 +148,7 @@ try {
   const git = (await hostCommand(path.join(system, 'where.exe'), ['git.exe'], root)).output.split(/\r?\n/).find(line => /^[A-Z]:\\/i.test(line));
   const gitExec = git && await hostCommand(git, ['--exec-path'], root);
   const gitHome = gitExec?.exitCode === 0 ? path.resolve(gitExec.output.trim(), '..', '..', '..') : git && path.dirname(git);
-  const resolve = await record('host', 'tls-positive', async () => {
+  const resolve = !adversarialOnly && await record('host', 'tls-positive', async () => {
     const [address] = await dns.resolve4(networkHost);
     const positive = await hostCommand(process.execPath, [path.join(fixtures, 'mxc-controls.cjs'), 'network', address, networkHost], root);
     const tls = observation(positive.output, 'tls');
@@ -187,6 +191,7 @@ try {
     return { ...outcome, output: outcome.stdout + '\n' + outcome.stderr, requestedNetwork: network };
   }
 
+  async function runMatrix(measure) {
   for (const backend of matrix) {
     const guest = backend === 'wslc';
     const node = guest ? 'node' : process.execPath;
@@ -227,6 +232,44 @@ try {
       } catch (error) { return { probe, error: diagnostic(error), outcome: 'unavailable-or-failed' }; }
     });
     if (ready.outcome !== 'passed') continue;
+    if (measure) {
+      await measure({ backend, guest, run: (args, work) => run(backend, node, args, work) });
+      await record(backend, 'detached-tree', async () => {
+        const hostWork = await projectDirectory();
+        const work = await projectDirectory();
+        const names = ['child-survived.txt', 'grandchild-survived.txt'];
+        const present = async directory => {
+          const found = [];
+          for (const name of names) {
+            try { if ((await stat(path.join(directory, name))).isFile()) found.push(name); }
+            catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
+          return found;
+        };
+        try {
+          const args = ['./mxc-controls.cjs', 'tree'];
+          const host = await hostCommand(process.execPath, args, hostWork);
+          const hostMarkers = await present(hostWork);
+          if (host.exitCode !== 0 || !observation(host.output, 'descendants-live') || hostMarkers.length !== names.length) {
+            return { outcome: 'host-control-unavailable', host, hostMarkers };
+          }
+          const result = await run(backend, node, args, work);
+          await delay(2400);
+          const live = observation(result.output, 'descendants-live');
+          const survivors = await present(work);
+          const remainingPids = guest ? null : (live?.pids ?? []).filter(pid => {
+            try { process.kill(pid, 0); return true; }
+            catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+          });
+          const passed = result.exitCode === 0 && !result.error && live && !survivors.length && !remainingPids?.length;
+          return { ...result, live, host, hostMarkers, survivors, remainingPids, outcome: passed ? 'passed' : 'failed-or-inconclusive' };
+        } finally {
+          await rm(hostWork, { recursive: true, force: true });
+          await rm(work, { recursive: true, force: true });
+        }
+      });
+      continue;
+    }
 
     await record(backend, 'filesystem-controls', async () => {
       const work = await projectDirectory();
@@ -356,6 +399,14 @@ try {
       });
     }
   }
+  }
+  if (adversarialOnly) {
+    let readToken;
+    const requireSdk = createRequire(path.join(sdkRoot, 'package.json'));
+    const token = pid => (readToken ??= tokenReader(requireSdk('koffi')))(pid);
+    await record('host', 'process-token', () => ({ outcome: 'measured', token: token(process.pid) }));
+    await adversarial({ root, hostTemp, hostCommand, record, token, fixtures, runBackends: runMatrix });
+  } else await runMatrix();
 } catch (error) {
   report.failure = diagnostic(error);
   process.exitCode = 1;

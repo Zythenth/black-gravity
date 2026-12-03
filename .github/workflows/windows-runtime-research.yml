@@ -54,14 +54,14 @@ jobs:
           if (Test-Path -LiteralPath $image) {
             $expected = ((Get-Content -LiteralPath "$image.sha256") -split '\s+')[0]
             if ((Get-FileHash -LiteralPath $image).Hash -ine $expected) { throw 'WSLC image checksum mismatch' }
-            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner $image
+            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner --adversarial $image
           } else {
-            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner
+            node tests/windows-runtime-research/mxc.mjs $sdk --github-runner --adversarial
           }
       - uses: actions/upload-artifact@v7
         if: ${{ always() && steps.research.outputs.report_directory != '' }}
         with:
-          name: windows-mxc-matrix
+          name: windows-mxc-isolation
           path: |
             ${{ steps.research.outputs.report_directory }}/report.json
             ${{ steps.research.outputs.report_directory }}/sdk-lock.json

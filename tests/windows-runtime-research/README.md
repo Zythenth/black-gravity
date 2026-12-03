@@ -51,4 +51,16 @@ Collect the printed `report.json` and the SDK lockfile beside it. The report con
 
 In addition to the original `git --version` and Node-to-Git capture cases, `git-project` runs Git directly in a disposable repository and verifies the hash and persisted object for a fixture file. WSLC uses Linux runtimes from the official Node image; its results cover Linux workloads.
 
+### Isolation controls
+
+Add `--adversarial` before the optional image tar to run the isolation suite instead of the compatibility matrix:
+
+```powershell
+node .\tests\windows-runtime-research\mxc.mjs $sdk --sac-enforced --adversarial $image
+```
+
+The suite creates unique, synthetic canaries and runs the same probes on the host and in each available backend. It grants `ALL APPLICATION PACKAGES` read access only on selected throwaway directories and their canaries. If the current account cannot create a canary (for example under `Program Files`, `Windows` or `HKLM`), the host setup records the literal error and the result gives no credit for that case. Never run these scripts from a project supplied by an untrusted party.
+
+The suite covers profile locations, an optional secondary fixed drive, two registry hives, a parent environment variable, out-of-copy and host-temp writes, a synthetic NTFS alternate stream, a junction to a canary, private pipe and loopback listeners, and a detached child and grandchild. Process enumeration and the handle check target only a disposable peer launched by the suite. The registry, pipe and peer probes are Windows-only. On Windows the host reads the live fixture's token with query-only access; WSLC reports the Linux workload's identity, capability masks and seccomp mode. The host runs the same detached workload and checks both survival markers as the positive control. If a backend rejects the whole launch or a query tool fails, the report retains the diagnostic without counting it as a demonstrated denial. `canary-cleanup` records deletion and listener cleanup.
+
 The MXC release describes required diagnostic telemetry for eligible Windows builds, independently of the workload's network-deny policy. The kit neither changes system security policies nor modifies official bridge state.
