@@ -1,0 +1,24 @@
+# Windows LPAC runtime comparison
+
+Run from the repository root in a disposable checkout on Windows x64 with Smart App Control **On**, using official Node 24 with adjacent npm and Git for Windows. A Go toolchain on the current process `PATH` enables the Go pair; it can come from a user-local ZIP distribution. The kit does not install a toolchain. Keep Smart App Control and Defender settings as they are.
+
+```powershell
+npm ci
+npm run build
+node .\tests\windows-runtime-research\run.mjs --sac-enforced --frameworks
+```
+
+`--frameworks` prepares pinned Jest and Vitest examples against the public npm registry outside LPAC, with lifecycle scripts disabled and a disposable npm cache. Each successful host installation is copied to all four alternatives; its lockfile is retained. Alternative C explicitly attempts the pinned portable runtime preparation. The kit never starts an MCP server or uses the official state or cache. All commands inside LPAC go through the same `executeWindowsTest` controller and policy. Downloads occur only during preparation, never to retry a failing project outside LPAC.
+
+| Alternative | What changes for the experiment |
+|---|---|
+| A | Official Node runs the unchanged external-project fixtures. Two extra Go commands model migrating an owned stdout/stderr capture test and a Git capture call. This is not a migration of the suite or a fix to external Node projects. A compiled Go executable is unsigned. |
+| B | Official Node with `--test-isolation=none` for `node:test` and the npm script that invokes it. Explicit `spawnSync`, Jest, Vitest and the other npm lifecycle are unchanged. |
+| C | Current pinned portable Node and cache inspector. Eligible Node/npm rows must show `portableNode` in the receipt. Git as a direct command does not require portable Node. |
+| D | Official Node with unchanged project arguments, no portable preparation or inspection for its rows. The deadline is retained. A timeout bracketed by the capture-start marker and missing completion is reported as compatible with the pipe limitation, not as proof of its cause. This diagnostic is in the kit, not the production MCP. |
+
+The generated projects cover `node:test` with and without captured subprocesses, default `spawnSync` stdin/stdout/stderr, two npm scenarios, Jest workers, Vitest forks, Git captured by Node and Git as a direct non-Node command. Two multi-file controls distinguish a state leak that should fail from a hidden dependency that must not pass. They also run outside LPAC as semantic controls.
+
+Collect `report.json` and `processes.jsonl` from the printed temp directory. The report retains each exit code, literal diagnostic, bounded output, elapsed time and the native receipt when available. Controls include an unsigned harmless executable, an intentional timeout and an existing host canary that must be readable and writable on the host and denied in LPAC. The kit also reuses the suite's C# pipe probe to distinguish Win32 `ACCESS_DENIED` on global pipes from success under `LOCAL`, if the probe is allowed to load. The child in the job control confirms it executed before the host checks for its disappearance. The network control compares the same reachable host TCP listener with capability off and on. A timeout, connection refusal, or failure even with capability on is not proof of general LAN/internet isolation; report the scope and exact error. The network-enabled control uses only the synthetic project and the temporary listener.
+
+Record Smart App Control notifications separately: UTC time, dialog text and affected executable, or state explicitly that none were observed. A launched PID, signature result, and Code Integrity denial are distinct evidence. The process sampler may miss short-lived executables; the helper spawn records, native receipts and Code Integrity XML supplement it. A disabled or inaccessible event channel, a blocked unsigned control without corroboration, or a controller block before the project starts must not count as a passing compatibility or isolation result. Keep the report local until paths and event details have been reviewed.
