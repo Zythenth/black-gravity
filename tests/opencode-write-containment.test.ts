@@ -274,25 +274,34 @@ switch (command) {
 test('OpenCode model catalog reports cleanup failures without losing the catalog diagnostic', {
   skip: process.platform !== 'linux',
 }, async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeOverlay(t, detection)) return;
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'bg-catalog-cleanup-')));
   const source = path.join(root, 'source');
   const state = path.join(root, 'state');
   const data = path.join(root, 'data');
   const tmp = path.join(root, 'tmp');
+  const catalogRoots = new Set<string>();
   for (const dir of [source, state, path.join(data, 'opencode'), tmp]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const originalTmp = process.env.TMPDIR;
   process.env.TMPDIR = tmp;
   t.after(() => {
     if (originalTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = originalTmp;
+    for (const catalogRoot of catalogRoots) {
+      const storage = path.join(catalogRoot, 'storage');
+      const layer = path.join(storage, 'opencode-data', 'model-catalog');
+      if (existsSync(layer)) chmodSync(layer, 0o700);
+      discardFixtureOverlays(storage);
+    }
     rmSync(root, { recursive: true, force: true });
   });
 
-  // Only the external catalog and mount probe are simulated. The adapter
-  // creates the real temporary layout and runs the real overlay removal guard.
-  const adapter = new OpenCodeExecutionAdapter({ executable: process.execPath, env: { XDG_DATA_HOME: data } });
+  // Prepare and mount the disposable data with Bubblewrap; simulate the CLI responses.
+  const adapter = new OpenCodeExecutionAdapter({
+    executable: process.execPath, bwrapPath: detection.path, env: { XDG_DATA_HOME: data },
+  });
   const commands = adapter as unknown as {
-    resolveBwrapPath(): string;
     checkConfig(): Promise<void>;
     runContainedCommand(options: {
       workingDirectory: string;
@@ -300,7 +309,6 @@ test('OpenCode model catalog reports cleanup failures without losing the catalog
       onStderrLine(line: string): void;
     }): Promise<{ exitCode: number; closeSignal: null; processCleanup: { verified: boolean } }>;
   };
-  t.mock.method(commands, 'resolveBwrapPath', () => '/bin/true');
   t.mock.method(commands, 'checkConfig', async () => {});
 
   let failure: 'none' | 'overlay' | 'root' = 'none';
@@ -309,6 +317,7 @@ test('OpenCode model catalog reports cleanup failures without losing the catalog
   let overlay = '';
   const runCatalog: typeof commands.runContainedCommand = async ({ workingDirectory, onStdoutLine, onStderrLine }) => {
     neutralRoot = path.dirname(workingDirectory);
+    catalogRoots.add(neutralRoot);
     overlay = path.join(neutralRoot, 'storage', 'opencode-data', 'model-catalog');
     assert.ok(existsSync(overlay));
     if (failure === 'overlay') chmodSync(overlay, 0o750);

@@ -1,9 +1,10 @@
+import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { printConfig } from './opencode-config-fixture.mjs';
 
-const [trace, scenario, command, ...args] = process.argv.slice(2);
+const [trace, scenario, originalDatabase, command, ...args] = process.argv.slice(2);
 const record = value => appendFileSync(trace, JSON.stringify({ ...value, pid: process.pid, ppid: process.ppid }) + '\n');
 record({ command, args });
 if (command === '--version') {
@@ -21,14 +22,32 @@ if (command === '--version') {
       record({ extension: id });
     }
   }
-  const database = path.join(process.env.XDG_DATA_HOME, 'opencode', args.includes('black-gravity-write') ? 'opencode.db' : 'fixture-auth');
-  const authenticated = readFileSync(database, 'utf8') === 'synthetic-key';
-  record({ authenticated });
+  const nativeData = path.join(process.env.XDG_DATA_HOME, 'opencode');
+  const write = args.includes('black-gravity-write');
+  let authenticated;
+  if (write) {
+    const database = path.join(nativeData, 'opencode.db');
+    assert.ok(originalDatabase && !existsSync(originalDatabase), 'the original fixture database must not be exposed');
+    assert.ok(existsSync(database), 'the effective data directory must contain the prepared database');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(database);
+    try {
+      authenticated = db.prepare("SELECT json_extract(value, '$.key') AS key FROM credential WHERE id = ?")
+        .get('fixture')?.key === 'synthetic-key';
+      db.prepare('UPDATE credential SET value = ? WHERE id = ?').run('{"key":"synthetic-task-key"}', 'fixture');
+    } finally {
+      db.close();
+    }
+    record({ authenticated, database });
+  } else {
+    authenticated = readFileSync(path.join(nativeData, 'fixture-auth'), 'utf8') === 'synthetic-key';
+    record({ authenticated });
+  }
   if (command === 'models') {
     console.log('fixture/model');
   } else if (command === 'run') {
     for await (const _ of process.stdin) { /* consume prompt */ }
-    if (args.includes('black-gravity-write')) {
+    if (write) {
       console.log(JSON.stringify({ type: 'tool_use', part: { tool: 'patch', state: { status: 'completed' } } }));
     }
     console.log(JSON.stringify({ type: 'text', part: { text: authenticated ? 'authenticated' : 'no credential' } }));

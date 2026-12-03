@@ -1,13 +1,15 @@
-import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, type Stats } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import path from 'node:path';
 import { LINUX_SYSTEM_ROOTS } from './linux-executor.js';
 import { BridgeError, OPENCODE_WRITE_DATA_DIRECTORY } from './types.js';
 
 export const OPENCODE_WRITE_UNCONTAINED = 'OPENCODE_WRITE_UNCONTAINED';
+export const OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED = 'OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED';
 export const OPEN_CODE_RUNTIME = '/run/black-gravity-opencode';
 export const OPEN_CODE_NATIVE_DATA = `${OPEN_CODE_RUNTIME}/data/opencode`;
 export const OPEN_CODE_DATABASE = `${OPEN_CODE_NATIVE_DATA}/opencode.db`;
 export const OPEN_CODE_ORIGINAL_DATA = `${OPEN_CODE_RUNTIME}/original`;
+export const OPEN_CODE_SQLITE_MASK = `${OPEN_CODE_RUNTIME}/sqlite-mask`;
 const runtime = OPEN_CODE_RUNTIME;
 const databaseFiles = ['opencode.db', 'opencode.db-wal', 'opencode.db-shm', 'opencode.db-journal'];
 const writeSafety = 'OpenCode 2.4.3 can remove worktrees with its file-edit permission, so write tasks require filesystem containment. agy remains available for write tasks.';
@@ -101,6 +103,46 @@ function privateDirectory(directory: string) {
   return stat;
 }
 
+function sameIdentity(left: Stats, right: Stats): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function ownedFile(stat: Stats, device: number): boolean {
+  return stat.dev === device && stat.uid === process.getuid!() && stat.nlink === 1 && (stat.mode & 0o022) === 0;
+}
+
+function whiteout(stat: Stats): boolean {
+  return stat.isCharacterDevice() && stat.rdev === 0 && stat.uid === process.getuid!() && (stat.mode & 0o022) === 0;
+}
+
+// The caller holds the runtime lock. Each cleanup is limited to the paths
+// claimed by this attempt; an unexpected entry prevents rmdir, never a sweep.
+function undoWritePreparation(steps: Array<() => void>, failure: BridgeError): void {
+  let incomplete = false;
+  for (const remove of steps.reverse()) {
+    try { remove(); } catch { incomplete = true; }
+  }
+  if (incomplete) throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED,
+    `Could not roll back the private OpenCode SQLite preparation. ${failure.message}`);
+}
+
+function removeOverlayScratch(work: string, device: number): void {
+  const scratch = path.join(work, 'work');
+  const stat = optionalStat(scratch);
+  if (!stat) return;
+  if (!stat.isDirectory() || stat.uid !== process.getuid!() || stat.dev !== device) throw openCodeWriteRuntimeError();
+  chmodSync(scratch, 0o700);
+  // OverlayFS can retain its internal temporary whiteout here after unmount.
+  for (const name of readdirSync(scratch)) {
+    const file = path.join(scratch, name);
+    const entry = optionalStat(file);
+    if (!entry) continue;
+    if (!/^#[0-9a-f]+$/.test(name) || !whiteout(entry) || entry.dev !== device) throw openCodeWriteRuntimeError();
+    unlinkSync(file);
+  }
+  rmdirSync(scratch);
+}
+
 function overlayDirectory(stateDirectory: string, key: string): string {
   if (!/^[a-z0-9-]{1,120}$/.test(key)) throw openCodeWriteRuntimeError();
   return path.join(stateDirectory, OPENCODE_WRITE_DATA_DIRECTORY, key);
@@ -116,8 +158,9 @@ export function removeOpenCodeWriteOverlay(stateDirectory: string, key: string):
     if (!optionalStat(directory)) return;
     privateDirectory(directory);
     assertUnaliasedOpenCodePaths([directory]);
-    const work = path.join(directory, 'work');
-    if (optionalStat(work)) {
+    for (const name of ['work', 'sqlite-mask-work']) {
+      const work = path.join(directory, name);
+      if (!optionalStat(work)) continue;
       const workStat = privateDirectory(work);
       // OverlayFS leaves its scratch directory mode 000 after unmount.
       const scratch = path.join(work, 'work');
@@ -129,7 +172,7 @@ export function removeOpenCodeWriteOverlay(stateDirectory: string, key: string):
     }
     rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   } catch {
-    throw new BridgeError('OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED', 'Could not remove the private OpenCode data layer.');
+    throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, 'Could not remove the private OpenCode data layer.');
   }
 }
 
@@ -148,6 +191,24 @@ export function openCodeWriteSandbox(
   config: string,
   env: NodeJS.ProcessEnv,
   runtimeState: Omit<OpenCodeWriteRuntime, 'acquire'>,
+) {
+  const undo: Array<() => void> = [];
+  try {
+    return configureWriteSandbox(copy, executable, config, env, runtimeState, undo);
+  } catch (error) {
+    const failure = error instanceof BridgeError ? error : openCodeWriteRuntimeError();
+    undoWritePreparation(undo, failure);
+    throw failure;
+  }
+}
+
+function configureWriteSandbox(
+  copy: string,
+  executable: string,
+  config: string,
+  env: NodeJS.ProcessEnv,
+  runtimeState: Omit<OpenCodeWriteRuntime, 'acquire'>,
+  undo: Array<() => void>,
 ) {
   const nativeDirectory = openCodeNativeDataDirectory(env);
   if (!runtimeState.protectedRoots.every(root => path.isAbsolute(root))) throw openCodeWriteRuntimeError();
@@ -188,7 +249,12 @@ export function openCodeWriteSandbox(
   accessSync(lower, constants.R_OK | constants.X_OK);
   if ((origin.mode & 0o022n) !== 0n) throw nativeModeError();
   for (const { name, file, stat } of nativeFiles) {
-    accessSync(file, constants.R_OK);
+    try { accessSync(file, constants.R_OK); }
+    catch (error) {
+      // The last native SQLite connection can remove its sidecars here.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
     if ((stat.mode & 0o022) !== 0) throw nativeModeError(name);
   }
 
@@ -198,16 +264,51 @@ export function openCodeWriteSandbox(
   const parent = path.dirname(directory);
   mkdirSync(parent, { mode: 0o700, recursive: true });
   const storage = privateDirectory(parent);
+  let layerStat: Stats | undefined;
+  const guard = (entry: string, expected: Stats | undefined) => {
+    if (!sameIdentity(privateDirectory(parent), storage) ||
+        (entry !== directory && (!layerStat || !sameIdentity(privateDirectory(directory), layerStat))) || !expected ||
+        !sameIdentity(privateDirectory(entry), expected)) throw openCodeWriteRuntimeError();
+    assertUnaliasedOpenCodePaths([entry]);
+  };
+  const makeDirectory = (entry: string) => {
+    mkdirSync(entry, { mode: 0o700 });
+    let stat: Stats | undefined;
+    undo.push(() => { guard(entry, stat); rmdirSync(entry); });
+    stat = privateDirectory(entry);
+    return stat;
+  };
+  const writeNewFile = (file: string, content: string, container: Stats) => {
+    const fd = openSync(file, 'wx', 0o600);
+    let created: Stats | undefined;
+    undo.push(() => {
+      guard(path.dirname(file), container);
+      const stat = optionalStat(file);
+      if (!stat) return;
+      if (!created || !sameIdentity(stat, created) || !stat.isFile() ||
+          !ownedFile(stat, container.dev)) throw openCodeWriteRuntimeError();
+      unlinkSync(file);
+    });
+    try {
+      created = fstatSync(fd);
+      if (content) writeFileSync(fd, content, { flush: true });
+    } finally {
+      closeSync(fd);
+    }
+  };
+
   const created = !optionalStat(directory);
-  if (created) mkdirSync(directory, { mode: 0o700 });
-  privateDirectory(directory);
+  const claimedLayer = created ? makeDirectory(directory) : privateDirectory(directory);
+  layerStat = claimedLayer;
   const upper = path.join(directory, 'upper');
   const work = path.join(directory, 'work');
   if (created) {
-    mkdirSync(upper, { mode: 0o700 });
-    mkdirSync(work, { mode: 0o700 });
+    makeDirectory(upper);
+    makeDirectory(work);
   }
-  if (privateDirectory(upper).dev !== storage.dev || privateDirectory(work).dev !== storage.dev) {
+  const upperStat = privateDirectory(upper);
+  const workStat = privateDirectory(work);
+  if (upperStat.dev !== storage.dev || workStat.dev !== storage.dev) {
     throw openCodeWriteRuntimeError();
   }
   const ready = path.join(directory, 'lower-identity');
@@ -222,23 +323,74 @@ export function openCodeWriteSandbox(
         !main.isFile() || main.nlink !== 1 || main.uid !== process.getuid!() || (main.mode & 0o022) !== 0) {
       throw openCodeWriteRuntimeError();
     }
-    // A sidecar removed by SQLite may have no whiteout if the lower never had it.
-    // Reserve absent names in the private upper before the next mount so newer
-    // original WAL, SHM or rollback journal files cannot pair with this task DB.
+    // Retained SQLite data is opened through OverlayFS, so legacy whiteouts
+    // remain untouched even if the first preparation of the new mask fails.
     for (const name of databaseFiles.slice(1)) {
       const file = path.join(upper, name);
       const stat = optionalStat(file);
-      if (!stat) writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
-      else if (stat.uid !== process.getuid!() || stat.nlink !== 1 || (stat.mode & 0o022) !== 0 ||
-          (!stat.isFile() && !(stat.isCharacterDevice() && stat.rdev === 0))) throw openCodeWriteRuntimeError();
+      if (!stat) continue;
+      if (!whiteout(stat) && (!stat.isFile() || !ownedFile(stat, upperStat.dev))) throw openCodeWriteRuntimeError();
     }
   } else if (readdirSync(upper).length !== 0) {
     // A partially prepared SQLite snapshot is not safe to mount for a retry.
     throw openCodeWriteRuntimeError();
   }
+  if (fresh) {
+    if (!optionalStat(path.join(work, 'work'))) {
+      undo.push(() => { guard(work, workStat); removeOverlayScratch(work, workStat.dev); });
+    }
+    for (const name of databaseFiles) {
+      undo.push(() => {
+        guard(upper, upperStat);
+        const file = path.join(upper, name);
+        const stat = optionalStat(file);
+        if (!stat) return;
+        if (!stat.isFile() || !ownedFile(stat, upperStat.dev)) throw openCodeWriteRuntimeError();
+        unlinkSync(file);
+      });
+    }
+  }
+
+  // A higher-priority lower layer with permanent whiteouts hides SQLite names
+  // even if the service creates them after mount and the task removes its own.
+  const mask = path.join(directory, 'sqlite-mask');
+  const maskSeed = path.join(directory, 'sqlite-mask-seed');
+  const maskWork = path.join(directory, 'sqlite-mask-work');
+  const verifyMask = () => {
+    if (privateDirectory(mask).dev !== storage.dev || readdirSync(mask).length !== databaseFiles.length ||
+        !databaseFiles.every(name => {
+          const stat = lstatSync(path.join(mask, name));
+          return whiteout(stat);
+        })) throw openCodeWriteRuntimeError();
+  };
+  const maskArgs = [];
+  const needsMask = !optionalStat(mask);
+  if (needsMask) {
+    const seedStat = makeDirectory(maskSeed);
+    const maskWorkStat = makeDirectory(maskWork);
+    const maskStat = makeDirectory(mask);
+    undo.push(() => { guard(maskWork, maskWorkStat); removeOverlayScratch(maskWork, maskWorkStat.dev); });
+    for (const name of databaseFiles) {
+      writeNewFile(path.join(maskSeed, name), '', seedStat);
+      undo.push(() => {
+        guard(mask, maskStat);
+        const file = path.join(mask, name);
+        const stat = optionalStat(file);
+        if (!stat) return;
+        if (!whiteout(stat) || stat.dev !== maskStat.dev) throw openCodeWriteRuntimeError();
+        unlinkSync(file);
+      });
+    }
+    maskArgs.push('--overlay-src', maskSeed, '--overlay', mask, maskWork, OPEN_CODE_SQLITE_MASK);
+  } else {
+    verifyMask();
+  }
 
   const base = openCodeSandboxBase();
-  const overlay = ['--overlay-src', lower, '--overlay', upper, work, OPEN_CODE_NATIVE_DATA];
+  const overlay = ['--overlay-src', lower, '--overlay-src', mask, '--overlay', upper, work, OPEN_CODE_NATIVE_DATA];
+  const sourceArgs = ['--ro-bind', lower, OPEN_CODE_ORIGINAL_DATA,
+    '--setenv', 'BG_OPENCODE_SOURCE_IDENTITY', `${origin.dev}:${origin.ino}`];
+  const comparisonArgs = [...base, ...overlay, '--remount-ro', OPEN_CODE_NATIVE_DATA, ...sourceArgs];
   const args = [...base, '--share-net', '--ro-bind', executable, executable, '--ro-bind', config, config];
   // /etc/resolv.conf may target a file under the host's /run. Expose only that
   // regular file; the rest of the host runtime (including service sockets) is absent.
@@ -268,8 +420,24 @@ export function openCodeWriteSandbox(
   return {
     args: [...args, ...overlay],
     configArgs: args,
-    dataArgs: [...base, ...overlay, '--ro-bind', lower, OPEN_CODE_ORIGINAL_DATA],
+    overlayArgs: [...base, ...overlay],
+    comparisonArgs,
+    dataArgs: fresh || needsMask
+      ? [...base, ...maskArgs, ...sourceArgs, ...(fresh ? ['--bind', upper, OPEN_CODE_NATIVE_DATA] : [])]
+      : comparisonArgs,
     fresh,
-    markReady: () => writeFileSync(ready, identity, { flag: 'wx', mode: 0o600, flush: true }),
+    needsMask,
+    verifyPrepared: () => {
+      verifyMask();
+      const current = lstatSync(lower, { bigint: true });
+      const preparedUpper = privateDirectory(upper);
+      if (current.dev !== origin.dev || current.ino !== origin.ino ||
+          preparedUpper.dev !== upperStat.dev || preparedUpper.ino !== upperStat.ino) throw openCodeWriteRuntimeError();
+    },
+    markReady: () => {
+      guard(directory, claimedLayer);
+      writeNewFile(ready, identity, claimedLayer);
+    },
+    rollback: (failure: BridgeError) => undoWritePreparation(undo, failure),
   };
 }

@@ -22,7 +22,7 @@ import { appendMessage, deliveryModeSchema, extractAgentMessages, readMessages, 
 import { CliAdapter, handoffContext, taskPrompt, type Model } from './cli-adapter.js';
 import { AgyExecutionAdapter, MAX_DENIED_READS, type AgyExecutionHooks, type AgyExecutionResult } from './agy-execution-adapter.js';
 import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeExecutionResult } from './opencode-execution-adapter.js';
-import { removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
 import { currentTaskOwner, reconcileLaunchIdentity, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
@@ -5135,7 +5135,9 @@ export class TaskManager {
       return;
     }
     if (task.termination) {
-      await this.finalizeTask(task, task.termination);
+      const cleanupMessage = error instanceof BridgeError && error.code === OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED
+        ? error.message : undefined;
+      await this.finalizeTask(task, task.termination, undefined, cleanupMessage);
       return;
     }
     const rawCode = error instanceof BridgeError ? error.code : fallbackCode;

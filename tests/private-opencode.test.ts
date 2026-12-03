@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
 import { detectBubblewrap } from '../src/linux-executor.js';
+import { OPEN_CODE_DATABASE } from '../src/opencode-write-sandbox.js';
 import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 
 const cli = fileURLToPath(new URL('../../tests/private-opencode-fixture.mjs', import.meta.url));
@@ -24,7 +26,7 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
   const extensions = ['dummy', 'black-gravity'];
   const markers = extensions.map(name => path.join(root, name + '.started'));
   for (const directory of [workingDirectory, config, data, ...['state', 'cache', 'tmp'].map(dir => path.join(root, dir))]) {
-    mkdirSync(directory, { recursive: true });
+    mkdirSync(directory, { recursive: true, ...(contained ? { mode: 0o700 } : {}) });
   }
   const configFile = path.join(config, 'opencode.json');
   const globalConfig = JSON.stringify({ mcp: { servers: Object.fromEntries(extensions.map((name, index) => [
@@ -32,9 +34,25 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
   ])) } });
   writeFileSync(configFile, globalConfig);
   const credential = path.join(data, contained ? 'opencode.db' : 'fixture-auth');
-  writeFileSync(credential, 'synthetic-key');
+  if (contained) {
+    writeFileSync(credential, '', { flag: 'wx', mode: 0o600 });
+    const db = new DatabaseSync(credential);
+    try {
+      db.exec(`
+        CREATE TABLE account (id, email, access_token, refresh_token, token_expiry);
+        CREATE TABLE control_account (email, url, access_token, refresh_token, token_expiry);
+        CREATE TABLE credential (id, integration_id, label, value);
+        INSERT INTO credential VALUES ('fixture', 'fixture-provider', 'Fixture connection', '{"key":"synthetic-key"}');
+      `);
+    } finally {
+      db.close();
+    }
+  } else {
+    writeFileSync(credential, 'synthetic-key');
+  }
+  const originalDatabase = contained ? readFileSync(credential) : undefined;
   const executor = new OpenCodeExecutionAdapter({
-    executable: process.execPath, prefixArgs: [cli, trace, scenario],
+    executable: process.execPath, prefixArgs: [cli, trace, scenario, contained ? credential : ''],
     containment: contained ? 'auto' : 'none', bwrapPath: bwrap?.bwrapPath,
     env: {
       HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: path.dirname(config), XDG_DATA_HOME: path.dirname(data),
@@ -50,7 +68,8 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
     assertIsolated: () => {
       assert.deepEqual(markers.map(marker => existsSync(marker)), [false, false], 'global MCP fixture processes started');
       assert.equal(readFileSync(configFile, 'utf8'), globalConfig);
-      assert.equal(readFileSync(credential, 'utf8'), 'synthetic-key');
+      if (originalDatabase) assert.deepEqual(readFileSync(credential), originalDatabase);
+      else assert.equal(readFileSync(credential, 'utf8'), 'synthetic-key');
     },
   };
 }
@@ -90,10 +109,13 @@ for (const [scenario, reason] of [
 test('a valid fixed write policy launches exactly one task', async t => {
   if (!requireOpenCodeOverlay(t)) return;
   const f = fixture(t, 'clean', true);
-  assert.equal((await f.run('write')).status, 'completed');
+  const result = await f.run('write');
+  assert.equal(result.status, 'completed');
   f.assertIsolated();
   assert.deepEqual(f.trace().filter(e => e.command).map(e => e.command), ['--version', 'debug', 'session', 'run']);
-  assert.deepEqual(f.trace().filter(e => 'authenticated' in e).map(e => e.authenticated), [true]);
+  assert.deepEqual(f.trace().filter(e => 'authenticated' in e).map(({ authenticated, database }) => ({ authenticated, database })),
+    [{ authenticated: true, database: OPEN_CODE_DATABASE }]);
+  assert.equal(result.openCodeCredentialCheck?.status, 'changed', 'the private credential update was visible to comparison');
 });
 
 test('OpenCode 2.4.3 write is refused before any subprocess without containment', async t => {

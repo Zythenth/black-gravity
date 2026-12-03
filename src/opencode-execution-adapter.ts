@@ -28,8 +28,8 @@ import {
   type ProcessContainment,
 } from './execution-contract.js';
 import { detectBubblewrap, parseBwrapStatus, resolveTrustedBwrap } from './linux-executor.js';
-import { assertUnaliasedOpenCodePaths, openCodeNativeDataDirectory, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, removeOpenCodeWriteOverlay, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
-import { compareOpenCodeWriteCredentials, prepareOpenCodeWriteData, type OpenCodeCredentialCheck } from './opencode-write-credentials.js';
+import { assertUnaliasedOpenCodePaths, openCodeNativeDataDirectory, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { compareOpenCodeWriteCredentials, openCodeWriteDataError, prepareOpenCodeWriteData, type OpenCodeCredentialCheck } from './opencode-write-credentials.js';
 import {
   countPidNamespaceMembers,
   expandMatchedTargets,
@@ -807,6 +807,45 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     return realExecutable;
   }
 
+  private async prepareWriteSandboxData(
+    bwrap: string, sandbox: ReturnType<typeof openCodeWriteSandbox>, signal?: AbortSignal,
+  ): Promise<void> {
+    const checkCancellation = () => {
+      if (!signal?.aborted) return;
+      const { code, message } = terminationError(terminationReason(signal));
+      throw new BridgeError(code, message);
+    };
+    try {
+      checkCancellation();
+      await prepareOpenCodeWriteData(bwrap, sandbox.dataArgs, sandbox.fresh);
+      checkCancellation();
+      try { sandbox.verifyPrepared(); }
+      catch { throw openCodeWriteDataError('unverified'); }
+      if (sandbox.fresh) {
+        try {
+          await execFileAsync(bwrap, [...sandbox.overlayArgs, '--remount-ro', '/', '--', '/bin/true'], {
+            cwd: '/', env: {}, timeout: OVERLAY_PROBE_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 4096,
+          });
+        } catch {
+          throw openCodeWriteDataError('mount');
+        }
+      } else if (sandbox.needsMask) {
+        // Verify the retained database through the new merged mount, with
+        // any legacy upper whiteouts left in place.
+        await prepareOpenCodeWriteData(bwrap, sandbox.comparisonArgs, false);
+      }
+      checkCancellation();
+      if (sandbox.fresh) {
+        try { sandbox.markReady(); }
+        catch { throw openCodeWriteDataError('unverified'); }
+      }
+    } catch (error) {
+      const failure = error instanceof BridgeError ? error : openCodeWriteDataError('unverified');
+      sandbox.rollback(failure);
+      throw failure;
+    }
+  }
+
   async execute(request: ExecutionRequest, context?: OpenCodeExecutionContext): Promise<OpenCodeExecutionResult> {
     assertExecutionCapabilities(request, this.capabilities);
     if (request.role === 'reviewer' && request.mode !== 'read-only') {
@@ -867,31 +906,20 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       let sandbox: ReturnType<typeof openCodeWriteSandbox> | undefined;
       if (runtime) {
         release = runtime.acquire();
-        try {
-          sandbox = openCodeWriteSandbox(request.workingDirectory, executable, config.directory, env, runtime);
-        } catch (error) {
-          if (error instanceof BridgeError) throw error;
-          throw openCodeWriteRuntimeError();
-        }
+        sandbox = openCodeWriteSandbox(request.workingDirectory, executable, config.directory, env, runtime);
       }
       try {
-        if (sandbox) {
-          try {
-            await prepareOpenCodeWriteData(bwrapPath!, sandbox.dataArgs, sandbox.fresh);
-            if (sandbox.fresh) sandbox.markReady();
-          } catch {
-            throw openCodeWriteRuntimeError();
-          }
-        }
+        if (sandbox) await this.prepareWriteSandboxData(bwrapPath!, sandbox, context?.signal);
         await this.checkConfig(request.workingDirectory, env, config.directory, bwrapPath, context?.signal, sandbox?.configArgs);
       } catch (error) {
-        if (!context?.signal?.aborted) throw error;
+        if (!context?.signal?.aborted ||
+            (error instanceof BridgeError && error.code === OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED)) throw error;
         const reason = terminationReason(context.signal);
         return { taskId: request.taskId, status: reason, error: terminationError(reason) };
       }
       const result = await this.executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools, sandbox?.args);
       if (!sandbox) return result;
-      const openCodeCredentialCheck = await compareOpenCodeWriteCredentials(bwrapPath!, sandbox.dataArgs, result.processCleanup?.verified === true);
+      const openCodeCredentialCheck = await compareOpenCodeWriteCredentials(bwrapPath!, sandbox.comparisonArgs, result.processCleanup?.verified === true);
       return { ...result, openCodeCredentialCheck };
     } finally {
       try {
@@ -1997,6 +2025,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     const storage = path.join(config.root, 'storage');
     const key = 'model-catalog';
     let catalogFailure: string | undefined;
+    let preparationCleanupFailed = false;
     try {
       let sandbox: ReturnType<typeof openCodeWriteSandbox>;
       try {
@@ -2006,10 +2035,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         // The same overlay layout and path checks as a turn, rooted entirely in this probe's temporary directory.
         sandbox = openCodeWriteSandbox(cwd, executable, config.directory, env,
           { stateDirectory: storage, key, protectedRoots: [source, state] });
-        const probe = this.wrapWithContainment(bwrap, cwd, '/bin/true', [], sandbox.args);
-        await execFileAsync(probe.command, probe.args, {
-          cwd, env, timeout: OVERLAY_PROBE_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 4096,
-        });
+        await this.prepareWriteSandboxData(bwrap, sandbox);
       } catch (error) {
         if (error instanceof BridgeError) throw error;
         throw openCodeWriteRuntimeError();
@@ -2045,6 +2071,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         throw new BridgeError('MODEL_NOT_AVAILABLE', `Model is not listed by opencode: ${redactChild(model, childSecrets)}`);
       }
     } catch (error) {
+      preparationCleanupFailed = error instanceof BridgeError && error.code === OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED;
       // On a double failure, retain only known public codes. Subprocess and
       // filesystem errors can contain configuration paths or raw output.
       const publicCodes = [
@@ -2056,26 +2083,28 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         : ' The model catalog check also failed.';
       throw error;
     } finally {
-      try {
-        removeOpenCodeWriteOverlay(storage, key);
-      } catch {
-        // Even removing the parent would bypass the overlay cleanup guard.
-        throw new BridgeError('OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED',
-          'Could not remove the private OpenCode model catalog overlay. The temporary directory was preserved for diagnosis.' +
-          (catalogFailure ?? ''));
-      }
-      try {
-        const root = lstatSync(config.root, { throwIfNoEntry: false });
-        if (root) {
-          if (!root.isDirectory() || root.uid !== process.getuid!() || (root.mode & 0o777) !== 0o700 ||
-              realpathSync(config.root) !== config.root) throw new Error('Unexpected temporary model catalog root');
-          assertUnaliasedOpenCodePaths([config.root]);
-          rmSync(config.root, { recursive: true, force: true });
+      if (!preparationCleanupFailed) {
+        try {
+          removeOpenCodeWriteOverlay(storage, key);
+        } catch {
+          // Even removing the parent would bypass the overlay cleanup guard.
+          throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED,
+            'Could not remove the private OpenCode model catalog overlay. The temporary directory was preserved for diagnosis.' +
+            (catalogFailure ?? ''));
         }
-      } catch {
-        throw new BridgeError('OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED',
-          'Could not remove the neutral temporary OpenCode model catalog root after overlay cleanup.' +
-          (catalogFailure ?? ''));
+        try {
+          const root = lstatSync(config.root, { throwIfNoEntry: false });
+          if (root) {
+            if (!root.isDirectory() || root.uid !== process.getuid!() || (root.mode & 0o777) !== 0o700 ||
+                realpathSync(config.root) !== config.root) throw new Error('Unexpected temporary model catalog root');
+            assertUnaliasedOpenCodePaths([config.root]);
+            rmSync(config.root, { recursive: true, force: true });
+          }
+        } catch {
+          throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED,
+            'Could not remove the neutral temporary OpenCode model catalog root after overlay cleanup.' +
+            (catalogFailure ?? ''));
+        }
       }
     }
   }
