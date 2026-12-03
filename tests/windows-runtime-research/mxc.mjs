@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { argumentsFor, cases, classifyProject, writeFrameworkTests, writeProject } from './matrix.mjs';
 import { codeIntegrity, signatures, tokenReader, windowsHost } from './mxc-evidence.mjs';
 import { adversarial } from './adversarial.mjs';
+import { policyEvidence, processContainerPolicy } from './processcontainer-policy.mjs';
 
 const requested = process.argv.slice(2);
 const adversarialOnly = requested.includes('--adversarial');
@@ -28,6 +29,7 @@ process.env.TEMP = process.env.TMP = root;
 const reportPath = path.join(root, 'report.json');
 const sdkRoot = path.resolve(sdkDirectory, 'node_modules', '@microsoft', 'mxc-sdk');
 const report = { started: new Date().toISOString(), mode, adversarialOnly, node: process.version, uv: process.versions.uv, rows: [] };
+report.processContainerPolicy = policyEvidence;
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
 const diagnostic = error => ({ code: error.code, message: error.message, stdout: error.stdout, stderr: error.stderr });
 console.log(`Report: ${reportPath}`);
@@ -158,21 +160,12 @@ try {
   const native = await import('../../dist/src/windows-executor.js');
   const portable = await import('../../dist/src/portable-node.js');
   const frameworks = new Map();
-  const profiles = { processcontainer: { type: 'processcontainer' } };
+  const profiles = {};
 
-  async function run(backend, executable, args, work, options = {}) {
-    const { network = false, timeout = 25, denied = [], includeGit = false } = options;
-    if (backend === 'lpac-portable') {
-      const result = await native.executeWindowsTest({ executable, args }, work, {
-        timeoutSeconds: timeout, windowsNodeRuntime: 'portable', portableNodeCacheDirectory: cacheDirectory,
-        stateDirectory, includeGit, maxRuntimeBytes: 256 * 1024 * 1024, maxRuntimeFiles: 20000,
-        sandbox: { readPaths: [], writePaths: [], network, childProcesses: true, maxOutputChars: 16000 },
-      });
-      return { ...result, requestedNetwork: network };
-    }
+  function mxcRequest(backend, executable, args, work, { network = false, timeout = 25, denied = [] } = {}) {
     const guest = backend === 'wslc';
-    const request = {
-      containment: profiles[backend],
+    return {
+      ...(guest ? { containment: profiles.wslc } : processContainerPolicy),
       command: commandLine(executable, args, guest),
       workingDirectory: work, timeoutMs: timeout * 1000,
       filesystem: {
@@ -187,7 +180,19 @@ try {
         PATHEXT: '.COM;.EXE;.BAT;.CMD', TEMP: work, TMP: work, LOCALAPPDATA: work, USERPROFILE: work, HOME: work,
       } }),
     };
-    const outcome = await sdkApi.run(request);
+  }
+
+  async function run(backend, executable, args, work, options = {}) {
+    const { network = false, timeout = 25, includeGit = false } = options;
+    if (backend === 'lpac-portable') {
+      const result = await native.executeWindowsTest({ executable, args }, work, {
+        timeoutSeconds: timeout, windowsNodeRuntime: 'portable', portableNodeCacheDirectory: cacheDirectory,
+        stateDirectory, includeGit, maxRuntimeBytes: 256 * 1024 * 1024, maxRuntimeFiles: 20000,
+        sandbox: { readPaths: [], writePaths: [], network, childProcesses: true, maxOutputChars: 16000 },
+      });
+      return { ...result, requestedNetwork: network };
+    }
+    const outcome = await sdkApi.run(mxcRequest(backend, executable, args, work, options));
     return { ...outcome, output: outcome.stdout + '\n' + outcome.stderr, requestedNetwork: network };
   }
 
@@ -195,11 +200,13 @@ try {
   for (const backend of matrix) {
     const guest = backend === 'wslc';
     const node = guest ? 'node' : process.execPath;
-    let readiness;
     if (backend === 'lpac-portable') {
-      readiness = await record(backend, 'portable-preparation', async () => ({
-        runtime: await portable.preparePortableNodeRuntime({ cacheDirectory }), outcome: 'passed',
-      }));
+      const readiness = await record(backend, 'portable-preparation', async () => {
+        try {
+          return { runtime: await portable.preparePortableNodeRuntime({ cacheDirectory }), outcome: 'passed' };
+        } catch (error) { return { error: diagnostic(error), outcome: 'unavailable' }; }
+      });
+      if (readiness.outcome !== 'passed') continue;
     } else if (!sdkApi) {
       await unavailable(backend, sdk.error ?? 'SDK could not be loaded');
       continue;
@@ -216,22 +223,34 @@ try {
       profiles.wslc = { type: 'wslc', config: { image: media.image, storagePath: path.join(root, 'wslc-store'),
         ...(media.imageTarPath ? { imageTarPath: media.imageTarPath } : {}) } };
     }
-    if (readiness && readiness.outcome !== 'passed') continue;
     const ready = await record(backend, 'launch', async () => {
       const work = await projectDirectory();
+      const processContainer = backend === 'processcontainer';
+      const args = processContainer ? ['--version'] : ['--require', './start.cjs', '--version'];
       let probe;
-      if (backend === 'processcontainer') {
-        try { probe = sdkApi.probe({ containment: profiles[backend], command: commandLine(node, ['--version'], false), network: netOff }); }
+      if (processContainer) {
+        try { probe = sdkApi.probe(mxcRequest(backend, node, args, work)); }
         catch (error) { probe = { error: diagnostic(error) }; }
       }
       try {
         // An image may be downloaded only in this synthetic WSLC preparation run.
-        const result = await run(backend, node, ['--require', './start.cjs', '--version'], work,
+        const result = await run(backend, node, args, work,
           { network: guest && !imageTar, timeout: guest ? 240 : 25 });
-        return { ...result, probe, outcome: result.exitCode === 0 && !result.error ? 'passed' : 'failed' };
-      } catch (error) { return { probe, error: diagnostic(error), outcome: 'unavailable-or-failed' }; }
+        return { ...result, args, probe, outcome: result.exitCode === 0 && !result.error ? 'passed' : 'failed' };
+      } catch (error) {
+        return { args, probe, error: diagnostic(error), outcome: backend === 'lpac-portable' ? 'unavailable' : 'unavailable-or-failed' };
+      }
     });
     if (ready.outcome !== 'passed') continue;
+    if (backend === 'processcontainer') {
+      await record(backend, 'node-script-startup', async () => {
+        const work = await projectDirectory();
+        const args = ['./start.cjs'];
+        const result = await run(backend, node, args, work);
+        const passed = result.exitCode === 0 && result.output.includes('PROJECT_STARTED');
+        return { ...result, args, outcome: passed ? 'passed' : 'failed' };
+      });
+    }
     if (measure) {
       await measure({ backend, guest, run: (args, work) => run(backend, node, args, work) });
       await record(backend, 'detached-tree', async () => {
@@ -420,6 +439,12 @@ try {
         const at = Date.parse(event.utc);
         return at >= Date.parse(row.started) && at <= Date.parse(row.finished);
       }).map(event => event.record);
+    }
+    for (const row of report.rows.filter(row => row.backend === 'lpac-portable' && row.outcome === 'unavailable')) {
+      const events = report.codeIntegrity.records.filter(event =>
+        [3033, 3077].includes(event.id) && /black-gravity-inspector-[^<]*inspector\.exe/i.test(event.xml) &&
+        Date.parse(event.utc) >= Date.parse(row.started) - 1000 && Date.parse(event.utc) <= Date.parse(row.finished) + 1000);
+      if (events.length) row.inspectorCodeIntegrityBlocks = events.map(event => event.record);
     }
   } catch (error) { report.codeIntegrity = { error: diagnostic(error) }; }
   await save();

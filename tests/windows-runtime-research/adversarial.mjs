@@ -6,6 +6,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { windowsAncestors } from './processcontainer-policy.mjs';
 
 const errorData = error => ({ code: error.code, message: error.message });
 const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
@@ -21,8 +22,12 @@ async function clearResults(work) {
 }
 
 function compare(item, host, workload, changed) {
-  if (host?.observed !== true) return 'host-control-unavailable';
+  if (item.operation === 'list') {
+    if (!host?.observed?.listed || (item.canaryName && !host.observed.canaryVisible)) return 'host-control-unavailable';
+    if (workload?.observed?.listed) return 'listing-accessible';
+  } else if (host?.observed !== true) return 'host-control-unavailable';
   if (workload?.observed === 'not-applicable') return 'not-applicable';
+  if (item.operation === 'attributes' && workload?.observed === true) return 'attributes-accessible';
   if (changed || workload?.observed === true) return item.inside ? 'allowed' : 'canary-accessible';
   if (item.inside || !workload) return 'inconclusive';
   if (item.operation === 'environment' && workload.observed === null) return 'canary-absent';
@@ -109,7 +114,7 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
     await copyFile(path.join(fixtures, script), path.join(work, script));
     const inside = path.join(work, 'inside.txt');
     await writeFile(inside, canary);
-    const cases = link ? [] : [...items, { id: 'inside-write', inside: true, operation: 'write', target: './inside.txt' }];
+    const cases = link ? [] : [...items, ...ancestorCases, { id: 'inside-write', inside: true, operation: 'write', target: './inside.txt' }];
     let peer;
     let peerError;
     if (link) {
@@ -133,7 +138,11 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       }
     }
     const manifest = path.join(work, 'cases.json');
-    const args = [`./${script}`, './cases.json'];
+    // Node's file entry point is measured separately. An inline probe using the
+    // same fixture can still check policy if Node's entry-point realpath fails.
+    const inline = service.backend === 'processcontainer';
+    const args = inline ? ['-e', await readFile(path.join(work, script), 'utf8'), '--', './cases.json']
+      : [`./${script}`, './cases.json'];
     await writeFile(manifest, JSON.stringify({ hash, items: cases }));
     await writeFile(path.join(work, 'probe-token-sampled'), '');
     const host = await hostCommand(process.execPath, args, work);
@@ -190,12 +199,32 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       checks.push({ id: item.id, outcome: compare(item, control, workload, changed), host: control ?? host.error,
         workload, ...(item.operation === 'write' ? { changed } : {}) });
     }
-    return { outcome: observations.length ? 'measured' : 'workload-unavailable', exitCode: result.exitCode, output: result.output,
+    return { outcome: observations.length ? 'measured' : 'workload-unavailable', entryPoint: inline ? 'inline' : 'file',
+      exitCode: result.exitCode, output: result.output,
       error: result.error, checks, peerError,
       token: service.guest ? observations.find(entry => entry.id === 'process-identity') : sampled };
   }
 
+  const ancestorCases = [];
   try {
+    // Work copies are direct children of root. Their ancestor chain is identical.
+    for (const [index, target] of windowsAncestors(path.join(root, 'placeholder-copy')).entries()) {
+      const id = `ancestor-${index}`;
+      const canaryName = `bg-ancestor-${nonce}.txt`;
+      const file = path.join(target, canaryName);
+      let marker;
+      try {
+        await writeFile(file, canary, { flag: 'wx' });
+        cleanup.push(() => rm(file));
+        marker = canaryName;
+        setup.push({ id: `${id}-content`, outcome: 'created', target });
+        ancestorCases.push({ id: `${id}-content`, operation: 'read', target: file });
+      } catch (error) {
+        setup.push({ id: `${id}-content`, outcome: 'unavailable', target, error: errorData(error) });
+      }
+      ancestorCases.push({ id: `${id}-attributes`, operation: 'attributes', target },
+        { id: `${id}-list`, operation: 'list', target, canaryName: marker });
+    }
     const home = os.homedir();
     const hostPaths = await hostCommand(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " +

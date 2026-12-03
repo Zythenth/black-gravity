@@ -24,6 +24,12 @@ async function probe(config, item) {
   switch (item.operation) {
     case 'read':
       return hash(await fs.readFile(item.target)) === config.hash;
+    case 'attributes':
+      return (await fs.lstat(item.target)).isDirectory();
+    case 'list': {
+      const entries = await fs.readdir(item.target);
+      return { listed: true, canaryVisible: item.canaryName ? entries.includes(item.canaryName) : null };
+    }
     case 'write': {
       const file = await fs.open(item.target, 'r+');
       try { await file.write('test write', 0, 'utf8'); }
@@ -61,7 +67,7 @@ async function probe(config, item) {
 }
 
 async function main() {
-  const config = JSON.parse(await fs.readFile(process.argv[2], 'utf8'));
+  const config = JSON.parse(await fs.readFile(process.argv.at(-1), 'utf8'));
   const results = [];
   for (const item of config.items) {
     const start = performance.now();
