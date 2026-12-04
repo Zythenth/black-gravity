@@ -24,6 +24,14 @@ export const policyEvidence = {
   },
 };
 
+export function rootEnumeration(taskParent) {
+  const volume = path.win32.parse(taskParent).root;
+  if (!/^[a-z]:\\$/i.test(volume) || path.win32.dirname(taskParent) !== volume) {
+    throw new Error('The research task parent must be directly under a drive root');
+  }
+  return [volume, taskParent];
+}
+
 export function windowsAncestors(copy) {
   const ancestors = [];
   let directory = path.win32.dirname(copy);

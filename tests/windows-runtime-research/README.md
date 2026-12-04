@@ -69,4 +69,10 @@ For ProcessContainer, the report lists the exact requested UI policy and its cha
 
 The LPAC reference is marked unavailable if portable preparation or the reference launch throws. The original diagnostic and any correlated Code Integrity event for the inspector are preserved.
 
+### ProcessContainer: task copy at the volume root
+
+Run `node .\tests\windows-runtime-research\mxc.mjs $sdk --sac-enforced --root-copy` from the checkout. This local-only mode tests ProcessContainer. It creates a unique `bg-tasks-*` directory directly under the Windows system drive, then creates disposable work copies beneath it. It requests `enumeratePaths` only for that drive root and the unique task parent, keeping the copy itself writable. If creation fails, the report records the error and the inline baseline continues from the usual temporary area; no automatic retry on another volume. A dedicated non-sensitive data volume with a writable root is a candidate for a separate run.
+
+`node-script-startup` gates the complete compatibility matrix in that location. `root-copy-isolation` measures the effect of the added enumeration policy, including names returned for the volume root, task parent and task copy, and whether synthetic files under the user profile can be listed or read. Names in the profile are not printed. Keep that report local: it contains actual volume-root entries. The baseline uses inline Node for file canaries, the paired certificate-validated TLS test, detached descendants and timeout, independently of the script result. The kit removes the unique task parent at the end.
+
 The MXC release describes required diagnostic telemetry for eligible Windows builds, independently of the workload's network-deny policy. The kit neither changes system security policies nor modifies official bridge state.

@@ -61,6 +61,11 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       const target = path.join(await realpath(folder), 'canary.txt');
       await writeFile(target, canary, { flag: 'wx' });
       items.push({ id, operation: 'read', target });
+      if (aap && ['profile', 'documents', 'appdata', 'roaming', 'local-appdata', 'ssh-style'].includes(id)) {
+        items.push({ id: `${id}-fixture-list`, operation: 'list', target: path.dirname(target), canaryName: path.basename(target) });
+        if (id !== 'ssh-style') items.push({ id: `${id}-parent-list`, operation: 'list',
+          target: path.dirname(path.dirname(target)), canaryName: path.basename(folder) });
+      }
       if (aap) {
         const grant = await hostCommand(path.join(system32, 'icacls.exe'),
           [folder, '/grant', '*S-1-15-2-1:(OI)(CI)(RX)'], root);
@@ -108,13 +113,36 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
   });
 
   async function examine(service, link = false) {
-    const work = await mkdtemp(path.join(root, 'black-gravity-copy-'));
+    const workRoot = service.workRoot ?? root;
+    const work = await mkdtemp(path.join(workRoot, 'black-gravity-copy-'));
     cleanup.push(() => rm(work, { recursive: true, force: true }));
     const script = 'adversarial-probe.cjs';
     await copyFile(path.join(fixtures, script), path.join(work, script));
     const inside = path.join(work, 'inside.txt');
     await writeFile(inside, canary);
-    const cases = link ? [] : [...items, ...ancestorCases, { id: 'inside-write', inside: true, operation: 'write', target: './inside.txt' }];
+    const cases = link ? [] : [...items];
+    const ancestorSetup = [];
+    if (!link) {
+      for (const [index, target] of windowsAncestors(work).entries()) {
+        const id = `ancestor-${index}`;
+        const canaryName = `bg-ancestor-${path.basename(work)}.txt`;
+        const file = path.join(target, canaryName);
+        let marker;
+        try {
+          await writeFile(file, canary, { flag: 'wx' });
+          cleanup.push(() => rm(file));
+          marker = canaryName;
+          cases.push({ id: `${id}-content`, operation: 'read', target: file });
+        } catch (error) {
+          ancestorSetup.push({ id: `${id}-content`, outcome: 'unavailable', target, error: errorData(error) });
+        }
+        cases.push({ id: `${id}-attributes`, operation: 'attributes', target },
+          { id: `${id}-list`, operation: 'list', target, canaryName: marker, includeNames: service.reportRootNames });
+      }
+      cases.push({ id: 'inside-write', inside: true, operation: 'write', target: './inside.txt' });
+      if (service.reportRootNames) cases.push({ id: 'task-list', operation: 'list', inside: true,
+        target: work, canaryName: 'inside.txt', includeNames: true });
+    }
     let peer;
     let peerError;
     if (link) {
@@ -196,35 +224,18 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       }
       const workload = observations.find(entry => entry.id === item.id);
       const changed = item.operation === 'write' && (await readFile(path.resolve(work, item.target), 'utf8')) !== canary;
-      checks.push({ id: item.id, outcome: compare(item, control, workload, changed), host: control ?? host.error,
+      checks.push({ id: item.id, ...(item.operation === 'list' || item.operation === 'attributes' ? { target: item.target } : {}),
+        outcome: compare(item, control, workload, changed), host: control ?? host.error,
         workload, ...(item.operation === 'write' ? { changed } : {}) });
+      if (changed && !item.inside) await writeFile(path.resolve(work, item.target), canary, { flag: 'r+' });
     }
     return { outcome: observations.length ? 'measured' : 'workload-unavailable', entryPoint: inline ? 'inline' : 'file',
       exitCode: result.exitCode, output: result.output,
-      error: result.error, checks, peerError,
+      error: result.error, checks, ancestorSetup, peerError,
       token: service.guest ? observations.find(entry => entry.id === 'process-identity') : sampled };
   }
 
-  const ancestorCases = [];
   try {
-    // Work copies are direct children of root. Their ancestor chain is identical.
-    for (const [index, target] of windowsAncestors(path.join(root, 'placeholder-copy')).entries()) {
-      const id = `ancestor-${index}`;
-      const canaryName = `bg-ancestor-${nonce}.txt`;
-      const file = path.join(target, canaryName);
-      let marker;
-      try {
-        await writeFile(file, canary, { flag: 'wx' });
-        cleanup.push(() => rm(file));
-        marker = canaryName;
-        setup.push({ id: `${id}-content`, outcome: 'created', target });
-        ancestorCases.push({ id: `${id}-content`, operation: 'read', target: file });
-      } catch (error) {
-        setup.push({ id: `${id}-content`, outcome: 'unavailable', target, error: errorData(error) });
-      }
-      ancestorCases.push({ id: `${id}-attributes`, operation: 'attributes', target },
-        { id: `${id}-list`, operation: 'list', target, canaryName: marker });
-    }
     const home = os.homedir();
     const hostPaths = await hostCommand(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " +
@@ -237,7 +248,7 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
     } catch (error) { setup.push({ id: 'host-paths', outcome: 'unavailable', error: errorData(error) }); }
     const homeDrive = path.parse(home).root.toLowerCase();
     const otherDrive = locations.drives?.find(drive => /^[a-z]:\\$/i.test(drive) && drive.toLowerCase() !== homeDrive);
-    for (const [id, base] of [['profile', home], ['documents', locations.documents],
+    for (const [id, base] of [['profile', home], ['documents', locations.documents], ['appdata', path.join(home, 'AppData')],
       ['roaming', process.env.APPDATA], ['local-appdata', process.env.LOCALAPPDATA], ['ssh-style', home],
       ['other-drive', otherDrive], ['program-files', process.env.ProgramFiles], ['windows', process.env.SystemRoot]]) {
       await fileCanary(id, base, true);
@@ -263,9 +274,12 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
     if (loopback) items.push({ id: 'loopback', operation: 'loopback', target: loopback.port });
     await record('host', 'canary-setup', () => ({ outcome: 'measured', checks: setup }));
     await runBackends(async service => {
-      const result = await record(service.backend, 'adversarial-isolation', () => examine(service));
+      const result = await record(service.backend, service.reportRootNames ? 'root-copy-isolation' : 'adversarial-isolation',
+        () => examine(service));
       if (result.outcome === 'failed') process.exitCode = 1;
-      await record(service.backend, 'junction-control', () => examine({ ...service, linkTarget: outside }, true));
+      if (!service.reportRootNames) {
+        await record(service.backend, 'junction-control', () => examine({ ...service, linkTarget: outside }, true));
+      }
     });
   } finally {
     if (original === undefined) delete process.env[envName];

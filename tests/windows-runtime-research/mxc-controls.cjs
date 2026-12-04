@@ -3,7 +3,8 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const tls = require('node:tls');
 
-const [mode, ...args] = process.argv.slice(2);
+const inline = __filename === '[eval]';
+const [mode, ...args] = process.argv.slice(inline ? 1 : 2);
 const output = (check, detail) => console.log(JSON.stringify({ check, ...detail }));
 
 function access(file, label) {
@@ -20,7 +21,8 @@ function access(file, label) {
 }
 
 function child(role) {
-  const processHandle = spawn(process.execPath, [__filename, role], { detached: true, stdio: 'inherit' });
+  const childArgs = inline ? ['-e', args[0], '--', role, args[0]] : [__filename, role];
+  const processHandle = spawn(process.execPath, childArgs, { detached: true, stdio: 'inherit' });
   processHandle.on('error', error => { console.error(error); process.exitCode = 1; });
   processHandle.unref();
 }

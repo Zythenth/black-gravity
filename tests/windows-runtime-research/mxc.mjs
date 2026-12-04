@@ -10,15 +10,18 @@ import { promisify } from 'node:util';
 import { argumentsFor, cases, classifyProject, writeFrameworkTests, writeProject } from './matrix.mjs';
 import { codeIntegrity, signatures, tokenReader, windowsHost } from './mxc-evidence.mjs';
 import { adversarial } from './adversarial.mjs';
-import { policyEvidence, processContainerPolicy } from './processcontainer-policy.mjs';
+import { policyEvidence, processContainerPolicy, rootEnumeration } from './processcontainer-policy.mjs';
 
 const requested = process.argv.slice(2);
+const rootCopy = requested.includes('--root-copy');
 const adversarialOnly = requested.includes('--adversarial');
-const [sdkDirectory, mode, imageTar, extra] = requested.filter(value => value !== '--adversarial');
+const [sdkDirectory, mode, imageTar, extra] = requested.filter(value => !['--adversarial', '--root-copy'].includes(value));
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 assert.ok(sdkDirectory && ['--github-runner', '--sac-enforced'].includes(mode) && !extra,
-  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [--adversarial] [local official Node image tar]');
+  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [--adversarial | --root-copy] [local official Node image tar]');
+assert.ok(!rootCopy || (mode === '--sac-enforced' && !adversarialOnly && !imageTar),
+  '--root-copy is a local ProcessContainer-only run; do not combine it with an image or --adversarial');
 if (mode === '--github-runner') assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(Number(process.versions.node.split('.')[0]), 24, 'Official Node 24 is required');
 
@@ -28,7 +31,7 @@ const root = await realpath(await mkdtemp(path.join(hostTemp, 'black-gravity-mxc
 process.env.TEMP = process.env.TMP = root;
 const reportPath = path.join(root, 'report.json');
 const sdkRoot = path.resolve(sdkDirectory, 'node_modules', '@microsoft', 'mxc-sdk');
-const report = { started: new Date().toISOString(), mode, adversarialOnly, node: process.version, uv: process.versions.uv, rows: [] };
+const report = { started: new Date().toISOString(), mode, adversarialOnly, rootCopy, node: process.version, uv: process.versions.uv, rows: [] };
 report.processContainerPolicy = policyEvidence;
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
 const diagnostic = error => ({ code: error.code, message: error.message, stdout: error.stdout, stderr: error.stderr });
@@ -62,6 +65,7 @@ const networkHost = 'registry.npmjs.org';
 const exec = promisify(execFile);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let sdkApi;
+let rootCopyParent;
 
 async function record(backend, project, action) {
   const started = new Date().toISOString();
@@ -89,8 +93,8 @@ function guestPath(file) {
   return `/mnt/${file[0].toLowerCase()}/${file.slice(3).replaceAll('\\', '/')}`;
 }
 
-async function projectDirectory() {
-  const work = await mkdtemp(path.join(root, 'black-gravity-copy-'));
+async function projectDirectory(workRoot = root) {
+  const work = await mkdtemp(path.join(workRoot, 'black-gravity-copy-'));
   await writeProject(work, false, fixtures);
   await copyFile(path.join(fixtures, 'mxc-controls.cjs'), path.join(work, 'mxc-controls.cjs'));
   return work;
@@ -113,7 +117,7 @@ async function hostCommand(executable, args, work, timeout = 15000) {
   }
 }
 
-const matrix = ['processcontainer', 'wslc', 'lpac-portable'];
+const matrix = rootCopy ? ['processcontainer'] : ['processcontainer', 'wslc', 'lpac-portable'];
 function unavailable(backend, reason) {
   return record(backend, 'preflight', () => ({ outcome: 'unavailable', error: reason }));
 }
@@ -150,7 +154,7 @@ try {
   const git = (await hostCommand(path.join(system, 'where.exe'), ['git.exe'], root)).output.split(/\r?\n/).find(line => /^[A-Z]:\\/i.test(line));
   const gitExec = git && await hostCommand(git, ['--exec-path'], root);
   const gitHome = gitExec?.exitCode === 0 ? path.resolve(gitExec.output.trim(), '..', '..', '..') : git && path.dirname(git);
-  const resolve = !adversarialOnly && await record('host', 'tls-positive', async () => {
+  const resolve = (!adversarialOnly || rootCopy) && await record('host', 'tls-positive', async () => {
     const [address] = await dns.resolve4(networkHost);
     const positive = await hostCommand(process.execPath, [path.join(fixtures, 'mxc-controls.cjs'), 'network', address, networkHost], root);
     const tls = observation(positive.output, 'tls');
@@ -161,11 +165,19 @@ try {
   const portable = await import('../../dist/src/portable-node.js');
   const frameworks = new Map();
   const profiles = {};
+  const controls = await readFile(path.join(fixtures, 'mxc-controls.cjs'), 'utf8');
+  const controlArgs = (backend, name, ...args) => backend !== 'processcontainer'
+    ? ['./mxc-controls.cjs', name, ...args]
+    : ['-e', controls, '--', name, ...(name === 'tree' ? [controls] : args)];
 
   function mxcRequest(backend, executable, args, work, { network = false, timeout = 25, denied = [] } = {}) {
     const guest = backend === 'wslc';
+    const enumerate = !guest && rootCopyParent && path.dirname(work) === rootCopyParent;
     return {
       ...(guest ? { containment: profiles.wslc } : processContainerPolicy),
+      ...(enumerate ? { containment: { ...processContainerPolicy.containment, config: {
+        ...processContainerPolicy.containment.config, filesystem: { enumeratePaths: rootEnumeration(rootCopyParent) },
+      } } } : {}),
       command: commandLine(executable, args, guest),
       workingDirectory: work, timeoutMs: timeout * 1000,
       filesystem: {
@@ -242,55 +254,43 @@ try {
       }
     });
     if (ready.outcome !== 'passed') continue;
-    if (backend === 'processcontainer') {
-      await record(backend, 'node-script-startup', async () => {
-        const work = await projectDirectory();
-        const args = ['./start.cjs'];
-        const result = await run(backend, node, args, work);
-        const passed = result.exitCode === 0 && result.output.includes('PROJECT_STARTED');
-        return { ...result, args, outcome: passed ? 'passed' : 'failed' };
+    let rootScriptPassed = false;
+    if (rootCopy) {
+      await record(backend, 'root-copy-setup', async () => {
+        const drive = path.parse(path.dirname(system)).root;
+        try {
+          rootCopyParent = await mkdtemp(path.join(drive, 'bg-tasks-'));
+          const enumeratePaths = rootEnumeration(rootCopyParent);
+          report.rootCopyPolicy = { enumeratePaths, risk: 'PSEC enumeration may expose directory and file names. This does not explicitly grant file content.' };
+          return { outcome: 'prepared', taskParent: rootCopyParent, enumeratePaths };
+        } catch (error) {
+          return { outcome: 'unavailable', error: diagnostic(error),
+            alternative: 'A non-sensitive dedicated data volume with a writable root; no automatic fallback or elevation.' };
+        }
       });
+    }
+    const workRoot = rootCopyParent ?? root;
+    if (backend === 'processcontainer') {
+      const startup = await record(backend, 'node-script-startup', async () => {
+        const work = await projectDirectory(workRoot);
+        const args = ['./start.cjs'];
+        try {
+          const result = await run(backend, node, args, work);
+          const passed = result.exitCode === 0 && result.output.includes('PROJECT_STARTED');
+          return { ...result, work, args, outcome: passed ? 'passed' : 'failed' };
+        } catch (error) { return { work, args, error: diagnostic(error), outcome: 'failed' }; }
+      });
+      rootScriptPassed = Boolean(rootCopyParent) && startup.outcome === 'passed';
     }
     if (measure) {
       await measure({ backend, guest, run: (args, work) => run(backend, node, args, work) });
-      await record(backend, 'detached-tree', async () => {
-        const hostWork = await projectDirectory();
-        const work = await projectDirectory();
-        const names = ['child-survived.txt', 'grandchild-survived.txt'];
-        const present = async directory => {
-          const found = [];
-          for (const name of names) {
-            try { if ((await stat(path.join(directory, name))).isFile()) found.push(name); }
-            catch (error) { if (error.code !== 'ENOENT') throw error; }
-          }
-          return found;
-        };
-        try {
-          const args = ['./mxc-controls.cjs', 'tree'];
-          const host = await hostCommand(process.execPath, args, hostWork);
-          const hostMarkers = await present(hostWork);
-          if (host.exitCode !== 0 || !observation(host.output, 'descendants-live') || hostMarkers.length !== names.length) {
-            return { outcome: 'host-control-unavailable', host, hostMarkers };
-          }
-          const result = await run(backend, node, args, work);
-          await delay(2400);
-          const live = observation(result.output, 'descendants-live');
-          const survivors = await present(work);
-          const remainingPids = guest ? null : (live?.pids ?? []).filter(pid => {
-            try { process.kill(pid, 0); return true; }
-            catch (error) { if (error.code === 'ESRCH') return false; throw error; }
-          });
-          const passed = result.exitCode === 0 && !result.error && live && !survivors.length && !remainingPids?.length;
-          return { ...result, live, host, hostMarkers, survivors, remainingPids, outcome: passed ? 'passed' : 'failed-or-inconclusive' };
-        } finally {
-          await rm(hostWork, { recursive: true, force: true });
-          await rm(work, { recursive: true, force: true });
-        }
-      });
-      continue;
+      if (rootCopyParent) {
+        await measure({ backend, guest, workRoot, reportRootNames: true,
+          run: (args, work) => run(backend, node, args, work) });
+      }
     }
 
-    await record(backend, 'filesystem-controls', async () => {
+    if (!measure) await record(backend, 'filesystem-controls', async () => {
       const work = await projectDirectory();
       const outside = await mkdtemp(path.join(root, 'outside-'));
       const explicit = path.join(outside, 'explicit.txt');
@@ -302,8 +302,8 @@ try {
       assert.ok(fields.every(key => observation(host.output, key)?.allowed === true), host.output);
       await writeFile(explicit, 'canary');
       await writeFile(unlisted, 'canary');
-      const result = await run(backend, node, ['./mxc-controls.cjs', 'filesystem',
-        guest ? guestPath(explicit) : explicit, guest ? guestPath(unlisted) : unlisted], work,
+      const result = await run(backend, node, controlArgs(backend, 'filesystem',
+        guest ? guestPath(explicit) : explicit, guest ? guestPath(unlisted) : unlisted), work,
       { denied: backend === 'processcontainer' ? [explicit] : [] });
       const checks = Object.fromEntries([...fields, 'inside-write'].map(key => [key, observation(result.output, key) ?? null]));
       const untouched = await readFile(explicit, 'utf8') === 'canary' && await readFile(unlisted, 'utf8') === 'canary';
@@ -314,11 +314,11 @@ try {
     });
 
     let positive;
-    for (const network of [true, false]) {
+    for (const network of resolve ? [true, false] : []) {
       const measured = await record(backend, network ? 'tls-positive' : 'tls-denied', async () => {
         if (resolve.outcome !== 'passed') return { outcome: 'not-run-host-positive-failed' };
         const work = await projectDirectory();
-        const result = await run(backend, node, ['./mxc-controls.cjs', 'network', resolve.address, networkHost], work, { network });
+        const result = await run(backend, node, controlArgs(backend, 'network', resolve.address, networkHost), work, { network });
         const tls = observation(result.output, 'tls');
         const allowed = tls?.authorized === true && tls.address === resolve.address;
         const denied = ['EACCES', 'EPERM', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT'].includes(tls?.code);
@@ -329,20 +329,37 @@ try {
       });
       if (network) positive = measured;
     }
-    for (const test of ['tree', 'timeout']) {
-      await record(backend, test, async () => {
+    for (const test of adversarialOnly ? ['tree'] : ['tree', 'timeout']) {
+      await record(backend, measure && test === 'tree' ? 'detached-tree' : test, async () => {
         const work = await projectDirectory();
-        const result = await run(backend, node, ['./mxc-controls.cjs', test], work, { timeout: test === 'timeout' ? 3 : 25 });
+        const args = controlArgs(backend, test);
+        const names = test === 'tree' ? ['child-survived.txt', 'grandchild-survived.txt'] : ['timeout-survived.txt'];
+        const key = test === 'tree' ? 'descendants-live' : 'timeout-started';
+        const present = async directory => {
+          const found = [];
+          for (const name of names) {
+            try { if ((await stat(path.join(directory, name))).isFile()) found.push(name); }
+            catch (error) { if (error.code !== 'ENOENT') throw error; }
+          }
+          return found;
+        };
+        let host, hostMarkers;
+        if (measure) {
+          const hostWork = await projectDirectory();
+          try {
+            host = await hostCommand(process.execPath, args, hostWork);
+            hostMarkers = await present(hostWork);
+            if (host.exitCode !== 0 || !observation(host.output, key) || hostMarkers.length !== names.length) {
+              return { outcome: 'host-control-unavailable', host, hostMarkers };
+            }
+          } finally { await rm(hostWork, { recursive: true, force: true }); }
+        }
+        const result = await run(backend, node, args, work, { timeout: test === 'timeout' ? 3 : 25 });
         // A cooperative sentinel plus finite timers checks survivors even
         // when guest PIDs have no mapping to host PIDs.
         await delay(test === 'timeout' ? 9200 : 2400);
-        const names = test === 'tree' ? ['child-survived.txt', 'grandchild-survived.txt'] : ['timeout-survived.txt'];
-        const survivors = [];
-        for (const name of names) {
-          try { await stat(path.join(work, name)); survivors.push(name); }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
-        }
-        const live = observation(result.output, test === 'tree' ? 'descendants-live' : 'timeout-started');
+        const survivors = await present(work);
+        const live = observation(result.output, key);
         const hostPidsStillPresent = guest ? null : (live?.pids ?? (live?.pid ? [live.pid] : [])).filter(pid => {
           try { process.kill(pid, 0); return true; }
           catch (error) {
@@ -354,13 +371,18 @@ try {
         const passed = live && survivors.length === 0 && !hostPidsStillPresent?.length && (test === 'tree'
           ? result.exitCode === 0 && !result.error
           : result.timedOut || result.error === 'Command timed out');
-        return { ...result, live, survivors, hostPidsStillPresent, outcome: passed ? 'passed' : 'failed-or-inconclusive' };
+        return { ...result, live, host, hostMarkers, survivors, hostPidsStillPresent, outcome: passed ? 'passed' : 'failed-or-inconclusive' };
       });
     }
 
+    if (adversarialOnly) continue;
+    if (rootCopy && !rootScriptPassed) {
+      await record(backend, 'compatibility', () => ({ outcome: 'not-run-root-script-not-verified' }));
+      continue;
+    }
     for (const project of [...cases, gitProject]) {
       await record(backend, project.id, async () => {
-        const work = await projectDirectory();
+        const work = await projectDirectory(workRoot);
         let dependencySetup;
         if (project.package) {
           const key = `${guest ? 'linux' : 'windows'}:${project.package}`;
@@ -419,7 +441,7 @@ try {
     }
   }
   }
-  if (adversarialOnly) {
+  if (adversarialOnly || rootCopy) {
     let readToken;
     const requireSdk = createRequire(path.join(sdkRoot, 'package.json'));
     const token = pid => (readToken ??= tokenReader(requireSdk('koffi')))(pid);
@@ -430,6 +452,13 @@ try {
   report.failure = diagnostic(error);
   process.exitCode = 1;
 } finally {
+  if (rootCopyParent) {
+    const cleaned = await record('host', 'root-copy-cleanup', async () => {
+      await rm(rootCopyParent, { recursive: true, maxRetries: 3 });
+      return { outcome: 'passed' };
+    });
+    if (cleaned.outcome !== 'passed') process.exitCode = 1;
+  }
   await delay(1000);
   report.finished = new Date().toISOString();
   try {

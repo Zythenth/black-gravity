@@ -28,7 +28,8 @@ async function probe(config, item) {
       return (await fs.lstat(item.target)).isDirectory();
     case 'list': {
       const entries = await fs.readdir(item.target);
-      return { listed: true, canaryVisible: item.canaryName ? entries.includes(item.canaryName) : null };
+      return { listed: true, canaryVisible: item.canaryName ? entries.includes(item.canaryName) : null,
+        ...(item.includeNames ? { names: entries.sort() } : {}) };
     }
     case 'write': {
       const file = await fs.open(item.target, 'r+');
