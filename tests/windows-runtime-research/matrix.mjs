@@ -7,7 +7,7 @@ const capture = test("test('captured subprocess', require('./capture.cjs'));");
 const first = test("globalThis.__bgResearchState = true;\ntest('first file initialized', () => assert.equal(globalThis.__bgResearchState, true));");
 const separate = test("test('other file must not leak state', () => assert.equal(globalThis.__bgResearchState, undefined));");
 const dependent = test("test('undeclared dependency on other file', () => assert.equal(globalThis.__bgResearchState, true));");
-const start = "console.log('PROJECT_STARTED', JSON.stringify({ pid: process.pid, parent: process.ppid, node: process.version, uv: process.versions.uv, executable: process.execPath }));\n";
+const start = "console.log('PROJECT_STARTED', JSON.stringify({ pid: process.pid, parent: process.ppid, node: process.version, uv: process.versions.uv, executable: process.execPath, cwd: process.cwd() }));\n";
 
 export const cases = [
   { id: 'node-test-plain', files: ['plain.test.cjs'] },
@@ -35,13 +35,14 @@ export async function writeProject(directory, singleProcess, fixtures) {
     'package.json': JSON.stringify({
       name: 'disposable-runtime-check', private: true,
       scripts: {
-        pretest: 'node -e "console.log(\'LIFECYCLE_PRE\')"',
+        pretest: 'node lifecycle.cjs LIFECYCLE_PRE',
         test: 'node start.cjs',
-        posttest: 'node -e "console.log(\'LIFECYCLE_POST\')"',
+        posttest: 'node lifecycle.cjs LIFECYCLE_POST',
         check: `node --require ./start.cjs ${singleProcess ? '--test-isolation=none ' : ''}--test-reporter=tap --test plain.test.cjs`,
       },
     }),
     'start.cjs': start,
+    'lifecycle.cjs': 'console.log(process.argv[2]);\n',
     'git-capture.cjs': "const assert = require('node:assert/strict');\nconst { spawnSync } = require('node:child_process');\nconsole.log('CAPTURE_BEGIN');\nconst git = spawnSync(process.platform === 'win32' ? 'git.exe' : 'git', ['--version'], { encoding: 'utf8' });\nif (git.error) throw git.error;\nassert.equal(git.status, 0, JSON.stringify(git));\nassert.match(git.stdout, /^git version /);\nconsole.log(git.stdout.trim());\nconsole.log('CAPTURE_OK');\n",
     'plain.test.cjs': plain,
     'capture.test.cjs': capture,
@@ -52,6 +53,7 @@ export async function writeProject(directory, singleProcess, fixtures) {
   };
   for (const [name, content] of Object.entries(files)) await writeFile(path.join(directory, name), content);
   await copyFile(path.join(fixtures, 'capture.cjs'), path.join(directory, 'capture.cjs'));
+  await copyFile(path.join(fixtures, 'capture-child.cjs'), path.join(directory, 'capture-child.cjs'));
   await copyFile(path.join(fixtures, 'protections.cjs'), path.join(directory, 'protections.cjs'));
 }
 

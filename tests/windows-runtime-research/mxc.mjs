@@ -11,17 +11,20 @@ import { argumentsFor, cases, classifyProject, writeFrameworkTests, writeProject
 import { codeIntegrity, signatures, tokenReader, windowsHost } from './mxc-evidence.mjs';
 import { adversarial } from './adversarial.mjs';
 import { policyEvidence, processContainerPolicy, rootEnumeration } from './processcontainer-policy.mjs';
+import { taskDrive } from './task-drive.mjs';
 
 const requested = process.argv.slice(2);
 const rootCopy = requested.includes('--root-copy');
+const virtualCopy = requested.includes('--virtual-copy');
 const adversarialOnly = requested.includes('--adversarial');
-const [sdkDirectory, mode, imageTar, extra] = requested.filter(value => !['--adversarial', '--root-copy'].includes(value));
+const focusedCopy = rootCopy || virtualCopy;
+const [sdkDirectory, mode, imageTar, extra] = requested.filter(value => !['--adversarial', '--root-copy', '--virtual-copy'].includes(value));
 assert.equal(process.platform, 'win32');
 assert.equal(process.arch, 'x64');
 assert.ok(sdkDirectory && ['--github-runner', '--sac-enforced'].includes(mode) && !extra,
-  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [--adversarial | --root-copy] [local official Node image tar]');
-assert.ok(!rootCopy || (mode === '--sac-enforced' && !adversarialOnly && !imageTar),
-  '--root-copy is a local ProcessContainer-only run; do not combine it with an image or --adversarial');
+  'Usage: node mxc.mjs <SDK prefix> <--sac-enforced|--github-runner> [--adversarial | --root-copy | --virtual-copy] [image tar]');
+assert.ok(!focusedCopy || (mode === '--sac-enforced' && !adversarialOnly && !imageTar && !(rootCopy && virtualCopy)),
+  'Copy experiments are local ProcessContainer-only runs; select just one, without an image or --adversarial');
 if (mode === '--github-runner') assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(Number(process.versions.node.split('.')[0]), 24, 'Official Node 24 is required');
 
@@ -31,10 +34,10 @@ const root = await realpath(await mkdtemp(path.join(hostTemp, 'black-gravity-mxc
 process.env.TEMP = process.env.TMP = root;
 const reportPath = path.join(root, 'report.json');
 const sdkRoot = path.resolve(sdkDirectory, 'node_modules', '@microsoft', 'mxc-sdk');
-const report = { started: new Date().toISOString(), mode, adversarialOnly, rootCopy, node: process.version, uv: process.versions.uv, rows: [] };
+const report = { started: new Date().toISOString(), mode, adversarialOnly, rootCopy, virtualCopy, node: process.version, uv: process.versions.uv, rows: [] };
 report.processContainerPolicy = policyEvidence;
 const save = () => writeFile(reportPath, JSON.stringify(report, null, 2) + '\n');
-const diagnostic = error => ({ code: error.code, message: error.message, stdout: error.stdout, stderr: error.stderr });
+const diagnostic = error => ({ code: error.code, syscall: error.syscall, message: error.message, stdout: error.stdout, stderr: error.stderr });
 console.log(`Report: ${reportPath}`);
 await save();
 if (mode === '--github-runner' && process.env.GITHUB_OUTPUT) {
@@ -117,7 +120,7 @@ async function hostCommand(executable, args, work, timeout = 15000) {
   }
 }
 
-const matrix = rootCopy ? ['processcontainer'] : ['processcontainer', 'wslc', 'lpac-portable'];
+const matrix = focusedCopy ? ['processcontainer'] : ['processcontainer', 'wslc', 'lpac-portable'];
 function unavailable(backend, reason) {
   return record(backend, 'preflight', () => ({ outcome: 'unavailable', error: reason }));
 }
@@ -154,7 +157,9 @@ try {
   const git = (await hostCommand(path.join(system, 'where.exe'), ['git.exe'], root)).output.split(/\r?\n/).find(line => /^[A-Z]:\\/i.test(line));
   const gitExec = git && await hostCommand(git, ['--exec-path'], root);
   const gitHome = gitExec?.exitCode === 0 ? path.resolve(gitExec.output.trim(), '..', '..', '..') : git && path.dirname(git);
-  const resolve = (!adversarialOnly || rootCopy) && await record('host', 'tls-positive', async () => {
+  const nativeRuntimePaths = [nodeDir, ...(gitHome ? [gitHome] : [])];
+  if (virtualCopy) report.virtualCopyPolicy = { enumeratePaths: [], runtimeReadPaths: nativeRuntimePaths };
+  const resolve = !adversarialOnly && await record('host', 'tls-positive', async () => {
     const [address] = await dns.resolve4(networkHost);
     const positive = await hostCommand(process.execPath, [path.join(fixtures, 'mxc-controls.cjs'), 'network', address, networkHost], root);
     const tls = observation(positive.output, 'tls');
@@ -165,12 +170,14 @@ try {
   const portable = await import('../../dist/src/portable-node.js');
   const frameworks = new Map();
   const profiles = {};
+  const requireSdkDependency = createRequire(path.join(sdkRoot, 'package.json'));
+  let withTaskDrive;
   const controls = await readFile(path.join(fixtures, 'mxc-controls.cjs'), 'utf8');
-  const controlArgs = (backend, name, ...args) => backend !== 'processcontainer'
+  const controlArgs = (backend, name, ...args) => backend !== 'processcontainer' || virtualCopy
     ? ['./mxc-controls.cjs', name, ...args]
     : ['-e', controls, '--', name, ...(name === 'tree' ? [controls] : args)];
 
-  function mxcRequest(backend, executable, args, work, { network = false, timeout = 25, denied = [] } = {}) {
+  function mxcRequest(backend, executable, args, work, { network = false, timeout = 25, denied = [], taskAlias = work } = {}) {
     const guest = backend === 'wslc';
     const enumerate = !guest && rootCopyParent && path.dirname(work) === rootCopyParent;
     return {
@@ -179,17 +186,17 @@ try {
         ...processContainerPolicy.containment.config, filesystem: { enumeratePaths: rootEnumeration(rootCopyParent) },
       } } } : {}),
       command: commandLine(executable, args, guest),
-      workingDirectory: work, timeoutMs: timeout * 1000,
+      workingDirectory: taskAlias, timeoutMs: timeout * 1000,
       filesystem: {
         readwritePaths: [work],
-        ...(guest ? {} : { readonlyPaths: [nodeDir, ...(gitHome ? [gitHome] : [])] }),
+        ...(guest ? {} : { readonlyPaths: nativeRuntimePaths }),
         ...(denied.length ? { deniedPaths: denied } : {}),
       },
       network: network ? netOn : netOff,
       ...(guest ? {} : { inheritDefaultEnvironment: false, environment: {
         SystemRoot: path.dirname(system), ComSpec: cmd,
         PATH: [nodeDir, ...(git ? [path.dirname(git)] : []), system].join(';'),
-        PATHEXT: '.COM;.EXE;.BAT;.CMD', TEMP: work, TMP: work, LOCALAPPDATA: work, USERPROFILE: work, HOME: work,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD', TEMP: taskAlias, TMP: taskAlias, LOCALAPPDATA: taskAlias, USERPROFILE: taskAlias, HOME: taskAlias,
       } }),
     };
   }
@@ -204,11 +211,41 @@ try {
       });
       return { ...result, requestedNetwork: network };
     }
-    const outcome = await sdkApi.run(mxcRequest(backend, executable, args, work, options));
-    return { ...outcome, output: outcome.stdout + '\n' + outcome.stderr, requestedNetwork: network };
+    async function launch(taskAlias) {
+      try {
+        const outcome = await sdkApi.run(mxcRequest(backend, executable, args, work, { ...options, taskAlias }));
+        return { ...outcome, output: outcome.stdout + '\n' + outcome.stderr, requestedNetwork: network, work, taskAlias };
+      } catch (error) {
+        if (!virtualCopy) throw error;
+        return { error: diagnostic(error), output: '', requestedNetwork: network, work, taskAlias };
+      }
+    }
+    if (!virtualCopy) return launch();
+    return withTaskDrive(work, launch);
+  }
+
+  if (virtualCopy) {
+    const readiness = await record('host', 'virtual-copy-preflight', async () => {
+      withTaskDrive = taskDrive(requireSdkDependency('koffi'));
+      const work = await projectDirectory();
+      try {
+        return await withTaskDrive(work, async taskAlias => {
+          const result = await hostCommand(process.execPath, ['./start.cjs'], taskAlias);
+          const start = result.output.match(/^PROJECT_STARTED (.+)$/m)?.[1];
+          const cwd = start ? JSON.parse(start).cwd : undefined;
+          return { ...result, taskAlias, work, cwd, outcome: result.exitCode === 0 &&
+            cwd?.toLowerCase() === taskAlias.toLowerCase() ? 'passed' : 'failed' };
+        });
+      } finally { await rm(work, { recursive: true, force: true }); }
+    });
+    if (readiness.outcome !== 'passed') report.virtualCopyPreflightFailed = true;
   }
 
   async function runMatrix(measure) {
+  if (report.virtualCopyPreflightFailed) {
+    await unavailable('processcontainer', 'Host virtual-drive control did not pass');
+    return;
+  }
   for (const backend of matrix) {
     const guest = backend === 'wslc';
     const node = guest ? 'node' : process.execPath;
@@ -254,7 +291,7 @@ try {
       }
     });
     if (ready.outcome !== 'passed') continue;
-    let rootScriptPassed = false;
+    let focusedScriptPassed = false;
     if (rootCopy) {
       await record(backend, 'root-copy-setup', async () => {
         const drive = path.parse(path.dirname(system)).root;
@@ -276,14 +313,21 @@ try {
         const args = ['./start.cjs'];
         try {
           const result = await run(backend, node, args, work);
-          const passed = result.exitCode === 0 && result.output.includes('PROJECT_STARTED');
-          return { ...result, work, args, outcome: passed ? 'passed' : 'failed' };
+          const observedCwd = result.output.match(/^PROJECT_STARTED (.+)$/m)?.[1];
+          const cwd = observedCwd ? JSON.parse(observedCwd).cwd : undefined;
+          const aliasVerified = !virtualCopy || Boolean(result.taskAlias && cwd?.toLowerCase() === result.taskAlias.toLowerCase());
+          const passed = result.exitCode === 0 && observedCwd && aliasVerified;
+          return { ...result, work, args, cwd, outcome: passed ? 'passed' : 'failed' };
         } catch (error) { return { work, args, error: diagnostic(error), outcome: 'failed' }; }
       });
-      rootScriptPassed = Boolean(rootCopyParent) && startup.outcome === 'passed';
+      focusedScriptPassed = (virtualCopy || Boolean(rootCopyParent)) && startup.outcome === 'passed';
+    }
+    if (virtualCopy && !focusedScriptPassed) {
+      await record(backend, 'compatibility-and-isolation', () => ({ outcome: 'not-run-virtual-script-not-verified' }));
+      continue;
     }
     if (measure) {
-      await measure({ backend, guest, run: (args, work) => run(backend, node, args, work) });
+      await measure({ backend, guest, fileProbe: virtualCopy, run: (args, work) => run(backend, node, args, work) });
       if (rootCopyParent) {
         await measure({ backend, guest, workRoot, reportRootNames: true,
           run: (args, work) => run(backend, node, args, work) });
@@ -376,7 +420,7 @@ try {
     }
 
     if (adversarialOnly) continue;
-    if (rootCopy && !rootScriptPassed) {
+    if (focusedCopy && !focusedScriptPassed) {
       await record(backend, 'compatibility', () => ({ outcome: 'not-run-root-script-not-verified' }));
       continue;
     }
@@ -407,7 +451,7 @@ try {
             }
           }
           if (dependencySetup.exitCode !== 0 || dependencySetup.error || dependencySetup.timedOut) {
-            return { dependencySetup, outcome: 'framework-preparation-failed' };
+            return { work, dependencySetup, outcome: 'framework-preparation-failed' };
           }
         }
         let executable = node;
@@ -441,10 +485,19 @@ try {
     }
   }
   }
-  if (adversarialOnly || rootCopy) {
+  if (virtualCopy) {
+    await record('host', 'profile-acl-summary', async () => {
+      const result = await hostCommand(path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-File', path.join(fixtures, 'profile-acl.ps1'), os.homedir()], root, 900000);
+      try {
+        const data = JSON.parse((result.error?.stdout ?? result.output).replace(/^\uFEFF/, ''));
+        return { ...data, outcome: result.exitCode === 0 && Array.isArray(data.groups) ? 'measured' : 'unavailable' };
+      } catch { return { outcome: 'unavailable', exitCode: result.exitCode, errorCode: result.error?.code }; }
+    });
+  }
+  if (adversarialOnly || focusedCopy) {
     let readToken;
-    const requireSdk = createRequire(path.join(sdkRoot, 'package.json'));
-    const token = pid => (readToken ??= tokenReader(requireSdk('koffi')))(pid);
+    const token = pid => (readToken ??= tokenReader(requireSdkDependency('koffi')))(pid);
     await record('host', 'process-token', () => ({ outcome: 'measured', token: token(process.pid) }));
     await adversarial({ root, hostTemp, hostCommand, record, token, fixtures, runBackends: runMatrix });
   } else await runMatrix();

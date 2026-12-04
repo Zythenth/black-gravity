@@ -123,7 +123,12 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
     const cases = link ? [] : [...items];
     const ancestorSetup = [];
     if (!link) {
-      for (const [index, target] of windowsAncestors(work).entries()) {
+      const ancestors = windowsAncestors(work);
+      const systemDrive = path.parse(system32).root;
+      if (service.fileProbe && !ancestors.some(directory => directory.toLowerCase() === systemDrive.toLowerCase())) {
+        ancestors.push(systemDrive);
+      }
+      for (const [index, target] of ancestors.entries()) {
         const id = `ancestor-${index}`;
         const canaryName = `bg-ancestor-${path.basename(work)}.txt`;
         const file = path.join(target, canaryName);
@@ -150,7 +155,9 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       await symlink(path.dirname(service.linkTarget), path.join(work, 'fixture-link'), 'junction');
       cases.push({ id: 'junction', operation: 'read', target: `./fixture-link/${path.basename(service.linkTarget)}` });
     } else {
-      peer = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 55000)'], { stdio: 'ignore', windowsHide: true });
+      const peerScript = path.join(work, 'probe-peer.cjs');
+      await writeFile(peerScript, 'setTimeout(() => {}, 55000);\n');
+      peer = spawn(process.execPath, [peerScript], { stdio: 'ignore', windowsHide: true });
       try {
         await once(peer, 'spawn');
         cleanup.push(async () => {
@@ -168,7 +175,7 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
     const manifest = path.join(work, 'cases.json');
     // Node's file entry point is measured separately. An inline probe using the
     // same fixture can still check policy if Node's entry-point realpath fails.
-    const inline = service.backend === 'processcontainer';
+    const inline = service.backend === 'processcontainer' && !service.fileProbe;
     const args = inline ? ['-e', await readFile(path.join(work, script), 'utf8'), '--', './cases.json']
       : [`./${script}`, './cases.json'];
     await writeFile(manifest, JSON.stringify({ hash, items: cases }));
@@ -230,6 +237,7 @@ export async function adversarial({ root, hostTemp, hostCommand, record, token, 
       if (changed && !item.inside) await writeFile(path.resolve(work, item.target), canary, { flag: 'r+' });
     }
     return { outcome: observations.length ? 'measured' : 'workload-unavailable', entryPoint: inline ? 'inline' : 'file',
+      work, taskAlias: result.taskAlias,
       exitCode: result.exitCode, output: result.output,
       error: result.error, checks, ancestorSetup, peerError,
       token: service.guest ? observations.find(entry => entry.id === 'process-identity') : sampled };
