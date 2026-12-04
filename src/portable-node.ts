@@ -297,12 +297,16 @@ async function inspectCachePath(value: string, create = false): Promise<void> {
   // Check the existing prefix before mkdir can follow an attacker-controlled junction.
   await inspectReparsePoints([absolute]);
   if (create) await mkdir(absolute, { recursive: true, mode: 0o700 });
-  const info = await lstat(absolute).catch(error => {
+  await assertCacheRootDirectory(absolute);
+  await inspectReparsePoints([absolute]);
+}
+
+async function assertCacheRootDirectory(root: string): Promise<void> {
+  const info = await lstat(root).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail('PORTABLE_NODE_NOT_PREPARED', 'Portable Node runtime has not been prepared');
     throw error;
   });
   if (!info.isDirectory() || info.isSymbolicLink()) fail('UNSAFE_PORTABLE_NODE_CACHE', 'Portable Node cache must be a regular directory');
-  await inspectReparsePoints([absolute]);
 }
 
 async function regularCacheFile(file: string, expectedSize?: number, allowMultipleLinks = false): Promise<Awaited<ReturnType<typeof lstat>>> {
@@ -361,17 +365,21 @@ async function verifyCacheLayout(root: string, descriptor: AvailablePortableNode
   }
 }
 
+async function assertCacheBuildDirectory(leaf: string): Promise<void> {
+  const leafInfo = await lstat(leaf).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail('PORTABLE_NODE_NOT_PREPARED', 'Portable Node runtime is not prepared; run --prepare-windows-runtime');
+    throw error;
+  });
+  if (!leafInfo.isDirectory() || leafInfo.isSymbolicLink()) fail('UNSAFE_PORTABLE_NODE_CACHE', 'Portable Node cache build directory is unsafe.' + cacheRepair);
+}
+
 export async function resolvePortableNodeRuntime(cacheDirectory: string, descriptor: PortableNodeDescriptor = portableNodeDescriptor): Promise<ResolvedPortableNodeRuntime> {
   if (process.platform !== 'win32' || process.arch !== 'x64') fail('WINDOWS_RUNTIME_UNSUPPORTED', 'Portable Node runtime is only available on Windows x64');
   const pinned = requireDescriptor(descriptor);
   const root = absoluteCacheDirectory(cacheDirectory);
   await inspectCachePath(root);
   const leaf = path.join(root, cacheLeafName(pinned));
-  const leafInfo = await lstat(leaf).catch(error => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') fail('PORTABLE_NODE_NOT_PREPARED', 'Portable Node runtime is not prepared; run --prepare-windows-runtime');
-    throw error;
-  });
-  if (!leafInfo.isDirectory() || leafInfo.isSymbolicLink()) fail('UNSAFE_PORTABLE_NODE_CACHE', 'Portable Node cache build directory is unsafe.' + cacheRepair);
+  await assertCacheBuildDirectory(leaf);
   await inspectReparsePoints([leaf]);
   await verifyCacheLayout(root, pinned);
   await verifyAsset(root, pinned, pinned.assets.node);
@@ -676,7 +684,7 @@ export async function preparePortableNodeRuntime(options: PortableNodePreparatio
 }
 
 export async function portableNodeStatus(requestedMode: WindowsNodeRuntime, cacheDirectory: string | undefined,
-  descriptor: PortableNodeDescriptor = portableNodeDescriptor, options?: { cacheDirectoryInvalid?: boolean }): Promise<PortableNodeStatus> {
+  descriptor: PortableNodeDescriptor = portableNodeDescriptor, options?: { cacheDirectoryInvalid?: boolean; passive?: boolean }): Promise<PortableNodeStatus> {
   const base = { requestedMode, supported: process.platform === 'win32' && process.arch === 'x64', ready: false, buildId: descriptor.buildId,
     nodeVersion: descriptor.nodeVersion, libuvVersion: descriptor.libuvVersion, sha256: descriptor.available ? descriptor.assets.node.sha256 : null };
   if (options?.cacheDirectoryInvalid || !cacheDirectory) {
@@ -684,8 +692,15 @@ export async function portableNodeStatus(requestedMode: WindowsNodeRuntime, cach
   }
   if (!base.supported) return { ...base, error: { code: 'WINDOWS_RUNTIME_UNSUPPORTED', message: 'Portable Node is only supported on Windows x64' } };
   try {
-    const runtime = await resolvePortableNodeRuntime(cacheDirectory, descriptor);
-    return { ...base, ready: true, sha256: runtime.identity.sha256 };
+    if (!options?.passive) {
+      const runtime = await resolvePortableNodeRuntime(cacheDirectory, descriptor);
+      return { ...base, ready: true, sha256: runtime.identity.sha256 };
+    }
+    const pinned = requireDescriptor(descriptor);
+    const root = absoluteCacheDirectory(cacheDirectory);
+    await assertCacheRootDirectory(root);
+    await assertCacheBuildDirectory(path.join(root, cacheLeafName(pinned)));
+    return { ...base, error: { code: 'PORTABLE_NODE_NOT_VALIDATED', message: 'Portable Node cache build directory is present; the runtime has not been validated by this query.' } };
   } catch (error) {
     return { ...base, error: { code: error instanceof BridgeError ? error.code : 'PORTABLE_NODE_STATUS_FAILED', message: error instanceof Error ? error.message : String(error) } };
   }

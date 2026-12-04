@@ -2,32 +2,46 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CliAdapter } from './cli-adapter.js';
 import { AgyExecutionAdapter } from './agy-execution-adapter.js';
 import { resolveOpenCodeRegistration } from './opencode-registration.js';
-import { loadConfig, configurationWarning } from './config.js';
+import { loadConfig, configurationWarning, assertStateDirectoryUsable } from './config.js';
 import { createMcpServer } from './mcp-server.js';
 import { TaskManager } from './task-manager.js';
 import { portableNodeStatus, preparePortableNodeRuntime } from './portable-node.js';
 import { runWaitCommand, waitCommandArgv } from './wait-command.js';
 import { runPermissionsCommand } from './permissions-command.js';
 import { migrateDefaultState, migrateDefaultStateSettling } from './state-migration.js';
-import { recoverWindowsExecutions } from './windows-executor.js';
+import { assertNoPendingMcpCustodyForCopy, hasPendingWindowsExecutionLeases, recoverWindowsExecutions } from './windows-executor.js';
+import { stateDirectoryProblem } from './state-store.js';
 
 const command = process.argv.slice(2);
 
 async function runtimeCommand(): Promise<boolean> {
   if (command.length === 0) return false;
-  if (command.length !== 1 || (command[0] !== '--prepare-windows-runtime' && command[0] !== '--windows-runtime-status')) {
-    throw new Error('Expected exactly one startup command: --prepare-windows-runtime, --windows-runtime-status, wait <taskId>, or permissions --host <host>');
+  if (command.length !== 1 || (command[0] !== '--prepare-windows-runtime' && command[0] !== '--windows-runtime-status' && command[0] !== '--recover-windows-executions')) {
+    throw new Error('Expected exactly one startup command: --prepare-windows-runtime, --windows-runtime-status, --recover-windows-executions, wait <taskId>, or permissions --host <host>');
   }
   const config = loadConfig();
   if (command[0] === '--windows-runtime-status') {
-    process.stdout.write(JSON.stringify(await portableNodeStatus(config.windowsNodeRuntime, config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid })) + '\n');
+    process.stdout.write(JSON.stringify(await portableNodeStatus(config.windowsNodeRuntime, config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid, passive: true })) + '\n');
     return true;
   }
   try {
+    if (command[0] === '--recover-windows-executions') {
+      if (process.platform !== 'win32') throw new Error('Windows execution recovery is only available on Windows');
+      assertStateDirectoryUsable(config);
+      const problem = stateDirectoryProblem(config.stateDirectory);
+      if (problem) throw new Error('Windows execution recovery requires a usable state directory: ' + problem);
+      await recoverWindowsExecutions(config.stateDirectory, { requireIdle: true, ifPending: true });
+      await assertNoPendingMcpCustodyForCopy(config.stateDirectory);
+      if (await hasPendingWindowsExecutionLeases(config.stateDirectory)) throw new Error('Windows LPAC execution leases remain after recovery');
+      return true;
+    }
     // Preparing the runtime creates the default root, so an earlier root is migrated first to keep its cache.
-    migrateDefaultState(config, process.env, { report: line => process.stderr.write(line + '\n') });
-    await preparePortableNodeRuntime({ cacheDirectory: config.windowsNodeCacheDirectory, cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid });
-    process.stdout.write(JSON.stringify(await portableNodeStatus(config.windowsNodeRuntime, config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid })) + '\n');
+    await migrateDefaultStateSettling(config, process.env, async legacy => {
+      if (process.platform !== 'win32' || config.testExecutor !== 'windows-lpac') throw new Error('the Windows executor is not available in this configuration');
+      await recoverWindowsExecutions(legacy, { requireIdle: true });
+    }, { report: line => process.stderr.write(line + '\n') });
+    const { identity } = await preparePortableNodeRuntime({ cacheDirectory: config.windowsNodeCacheDirectory, cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid });
+    process.stdout.write(JSON.stringify({ requestedMode: config.windowsNodeRuntime, supported: true, ready: true, ...identity }) + '\n');
     return true;
   } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : String(error)) + '\n');
@@ -41,11 +55,7 @@ if (command[0] === 'wait') {
 } else if (command[0] === 'permissions') {
   process.exitCode = runPermissionsCommand(command.slice(1), text => process.stdout.write(text), text => process.stderr.write(text));
 } else if (!await runtimeCommand()) {
-  const loaded = loadConfig();
-  const config = await migrateDefaultStateSettling(loaded, process.env, async legacy => {
-    if (process.platform !== 'win32' || loaded.testExecutor !== 'windows-lpac') throw new Error('the Windows executor is not available in this configuration');
-    await recoverWindowsExecutions(legacy, { requireIdle: true });
-  }, { report: line => process.stderr.write(line + '\n') });
+  const config = migrateDefaultState(loadConfig(), process.env, { report: line => process.stderr.write(line + '\n') });
   const adapter = new CliAdapter(config);
   await adapter.discover();
   const executionAdapter = new AgyExecutionAdapter(adapter, config);

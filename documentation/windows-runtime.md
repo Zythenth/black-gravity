@@ -4,7 +4,7 @@
 
 The npm server defaults to system Node. The plugin descriptor selects `portable` so Windows LPAC tests can use the runtime prepared in the cache. Set `BRIDGE_WINDOWS_NODE_RUNTIME` to `system` or `portable` at trusted server startup. MCP inputs accept no runtime URL, hash or cache path.
 
-The package includes a native Windows cache inspector compiled with the existing .NET Framework compiler, which is also required for status queries. It reads path attributes and reparse tags directly, without starting PowerShell. The inspector and permission path validation accept OneDrive's `IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F` and reject junctions, symlinks and unknown tags in any ancestor. Cloud-only files must be available for reading. The cache stays separate from the project. Inspector compilation has a 60-second deadline and inspection itself has a 15-second deadline. The helper removes its temporary files.
+When preparing or using Portable Node, the bridge compiles a native Windows cache inspector with the existing .NET Framework compiler. It reads path attributes and reparse tags directly, without starting PowerShell. The inspector and permission path validation accept OneDrive's `IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F` and reject junctions, symlinks and unknown tags in any ancestor. Cloud-only files must be available for reading. The cache stays separate from the project. Inspector compilation has a 60-second deadline and inspection itself has a 15-second deadline. The helper removes its temporary files.
 
 Check status without starting MCP, discovering `agy` or downloading anything:
 
@@ -24,7 +24,9 @@ For the published npm 0.9.0:
 npx --yes antigravity-mcp-bridge@0.9.0 --prepare-windows-runtime
 ```
 
-Status returns JSON with `requestedMode`, `supported`, `ready`, `buildId`, `nodeVersion`, `libuvVersion`, `sha256` and, when needed, `error`. An unsupported host or an absent or invalid cache still produces a successful status query. Preparation failure exits with code 1. Preparation downloads only the declared GitHub Release assets, verifies size and SHA-256, and installs the private cache atomically.
+Status and MCP health report the pinned build and check directory metadata without starting the inspector. A cache build directory that is present reports `ready: false` with `PORTABLE_NODE_NOT_VALIDATED`. Successful explicit preparation reports `ready: true`; preparation failure exits with code 1. Preparation downloads only the declared GitHub Release assets, verifies size and SHA-256, and installs the private cache atomically. If migration of the default state root is blocked by a Windows execution lease, explicit preparation also attempts to settle that lease before retrying the migration.
+
+If Windows execution leases prevent moving a legacy copy, stop active tests and run `node plugin/server.mjs --recover-windows-executions`. This uses the current default state root unless `BRIDGE_STATE_DIRECTORY` is set to the root holding the leases. It reports failure for active executions or leases that cannot be safely recovered. It does not prepare or download Node.
 
 For synchronized caches such as OneDrive, extra or transient hardlink counts (`nlink`) are tolerated only in these cases:
 

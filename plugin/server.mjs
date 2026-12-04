@@ -30572,10 +30572,18 @@ function assertLegacyIdle(legacy, alive) {
     }
   }
   const leases = path3.join(legacy, "windows-lpac-leases");
-  if (kind(leases) === "directory") {
-    const pending = entries(leases).filter((name) => name.endsWith(".json"));
+  const leaseKind = kind(leases);
+  if (leaseKind === "other")
+    throw new Blocked("legacy-state-busy", "Windows execution lease directory " + leases + " is linked or invalid");
+  if (leaseKind === "directory") {
+    const pending = entries(leases).filter((name) => name.toLowerCase().endsWith(".json"));
     if (pending.length > 0)
       throw new Blocked("legacy-state-busy", "Windows execution lease " + path3.join(leases, pending[0]) + " is active or awaits recovery", true);
+  }
+  const custody = path3.join(legacy, "windows-lpac-custody");
+  const custodyKind = kind(custody);
+  if (custodyKind === "other" || custodyKind === "directory" && entries(custody).length > 0) {
+    throw new Blocked("legacy-state-busy", "Windows MCP config custody in " + custody + " could not be confirmed clear");
   }
   for (const name of entries(legacy)) {
     if (!TASK_FILE.test(name))
@@ -39618,6 +39626,11 @@ function assertAgyPathUsable(config2) {
     throw new BridgeError("INVALID_CONFIGURATION", "AGY_PATH is invalid. See configurationIssues in black_gravity_health.");
   }
 }
+function assertStateDirectoryUsable(config2) {
+  if (config2.stateDirectoryInvalid) {
+    throw new BridgeError("INVALID_STATE_DIRECTORY", "BRIDGE_STATE_DIRECTORY is invalid. See configurationIssues in black_gravity_health.");
+  }
+}
 function isFullWindowsRoot(entry2) {
   if (/^[A-Za-z]:[\\/]/.test(entry2))
     return true;
@@ -47614,14 +47627,17 @@ async function inspectCachePath(value, create = false) {
   await inspectReparsePoints([absolute]);
   if (create)
     await mkdir8(absolute, { recursive: true, mode: 448 });
-  const info = await lstat12(absolute).catch((error62) => {
+  await assertCacheRootDirectory(absolute);
+  await inspectReparsePoints([absolute]);
+}
+async function assertCacheRootDirectory(root) {
+  const info = await lstat12(root).catch((error62) => {
     if (error62.code === "ENOENT")
       fail("PORTABLE_NODE_NOT_PREPARED", "Portable Node runtime has not been prepared");
     throw error62;
   });
   if (!info.isDirectory() || info.isSymbolicLink())
     fail("UNSAFE_PORTABLE_NODE_CACHE", "Portable Node cache must be a regular directory");
-  await inspectReparsePoints([absolute]);
 }
 async function regularCacheFile(file3, expectedSize, allowMultipleLinks = false) {
   await inspectReparsePoints([file3]);
@@ -47679,13 +47695,7 @@ async function verifyCacheLayout(root, descriptor) {
     fail("UNSAFE_PORTABLE_NODE_CACHE", "Portable Node cache build directory has an unexpected entry." + cacheRepair);
   }
 }
-async function resolvePortableNodeRuntime(cacheDirectory, descriptor = portableNodeDescriptor) {
-  if (process.platform !== "win32" || process.arch !== "x64")
-    fail("WINDOWS_RUNTIME_UNSUPPORTED", "Portable Node runtime is only available on Windows x64");
-  const pinned = requireDescriptor(descriptor);
-  const root = absoluteCacheDirectory(cacheDirectory);
-  await inspectCachePath(root);
-  const leaf = path22.join(root, cacheLeafName(pinned));
+async function assertCacheBuildDirectory(leaf) {
   const leafInfo = await lstat12(leaf).catch((error62) => {
     if (error62.code === "ENOENT")
       fail("PORTABLE_NODE_NOT_PREPARED", "Portable Node runtime is not prepared; run --prepare-windows-runtime");
@@ -47693,6 +47703,15 @@ async function resolvePortableNodeRuntime(cacheDirectory, descriptor = portableN
   });
   if (!leafInfo.isDirectory() || leafInfo.isSymbolicLink())
     fail("UNSAFE_PORTABLE_NODE_CACHE", "Portable Node cache build directory is unsafe." + cacheRepair);
+}
+async function resolvePortableNodeRuntime(cacheDirectory, descriptor = portableNodeDescriptor) {
+  if (process.platform !== "win32" || process.arch !== "x64")
+    fail("WINDOWS_RUNTIME_UNSUPPORTED", "Portable Node runtime is only available on Windows x64");
+  const pinned = requireDescriptor(descriptor);
+  const root = absoluteCacheDirectory(cacheDirectory);
+  await inspectCachePath(root);
+  const leaf = path22.join(root, cacheLeafName(pinned));
+  await assertCacheBuildDirectory(leaf);
   await inspectReparsePoints([leaf]);
   await verifyCacheLayout(root, pinned);
   await verifyAsset(root, pinned, pinned.assets.node);
@@ -48035,8 +48054,15 @@ async function portableNodeStatus(requestedMode, cacheDirectory, descriptor = po
   if (!base.supported)
     return { ...base, error: { code: "WINDOWS_RUNTIME_UNSUPPORTED", message: "Portable Node is only supported on Windows x64" } };
   try {
-    const runtime2 = await resolvePortableNodeRuntime(cacheDirectory, descriptor);
-    return { ...base, ready: true, sha256: runtime2.identity.sha256 };
+    if (!options?.passive) {
+      const runtime2 = await resolvePortableNodeRuntime(cacheDirectory, descriptor);
+      return { ...base, ready: true, sha256: runtime2.identity.sha256 };
+    }
+    const pinned = requireDescriptor(descriptor);
+    const root = absoluteCacheDirectory(cacheDirectory);
+    await assertCacheRootDirectory(root);
+    await assertCacheBuildDirectory(path22.join(root, cacheLeafName(pinned)));
+    return { ...base, error: { code: "PORTABLE_NODE_NOT_VALIDATED", message: "Portable Node cache build directory is present; the runtime has not been validated by this query." } };
   } catch (error62) {
     return { ...base, error: { code: error62 instanceof BridgeError ? error62.code : "PORTABLE_NODE_STATUS_FAILED", message: error62 instanceof Error ? error62.message : String(error62) } };
   }
@@ -48875,8 +48901,27 @@ async function runRecoveryWithController(stateDirectory, options, requireIdle = 
     await removeOwned([[controller.directory, "black-gravity-controller-", controller.stat]], temp);
   }
 }
+async function recoveryDirectoryEntries(directory, invalidMessage) {
+  try {
+    const info = await lstat14(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", invalidMessage);
+    }
+  } catch (error62) {
+    if (error62.code === "ENOENT")
+      return [];
+    throw error62;
+  }
+  return readdir11(directory);
+}
+async function hasPendingWindowsExecutionLeases(stateDirectory) {
+  const entries2 = await recoveryDirectoryEntries(path24.join(stateDirectory, "windows-lpac-leases"), "Windows LPAC lease directory is linked or invalid");
+  return entries2.some((name) => name.toLowerCase().endsWith(".json"));
+}
 async function recoverWindowsExecutions(stateDirectory, options = {}) {
   const effective = path24.resolve(stateDirectory);
+  if (options.ifPending && !await hasPendingWindowsExecutionLeases(effective))
+    return;
   await mkdir10(effective, { recursive: true, mode: 448 });
   await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 }, options.requireIdle);
 }
@@ -48926,19 +48971,12 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
   }
   const canonicalState = await realpath9(resolvedState);
   const custodyRoot = path24.join(canonicalState, "windows-lpac-custody");
-  const custodyRootStat = await lstat14(custodyRoot).catch((error62) => {
-    if (error62.code === "ENOENT")
-      return void 0;
-    throw error62;
-  });
-  if (!custodyRootStat)
-    return;
-  if (custodyRootStat.isSymbolicLink() || !custodyRootStat.isDirectory()) {
-    throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC MCP custody directory is linked or invalid; cannot verify pending MCP config custody");
-  }
-  const custodySlots = await readdir11(custodyRoot);
+  const custodySlots = await recoveryDirectoryEntries(custodyRoot, "Windows LPAC MCP custody directory is linked or invalid; cannot verify pending MCP config custody");
   if (custodySlots.length === 0)
     return;
+  if (copyDirectory === void 0) {
+    throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC MCP custody remains pending or uncertain after recovery");
+  }
   const leaseDir = path24.join(canonicalState, "windows-lpac-leases");
   const leaseDirStat = await lstat14(leaseDir).catch((error62) => {
     if (error62.code === "ENOENT")
@@ -48950,7 +48988,6 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
   }
   const resolvedCopy = path24.resolve(copyDirectory);
   const canonicalCopy = await realpath9(resolvedCopy).catch(() => resolvedCopy);
-  const matchesTarget = (candidate) => Boolean(candidate && (sameWindowsPath(candidate, canonicalCopy) || sameWindowsPath(candidate, resolvedCopy)));
   for (const slotName of custodySlots) {
     const slotPath = path24.join(custodyRoot, slotName);
     let slotStat;
@@ -49012,13 +49049,12 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
     if (record2.version !== 5 && record2.version !== 6 || !hasCustodyObject || !nonceMatches) {
       throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Invalid Windows LPAC custody lease blocks destructive copy operation until recovery completes");
     }
-    const leaseCwd = typeof record2.cwd === "string" && record2.cwd.length > 0 ? record2.cwd : void 0;
-    const mcpSource = typeof record2.mcpCustody.sourcePath === "string" && record2.mcpCustody.sourcePath.length > 0 ? record2.mcpCustody.sourcePath : void 0;
-    const sourceCopy = mcpSource ? path24.dirname(path24.dirname(mcpSource)) : void 0;
-    if (!leaseCwd && !sourceCopy) {
+    const leaseCwd = record2.cwd;
+    const mcpSource = record2.mcpCustody.sourcePath;
+    if (typeof leaseCwd !== "string" || !path24.isAbsolute(leaseCwd) || typeof mcpSource !== "string" || !path24.isAbsolute(mcpSource) || !sameWindowsPath(mcpSource, path24.join(leaseCwd, ".agents", "mcp_config.json"))) {
       throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Pending Windows LPAC MCP config custody lease has unknown owner; refusing destructive copy operation");
     }
-    if (matchesTarget(leaseCwd) || matchesTarget(sourceCopy)) {
+    if (sameWindowsPath(leaseCwd, canonicalCopy) || sameWindowsPath(leaseCwd, resolvedCopy)) {
       throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Pending Windows LPAC managed MCP config custody blocks modifying, restaging, or discarding this copy until recovery completes");
     }
   }
@@ -66778,8 +66814,6 @@ var TaskManager = class {
     assertForbiddenDirectoriesUsable(this.config);
     return this.config.forbiddenDirectories;
   }
-  nativeRecovery = Promise.resolve();
-  nativeRecoveryError;
   enterDegradedMode(reason, fromConfig = false) {
     this.degraded = true;
     this.degradedIssue = fromConfig ? void 0 : { variable: "BRIDGE_STATE_DIRECTORY", reason };
@@ -66787,8 +66821,6 @@ var TaskManager = class {
     this.tasks.clear();
     this.quarantined.clear();
     this.events = new EventStore(this.config.eventBufferSize, (taskId) => this.persist(taskId));
-    this.nativeRecovery = Promise.resolve();
-    this.nativeRecoveryError = void 0;
   }
   executor;
   executors = /* @__PURE__ */ new Map();
@@ -66860,9 +66892,6 @@ var TaskManager = class {
       return;
     }
     this.degraded = false;
-    this.nativeRecovery = (config2.testExecutor === "windows-lpac" ? recoverWindowsExecutions(config2.stateDirectory) : Promise.resolve()).catch((error62) => {
-      this.nativeRecoveryError = error62;
-    });
   }
   initialExecutionIdentity(model, effort, executor = this.executor) {
     return {
@@ -67109,7 +67138,7 @@ var TaskManager = class {
   }
   // Run under the existing per-copy lock. The directory rename is the only layout change;
   // snapshots, archive manifests and receipts can still contain their original paths.
-  async moveLegacyWorkspace(source, task2) {
+  async moveLegacyWorkspace(source, task2, recoverNative = false) {
     const workspace = canonicalWorkspacePaths(this.config.stateDirectory, source);
     const from = legacyWorkspaceCopyPath(workspace.copyDirectory);
     const to = workspace.copyDirectory;
@@ -67134,13 +67163,15 @@ var TaskManager = class {
       throw new BridgeError("INVALID_STATE", "Legacy fixed copy does not have matching workspace metadata");
     }
     if (process.platform === "win32") {
-      await this.nativeRecovery;
-      await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true });
+      if (recoverNative)
+        await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true, ifPending: true });
+      for (const state of this.copyExecutionStates(from)) {
+        if (await hasPendingWindowsExecutionLeases(state)) {
+          throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC leases prevent moving the legacy copy; run --recover-windows-executions with BRIDGE_STATE_DIRECTORY set to the root holding the leases");
+        }
+      }
     }
     await this.assertNoPendingMcpCustody(from);
-    const executionStates = new Set([...this.tasks.values()].flatMap((other) => other.project?.executionStateDirectory && copyIdentity(other.project.copyDirectory) === copyIdentity(from) ? [other.project.executionStateDirectory] : []));
-    for (const state of executionStates)
-      await assertNoPendingMcpCustodyForCopy(state, from);
     if (hasBaseline) {
       await checkFenceMarker(legacy);
       if (await readLineEndingConversionsMarker(legacy)) {
@@ -67697,7 +67728,7 @@ var TaskManager = class {
     return this.state.loadSandboxPolicy();
   }
   windowsRuntimeStatus() {
-    return portableNodeStatus(this.config.windowsNodeRuntime, this.config.windowsNodeCacheDirectory, void 0, { cacheDirectoryInvalid: this.config.windowsNodeCacheDirectoryInvalid });
+    return portableNodeStatus(this.config.windowsNodeRuntime, this.config.windowsNodeCacheDirectory, void 0, { cacheDirectoryInvalid: this.config.windowsNodeCacheDirectoryInvalid, passive: true });
   }
   antiAiCraftStatus() {
     return craftStatus(this.config);
@@ -68325,15 +68356,16 @@ var TaskManager = class {
               continue;
             }
           }
+          const copyLockHeld = Boolean(transientProjectRelease && candidate.project && previous?.project && this.projectLock(candidate.project) === this.projectLock(previous.project));
+          if (!await this.evictRetainedTask(candidate, copyLockHeld)) {
+            firstBlocked ??= candidate;
+            continue;
+          }
           evicted = candidate;
           break;
         }
         if (!evicted)
           throw this.retentionLimitError(firstBlocked ?? candidates[0]);
-        this.assertTaskWritable(evicted);
-        this.tasks.delete(evicted.record.taskId);
-        this.events.drop(evicted.record.taskId);
-        this.state.drop(evicted.record.taskId);
       }
       if (!previous && !hasActiveOnRoot) {
         transientProjectRelease ??= this.state.acquire(copyLockName(canonical.copyDirectory));
@@ -69057,9 +69089,7 @@ var TaskManager = class {
   }
   async queueWindowsPrePrepRetryUnderLock(sourceTaskId, backend, nativeTest, timeoutSeconds) {
     await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
-    await this.nativeRecovery;
     await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-    this.nativeRecoveryError = void 0;
     const { current, checkpointTask, chain, sourceExecutor } = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
     const agyProject = nativeTest.maxAttempts > 1 ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject) : current.record.agyProject;
     const checkpointProject = checkpointTask.project;
@@ -69080,16 +69110,16 @@ var TaskManager = class {
             continue;
           }
         }
+        if (!await this.evictRetainedTask(candidate)) {
+          firstBlocked ??= candidate;
+          continue;
+        }
         evicted = candidate;
         break;
       }
       if (!evicted) {
         throw this.retentionLimitError(firstBlocked ?? otherCandidates[0]);
       }
-      this.assertTaskWritable(evicted);
-      this.tasks.delete(evicted.record.taskId);
-      this.events.drop(evicted.record.taskId);
-      this.state.drop(evicted.record.taskId);
     }
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record2 = {
@@ -69202,9 +69232,7 @@ var TaskManager = class {
       if (this.queue.length >= this.config.maxQueuedTasks)
         throw new BridgeError("QUEUE_FULL", "Task queue is full");
       if (isLocalExecutorFailure && backend === "windows-lpac") {
-        await this.nativeRecovery;
         await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-        this.nativeRecoveryError = void 0;
       }
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const otherCandidates = [...this.tasks.values()].filter((candidate) => terminal3.has(candidate.record.status) && candidate !== current && !this.hasPendingInbox(candidate.record));
@@ -69223,16 +69251,16 @@ var TaskManager = class {
               continue;
             }
           }
+          if (!await this.evictRetainedTask(candidate)) {
+            firstBlocked ??= candidate;
+            continue;
+          }
           evicted = candidate;
           break;
         }
         if (!evicted) {
           throw this.retentionLimitError(firstBlocked ?? allCandidates[0]);
         }
-        this.assertTaskWritable(evicted);
-        this.tasks.delete(evicted.record.taskId);
-        this.events.drop(evicted.record.taskId);
-        this.state.drop(evicted.record.taskId);
       }
       const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
       const record2 = {
@@ -69354,11 +69382,46 @@ var TaskManager = class {
     await this.discardTask(taskId, false);
     return this.status(taskId);
   }
-  async assertNoPendingMcpCustody(copyDirectory, extraStateDirectory) {
-    await assertNoPendingMcpCustodyForCopy(this.config.stateDirectory, copyDirectory);
-    if (extraStateDirectory && path35.resolve(extraStateDirectory) !== path35.resolve(this.config.stateDirectory)) {
-      await assertNoPendingMcpCustodyForCopy(extraStateDirectory, copyDirectory);
+  copyExecutionStates(copyDirectory, extraStateDirectory) {
+    const states = /* @__PURE__ */ new Map([[copyIdentity(this.config.stateDirectory), this.config.stateDirectory]]);
+    if (extraStateDirectory)
+      states.set(copyIdentity(extraStateDirectory), path35.resolve(extraStateDirectory));
+    const identity = copyIdentity(copyDirectory);
+    for (const { project } of this.tasks.values()) {
+      if (project?.executionStateDirectory && copyIdentity(project.copyDirectory) === identity) {
+        states.set(copyIdentity(project.executionStateDirectory), path35.resolve(project.executionStateDirectory));
+      }
     }
+    return states.values();
+  }
+  async assertNoPendingMcpCustody(copyDirectory, extraStateDirectory) {
+    if (process.platform !== "win32")
+      return;
+    for (const state of this.copyExecutionStates(copyDirectory, extraStateDirectory))
+      await assertNoPendingMcpCustodyForCopy(state, copyDirectory);
+  }
+  async evictRetainedTask(task2, copyLockHeld = false) {
+    let release;
+    try {
+      if (process.platform === "win32" && task2.project) {
+        try {
+          if (!copyLockHeld)
+            release = this.state.acquire(this.projectLock(task2.project));
+          await this.assertNoPendingMcpCustody(task2.project.copyDirectory, task2.project.executionStateDirectory);
+        } catch (error62) {
+          if (error62 instanceof BridgeError && (error62.code === "WINDOWS_EXECUTION_RECOVERY_FAILED" || error62.code === "STATE_BUSY"))
+            return false;
+          throw error62;
+        }
+      }
+      this.assertTaskWritable(task2);
+      this.tasks.delete(task2.record.taskId);
+      this.events.drop(task2.record.taskId);
+      this.state.drop(task2.record.taskId);
+    } finally {
+      release?.();
+    }
+    return true;
   }
   async discardTask(taskId, automatic) {
     this.assertStateDirectoryUsable();
@@ -69462,6 +69525,20 @@ var TaskManager = class {
       this.assertTaskWritable(task2);
     return true;
   }
+  expiredCopyLineage(lineageId, now) {
+    const tasks = [...this.tasks.values()];
+    const related = tasks.filter((task2) => task2.project && !task2.record.discardedAt && this.lineageKey(task2) === lineageId);
+    if (!related.length || related.some((task2) => !this.canWriteOwner(task2) || this.hasQuarantinedCopySibling(task2.project) || !terminal3.has(task2.record.status) || this.hasUnverifiedCleanup(task2)))
+      return;
+    const latest = Math.max(...related.map((task2) => Date.parse(task2.record.completedAt || task2.record.createdAt)));
+    if (now - latest < this.config.copyRetentionHours * 36e5)
+      return;
+    const project = related[0].project;
+    if (this.hasOpenCodeDamage(project))
+      return;
+    const hasOwnedActiveSibling = Boolean(project.workspaceStateDirectory) && tasks.some((other) => other.owned && !terminal3.has(other.record.status) && copyIdentity(other.record.workingDirectory) === copyIdentity(project.sourceDirectory));
+    return { related, project, hasOwnedActiveSibling };
+  }
   async cleanup(now = Date.now()) {
     if (this.degraded)
       return { discardedTaskIds: [] };
@@ -69473,44 +69550,60 @@ var TaskManager = class {
         lineageIds.add(this.lineageKey(task2));
     }
     for (const lineageId of lineageIds) {
-      const related = [...this.tasks.values()].filter((task2) => task2.project && !task2.record.discardedAt && this.lineageKey(task2) === lineageId);
-      if (!related.length || related.some((task2) => !this.canWriteOwner(task2) || this.hasQuarantinedCopySibling(task2.project) || !terminal3.has(task2.record.status) || this.hasUnverifiedCleanup(task2)))
+      let lineage = this.expiredCopyLineage(lineageId, now);
+      if (!lineage)
         continue;
-      const latest = Math.max(...related.map((task2) => Date.parse(task2.record.completedAt || task2.record.createdAt)));
-      if (now - latest < this.config.copyRetentionHours * 36e5)
-        continue;
-      const project = related[0].project;
-      if (this.hasOpenCodeDamage(project))
-        continue;
-      const relatedIds = new Set(related.map((task2) => task2.record.taskId));
-      const hasOwnedActiveSibling = Boolean(project.workspaceStateDirectory) && [...this.tasks.values()].some((other) => !relatedIds.has(other.record.taskId) && other.owned && !terminal3.has(other.record.status) && copyIdentity(other.record.workingDirectory) === copyIdentity(project.sourceDirectory));
-      if (hasOwnedActiveSibling) {
-        for (const task2 of related)
-          this.assertTaskWritable(task2);
-        if (related.some((task2) => task2.record.processCleanup?.verified === false))
-          continue;
+      if (lineage.hasOwnedActiveSibling) {
+        let releaseRegistry;
+        let busyProject;
         try {
-          await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
-        } catch (error62) {
-          if (error62 instanceof BridgeError && error62.code === "WINDOWS_EXECUTION_RECOVERY_FAILED")
-            continue;
-          throw error62;
-        }
-        this.discardOpenCodeWriteRuntime(related);
-        this.failPendingInbox(lineageId, related[0], "cancelled", "COPY_DISCARDED");
-        for (const task2 of related) {
-          await removeTaskArchive(this.config.stateDirectory, task2.record.taskId);
-          if (task2.project?.executionPolicy?.receiptPath) {
-            rmSync10(task2.project.executionPolicy.receiptPath, { force: true });
-            await removeMcpConfigWitness(task2.project.executionStateDirectory ?? this.config.stateDirectory, task2.project.executionPolicy.executionId);
+          if (process.platform === "win32") {
+            try {
+              releaseRegistry = this.state.acquire("registry");
+              this.refresh();
+              lineage = this.expiredCopyLineage(lineageId, now);
+              if (!lineage?.hasOwnedActiveSibling || this.isProjectBusy(lineage.project))
+                continue;
+              const { project, related: related3 } = lineage;
+              if (related3.some((task2) => !this.sameCanonicalCopy(task2.project, project)) || [...this.tasks.values()].some((task2) => !terminal3.has(task2.record.status) && task2.options.nativeTest && "backend" in task2.options.nativeTest && task2.options.nativeTest.backend === "windows-lpac" && copyIdentity(task2.record.workingDirectory) === copyIdentity(project.sourceDirectory)))
+                continue;
+              busyProject = project;
+              this.busyProjects.add(this.projectKey(project));
+              await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
+            } catch (error62) {
+              if (error62 instanceof BridgeError && (error62.code === "STATE_BUSY" || error62.code === "WINDOWS_EXECUTION_RECOVERY_FAILED"))
+                continue;
+              throw error62;
+            }
           }
-          task2.project = void 0;
-          task2.record.discardedAt = (/* @__PURE__ */ new Date()).toISOString();
-          this.events.append(task2.record.taskId, "copy.discarded", {});
+          const { related: related2 } = lineage;
+          for (const task2 of related2)
+            this.assertTaskWritable(task2);
+          if (related2.some((task2) => task2.record.processCleanup?.verified === false))
+            continue;
+          this.discardOpenCodeWriteRuntime(related2);
+          this.failPendingInbox(lineageId, related2[0], "cancelled", "COPY_DISCARDED");
+          for (const task2 of related2) {
+            await removeTaskArchive(this.config.stateDirectory, task2.record.taskId);
+            if (task2.project?.executionPolicy?.receiptPath) {
+              rmSync10(task2.project.executionPolicy.receiptPath, { force: true });
+              await removeMcpConfigWitness(task2.project.executionStateDirectory ?? this.config.stateDirectory, task2.project.executionPolicy.executionId);
+            }
+            task2.project = void 0;
+            task2.record.discardedAt = (/* @__PURE__ */ new Date()).toISOString();
+            this.events.append(task2.record.taskId, "copy.discarded", {});
+          }
+          discardedTaskIds.push(...related2.map((task2) => task2.record.taskId));
+        } finally {
+          releaseRegistry?.();
+          if (busyProject) {
+            this.busyProjects.delete(this.projectKey(busyProject));
+            this.scheduleInboxesForCopy(busyProject.copyDirectory);
+          }
         }
-        discardedTaskIds.push(...related.map((task2) => task2.record.taskId));
         continue;
       }
+      const { related } = lineage;
       if (related.some((task2) => this.isProjectBusy(task2.project)))
         continue;
       if (!await this.discardTask(related[0].record.taskId, true))
@@ -70369,10 +70462,10 @@ var TaskManager = class {
             await stageProjectExecutionPolicy(task2.project, policyStageOptions, this.config);
           }
         } else {
+          await this.assertNoPendingMcpCustody(task2.project.copyDirectory, task2.project.executionStateDirectory);
           await verifyManagedCopy(task2.project);
           task2.workspacePrepared = true;
           if (policyStageOptions && task2.project.executionPolicy?.executionId !== record2.taskId) {
-            await this.assertNoPendingMcpCustody(task2.project.copyDirectory, task2.project.executionStateDirectory);
             await removeStagedExecutionPolicyHelpers(task2.project.copyDirectory);
             task2.project.executionPolicy = void 0;
             task2.project.executionStateDirectory = void 0;
@@ -70776,12 +70869,7 @@ var TaskManager = class {
   }
   async beginLocalNativeTest(task2, request) {
     if (request.backend === "windows-lpac") {
-      await this.nativeRecovery;
-      if (this.nativeRecoveryError)
-        throw this.nativeRecoveryError;
-      if (task2.options.parentCheckpointTaskId) {
-        await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-      }
+      await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: Boolean(task2.options.parentCheckpointTaskId), ifPending: true });
     }
     const label2 = request.backend === "windows-lpac" ? "Windows" : "Linux";
     const release = this.state.acquire("sandbox-policy");
@@ -70999,7 +71087,7 @@ var TaskManager = class {
       throw new BridgeError("TASK_NOT_READY", `${label2} tests require an isolated project copy`);
     task2.releaseProject ??= this.state.acquire(this.projectLock(task2.project));
     if (task2.project.workspaceStateDirectory) {
-      await this.moveLegacyWorkspace(task2.record.workingDirectory, task2);
+      await this.moveLegacyWorkspace(task2.record.workingDirectory, task2, request.backend === "windows-lpac");
       const parentTask = task2.options.parentTaskId ? this.tasks.get(task2.options.parentTaskId) : void 0;
       const metaFile = path35.join(path35.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta3 = readWorkspaceMetadata(metaFile);
@@ -71121,6 +71209,7 @@ var TaskManager = class {
         }
       }
     } else {
+      await this.assertNoPendingMcpCustody(task2.project.copyDirectory, task2.project.executionStateDirectory);
       task2.workspacePrepared = true;
     }
     const initial = await previewProjectCopy(task2.project, this.config);
@@ -72185,6 +72274,7 @@ var TaskManager = class {
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");
     }
+    await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
     const hasNonTerminal = [...this.tasks.values()].some((other) => other.record.taskId !== task2.record.taskId && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, canonical) && !terminal3.has(other.record.status));
     if (hasNonTerminal) {
       throw new BridgeError("TASK_NOT_READY", "Wait for all operations on this copy to finish");
@@ -72667,18 +72757,35 @@ var command = process.argv.slice(2);
 async function runtimeCommand() {
   if (command.length === 0)
     return false;
-  if (command.length !== 1 || command[0] !== "--prepare-windows-runtime" && command[0] !== "--windows-runtime-status") {
-    throw new Error("Expected exactly one startup command: --prepare-windows-runtime, --windows-runtime-status, wait <taskId>, or permissions --host <host>");
+  if (command.length !== 1 || command[0] !== "--prepare-windows-runtime" && command[0] !== "--windows-runtime-status" && command[0] !== "--recover-windows-executions") {
+    throw new Error("Expected exactly one startup command: --prepare-windows-runtime, --windows-runtime-status, --recover-windows-executions, wait <taskId>, or permissions --host <host>");
   }
   const config2 = loadConfig();
   if (command[0] === "--windows-runtime-status") {
-    process.stdout.write(JSON.stringify(await portableNodeStatus(config2.windowsNodeRuntime, config2.windowsNodeCacheDirectory, void 0, { cacheDirectoryInvalid: config2.windowsNodeCacheDirectoryInvalid })) + "\n");
+    process.stdout.write(JSON.stringify(await portableNodeStatus(config2.windowsNodeRuntime, config2.windowsNodeCacheDirectory, void 0, { cacheDirectoryInvalid: config2.windowsNodeCacheDirectoryInvalid, passive: true })) + "\n");
     return true;
   }
   try {
-    migrateDefaultState(config2, process.env, { report: (line) => process.stderr.write(line + "\n") });
-    await preparePortableNodeRuntime({ cacheDirectory: config2.windowsNodeCacheDirectory, cacheDirectoryInvalid: config2.windowsNodeCacheDirectoryInvalid });
-    process.stdout.write(JSON.stringify(await portableNodeStatus(config2.windowsNodeRuntime, config2.windowsNodeCacheDirectory, void 0, { cacheDirectoryInvalid: config2.windowsNodeCacheDirectoryInvalid })) + "\n");
+    if (command[0] === "--recover-windows-executions") {
+      if (process.platform !== "win32")
+        throw new Error("Windows execution recovery is only available on Windows");
+      assertStateDirectoryUsable(config2);
+      const problem = stateDirectoryProblem(config2.stateDirectory);
+      if (problem)
+        throw new Error("Windows execution recovery requires a usable state directory: " + problem);
+      await recoverWindowsExecutions(config2.stateDirectory, { requireIdle: true, ifPending: true });
+      await assertNoPendingMcpCustodyForCopy(config2.stateDirectory);
+      if (await hasPendingWindowsExecutionLeases(config2.stateDirectory))
+        throw new Error("Windows LPAC execution leases remain after recovery");
+      return true;
+    }
+    await migrateDefaultStateSettling(config2, process.env, async (legacy) => {
+      if (process.platform !== "win32" || config2.testExecutor !== "windows-lpac")
+        throw new Error("the Windows executor is not available in this configuration");
+      await recoverWindowsExecutions(legacy, { requireIdle: true });
+    }, { report: (line) => process.stderr.write(line + "\n") });
+    const { identity } = await preparePortableNodeRuntime({ cacheDirectory: config2.windowsNodeCacheDirectory, cacheDirectoryInvalid: config2.windowsNodeCacheDirectoryInvalid });
+    process.stdout.write(JSON.stringify({ requestedMode: config2.windowsNodeRuntime, supported: true, ready: true, ...identity }) + "\n");
     return true;
   } catch (error62) {
     process.stderr.write((error62 instanceof Error ? error62.message : String(error62)) + "\n");
@@ -72699,12 +72806,7 @@ if (command[0] === "wait") {
     return serverClose ??= server.close();
   };
   reportMaintenance = reportMaintenance2, closeServer = closeServer2;
-  const loaded = loadConfig();
-  const config2 = await migrateDefaultStateSettling(loaded, process.env, async (legacy) => {
-    if (process.platform !== "win32" || loaded.testExecutor !== "windows-lpac")
-      throw new Error("the Windows executor is not available in this configuration");
-    await recoverWindowsExecutions(legacy, { requireIdle: true });
-  }, { report: (line) => process.stderr.write(line + "\n") });
+  const config2 = migrateDefaultState(loadConfig(), process.env, { report: (line) => process.stderr.write(line + "\n") });
   const adapter = new CliAdapter(config2);
   await adapter.discover();
   const executionAdapter = new AgyExecutionAdapter(adapter, config2);

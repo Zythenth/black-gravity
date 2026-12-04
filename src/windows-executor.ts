@@ -314,8 +314,27 @@ async function runRecoveryWithController(stateDirectory: string, options: Window
   } finally { await removeOwned([[controller.directory, 'black-gravity-controller-', controller.stat]], temp); }
 }
 
-export async function recoverWindowsExecutions(stateDirectory: string, options: { requireIdle?: boolean } = {}): Promise<void> {
+async function recoveryDirectoryEntries(directory: string, invalidMessage: string): Promise<string[]> {
+  try {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', invalidMessage);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  return readdir(directory);
+}
+
+export async function hasPendingWindowsExecutionLeases(stateDirectory: string): Promise<boolean> {
+  const entries = await recoveryDirectoryEntries(path.join(stateDirectory, 'windows-lpac-leases'), 'Windows LPAC lease directory is linked or invalid');
+  return entries.some(name => name.toLowerCase().endsWith('.json'));
+}
+
+export async function recoverWindowsExecutions(stateDirectory: string, options: { requireIdle?: boolean; ifPending?: boolean } = {}): Promise<void> {
   const effective = path.resolve(stateDirectory);
+  if (options.ifPending && !await hasPendingWindowsExecutionLeases(effective)) return;
   await mkdir(effective, { recursive: true, mode: 0o700 });
   await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 }, options.requireIdle);
 }
@@ -360,7 +379,7 @@ function sameWindowsPath(left: string, right: string): boolean {
     : a === b;
 }
 
-export async function assertNoPendingMcpCustodyForCopy(stateDirectory: string, copyDirectory: string): Promise<void> {
+export async function assertNoPendingMcpCustodyForCopy(stateDirectory: string, copyDirectory?: string): Promise<void> {
   if (process.platform !== 'win32') return;
   const resolvedState = path.resolve(stateDirectory);
   const stateStat = await lstat(resolvedState).catch(error => {
@@ -373,16 +392,11 @@ export async function assertNoPendingMcpCustodyForCopy(stateDirectory: string, c
   }
   const canonicalState = await realpath(resolvedState);
   const custodyRoot = path.join(canonicalState, 'windows-lpac-custody');
-  const custodyRootStat = await lstat(custodyRoot).catch(error => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  });
-  if (!custodyRootStat) return;
-  if (custodyRootStat.isSymbolicLink() || !custodyRootStat.isDirectory()) {
-    throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Windows LPAC MCP custody directory is linked or invalid; cannot verify pending MCP config custody');
-  }
-  const custodySlots = await readdir(custodyRoot);
+  const custodySlots = await recoveryDirectoryEntries(custodyRoot, 'Windows LPAC MCP custody directory is linked or invalid; cannot verify pending MCP config custody');
   if (custodySlots.length === 0) return;
+  if (copyDirectory === undefined) {
+    throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Windows LPAC MCP custody remains pending or uncertain after recovery');
+  }
 
   const leaseDir = path.join(canonicalState, 'windows-lpac-leases');
   const leaseDirStat = await lstat(leaseDir).catch(error => {
@@ -395,8 +409,6 @@ export async function assertNoPendingMcpCustodyForCopy(stateDirectory: string, c
 
   const resolvedCopy = path.resolve(copyDirectory);
   const canonicalCopy = await realpath(resolvedCopy).catch(() => resolvedCopy);
-  const matchesTarget = (candidate: string | undefined): boolean =>
-    Boolean(candidate && (sameWindowsPath(candidate, canonicalCopy) || sameWindowsPath(candidate, resolvedCopy)));
 
   for (const slotName of custodySlots) {
     const slotPath = path.join(custodyRoot, slotName);
@@ -466,16 +478,14 @@ export async function assertNoPendingMcpCustodyForCopy(stateDirectory: string, c
     if ((record.version !== 5 && record.version !== 6) || !hasCustodyObject || !nonceMatches) {
       throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Invalid Windows LPAC custody lease blocks destructive copy operation until recovery completes');
     }
-    const leaseCwd = typeof record.cwd === 'string' && record.cwd.length > 0 ? record.cwd : undefined;
-    const mcpSource = typeof (record.mcpCustody as { sourcePath?: unknown }).sourcePath === 'string' &&
-      (record.mcpCustody as { sourcePath: string }).sourcePath.length > 0
-      ? (record.mcpCustody as { sourcePath: string }).sourcePath
-      : undefined;
-    const sourceCopy = mcpSource ? path.dirname(path.dirname(mcpSource)) : undefined;
-    if (!leaseCwd && !sourceCopy) {
+    const leaseCwd = record.cwd;
+    const mcpSource = (record.mcpCustody as { sourcePath?: unknown }).sourcePath;
+    if (typeof leaseCwd !== 'string' || !path.isAbsolute(leaseCwd) ||
+        typeof mcpSource !== 'string' || !path.isAbsolute(mcpSource) ||
+        !sameWindowsPath(mcpSource, path.join(leaseCwd, '.agents', 'mcp_config.json'))) {
       throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Pending Windows LPAC MCP config custody lease has unknown owner; refusing destructive copy operation');
     }
-    if (matchesTarget(leaseCwd) || matchesTarget(sourceCopy)) {
+    if (sameWindowsPath(leaseCwd, canonicalCopy) || sameWindowsPath(leaseCwd, resolvedCopy)) {
       throw new BridgeError(
         'WINDOWS_EXECUTION_RECOVERY_FAILED',
         'Pending Windows LPAC managed MCP config custody blocks modifying, restaging, or discarding this copy until recovery completes',

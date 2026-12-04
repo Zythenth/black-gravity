@@ -52,7 +52,7 @@ import type { BridgeEvent } from './types.js';
 import { decisionsSchema, handoffSchema } from './handoff.js';
 import { comparisonModelsSchema, compareFindings, type Comparison } from './comparison.js';
 import { normalizeSandboxPolicy, resolveSandboxSelection, sandboxPolicyDigest, type SandboxPolicySnapshot } from './sandbox-policy.js';
-import { assertNoPendingMcpCustodyForCopy, executeWindowsTest, recoverWindowsExecutions, type WindowsExecution } from './windows-executor.js';
+import { assertNoPendingMcpCustodyForCopy, executeWindowsTest, hasPendingWindowsExecutionLeases, recoverWindowsExecutions, type WindowsExecution } from './windows-executor.js';
 import { detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
 import { portableNodeStatus, type PortableNodeStatus } from './portable-node.js';
 import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
@@ -215,8 +215,6 @@ export class TaskManager {
     assertForbiddenDirectoriesUsable(this.config);
     return this.config.forbiddenDirectories;
   }
-  private nativeRecovery: Promise<void> = Promise.resolve();
-  private nativeRecoveryError: unknown;
 
   private enterDegradedMode(reason: ConfigurationIssueReason, fromConfig = false): void {
     this.degraded = true;
@@ -225,8 +223,6 @@ export class TaskManager {
     this.tasks.clear();
     this.quarantined.clear();
     this.events = new EventStore(this.config.eventBufferSize, taskId => this.persist(taskId));
-    this.nativeRecovery = Promise.resolve();
-    this.nativeRecoveryError = undefined;
   }
 
   private readonly executor: ExecutionAdapter;
@@ -307,8 +303,6 @@ export class TaskManager {
     }
 
     this.degraded = false;
-    this.nativeRecovery = (config.testExecutor === 'windows-lpac' ? recoverWindowsExecutions(config.stateDirectory) : Promise.resolve())
-      .catch(error => { this.nativeRecoveryError = error; });
   }
 
   private initialExecutionIdentity(model: string | undefined, effort: Effort | undefined, executor: ExecutionAdapter = this.executor): ExecutionIdentity {
@@ -577,7 +571,7 @@ export class TaskManager {
 
   // Run under the existing per-copy lock. The directory rename is the only layout change;
   // snapshots, archive manifests and receipts can still contain their original paths.
-  private async moveLegacyWorkspace(source: string, task?: InternalTask): Promise<void> {
+  private async moveLegacyWorkspace(source: string, task?: InternalTask, recoverNative = false): Promise<void> {
     const workspace = canonicalWorkspacePaths(this.config.stateDirectory, source);
     const from = legacyWorkspaceCopyPath(workspace.copyDirectory);
     const to = workspace.copyDirectory;
@@ -603,14 +597,14 @@ export class TaskManager {
       throw new BridgeError('INVALID_STATE', 'Legacy fixed copy does not have matching workspace metadata');
     }
     if (process.platform === 'win32') {
-      await this.nativeRecovery;
-      await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true });
+      if (recoverNative) await recoverWindowsExecutions(workspace.stateDirectory, { requireIdle: true, ifPending: true });
+      for (const state of this.copyExecutionStates(from)) {
+        if (await hasPendingWindowsExecutionLeases(state)) {
+          throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Windows LPAC leases prevent moving the legacy copy; run --recover-windows-executions with BRIDGE_STATE_DIRECTORY set to the root holding the leases');
+        }
+      }
     }
     await this.assertNoPendingMcpCustody(from);
-    const executionStates = new Set([...this.tasks.values()].flatMap(other =>
-      other.project?.executionStateDirectory && copyIdentity(other.project.copyDirectory) === copyIdentity(from)
-        ? [other.project.executionStateDirectory] : []));
-    for (const state of executionStates) await assertNoPendingMcpCustodyForCopy(state, from);
     if (hasBaseline) {
       await checkFenceMarker(legacy);
       if (await readLineEndingConversionsMarker(legacy)) {
@@ -1219,7 +1213,7 @@ export class TaskManager {
     this.assertStateDirectoryUsable();
     return this.state.loadSandboxPolicy();
   }
-  windowsRuntimeStatus(): Promise<PortableNodeStatus> { return portableNodeStatus(this.config.windowsNodeRuntime, this.config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: this.config.windowsNodeCacheDirectoryInvalid }); }
+  windowsRuntimeStatus(): Promise<PortableNodeStatus> { return portableNodeStatus(this.config.windowsNodeRuntime, this.config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: this.config.windowsNodeCacheDirectoryInvalid, passive: true }); }
   antiAiCraftStatus(): Promise<CraftStatus> { return craftStatus(this.config); }
   private effectiveTestExecutor(): TestExecutor {
     if (!this.config.testExecutorExplicit && this.config.testExecutor === 'agy' && this.linuxBwrapStatus?.available) {
@@ -1791,14 +1785,16 @@ export class TaskManager {
               continue;
             }
           }
+          const copyLockHeld = Boolean(transientProjectRelease && candidate.project &&
+            previous?.project && this.projectLock(candidate.project) === this.projectLock(previous.project));
+          if (!await this.evictRetainedTask(candidate, copyLockHeld)) {
+            firstBlocked ??= candidate;
+            continue;
+          }
           evicted = candidate;
           break;
         }
         if (!evicted) throw this.retentionLimitError(firstBlocked ?? candidates[0]);
-        this.assertTaskWritable(evicted);
-        this.tasks.delete(evicted.record.taskId);
-        this.events.drop(evicted.record.taskId);
-        this.state.drop(evicted.record.taskId);
       }
       if (!previous && !hasActiveOnRoot) {
         transientProjectRelease ??= this.state.acquire(copyLockName(canonical.copyDirectory));
@@ -2491,9 +2487,7 @@ export class TaskManager {
     timeoutSeconds: number,
   ): Promise<TaskRecord> {
     await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
-    await this.nativeRecovery;
     await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-    this.nativeRecoveryError = undefined;
     const { current, checkpointTask, chain, sourceExecutor } = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
     const agyProject = nativeTest.maxAttempts > 1
       ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject)
@@ -2518,16 +2512,16 @@ export class TaskManager {
             continue;
           }
         }
+        if (!await this.evictRetainedTask(candidate)) {
+          firstBlocked ??= candidate;
+          continue;
+        }
         evicted = candidate;
         break;
       }
       if (!evicted) {
         throw this.retentionLimitError(firstBlocked ?? otherCandidates[0]);
       }
-      this.assertTaskWritable(evicted);
-      this.tasks.delete(evicted.record.taskId);
-      this.events.drop(evicted.record.taskId);
-      this.state.drop(evicted.record.taskId);
     }
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: checkpointProject.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
@@ -2591,9 +2585,7 @@ export class TaskManager {
       if (currentPreview.sha256 !== nativeTest.expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Copy changed while tests were queued');
       if (this.queue.length >= this.config.maxQueuedTasks) throw new BridgeError('QUEUE_FULL', 'Task queue is full');
       if (isLocalExecutorFailure && backend === 'windows-lpac') {
-        await this.nativeRecovery;
         await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-        this.nativeRecoveryError = undefined;
       }
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const otherCandidates = [...this.tasks.values()].filter(candidate =>
@@ -2614,16 +2606,16 @@ export class TaskManager {
               continue;
             }
           }
+          if (!await this.evictRetainedTask(candidate)) {
+            firstBlocked ??= candidate;
+            continue;
+          }
           evicted = candidate;
           break;
         }
         if (!evicted) {
           throw this.retentionLimitError(firstBlocked ?? allCandidates[0]);
         }
-        this.assertTaskWritable(evicted);
-        this.tasks.delete(evicted.record.taskId);
-        this.events.drop(evicted.record.taskId);
-        this.state.drop(evicted.record.taskId);
       }
       const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
       const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: current.project.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
@@ -2704,11 +2696,43 @@ export class TaskManager {
     return this.status(taskId);
   }
 
-  private async assertNoPendingMcpCustody(copyDirectory: string, extraStateDirectory?: string): Promise<void> {
-    await assertNoPendingMcpCustodyForCopy(this.config.stateDirectory, copyDirectory);
-    if (extraStateDirectory && path.resolve(extraStateDirectory) !== path.resolve(this.config.stateDirectory)) {
-      await assertNoPendingMcpCustodyForCopy(extraStateDirectory, copyDirectory);
+  private copyExecutionStates(copyDirectory: string, extraStateDirectory?: string): Iterable<string> {
+    const states = new Map([[copyIdentity(this.config.stateDirectory), this.config.stateDirectory]]);
+    if (extraStateDirectory) states.set(copyIdentity(extraStateDirectory), path.resolve(extraStateDirectory));
+    const identity = copyIdentity(copyDirectory);
+    for (const { project } of this.tasks.values()) {
+      if (project?.executionStateDirectory && copyIdentity(project.copyDirectory) === identity) {
+        states.set(copyIdentity(project.executionStateDirectory), path.resolve(project.executionStateDirectory));
+      }
     }
+    return states.values();
+  }
+
+  private async assertNoPendingMcpCustody(copyDirectory: string, extraStateDirectory?: string): Promise<void> {
+    if (process.platform !== 'win32') return;
+    for (const state of this.copyExecutionStates(copyDirectory, extraStateDirectory)) await assertNoPendingMcpCustodyForCopy(state, copyDirectory);
+  }
+
+  private async evictRetainedTask(task: InternalTask, copyLockHeld = false): Promise<boolean> {
+    let release: (() => void) | undefined;
+    try {
+      if (process.platform === 'win32' && task.project) {
+        try {
+          if (!copyLockHeld) release = this.state.acquire(this.projectLock(task.project));
+          await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
+        } catch (error) {
+          if (error instanceof BridgeError && (error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED' || error.code === 'STATE_BUSY')) return false;
+          throw error;
+        }
+      }
+      this.assertTaskWritable(task);
+      this.tasks.delete(task.record.taskId);
+      this.events.drop(task.record.taskId);
+      this.state.drop(task.record.taskId);
+    } finally {
+      release?.();
+    }
+    return true;
   }
 
   private async discardTask(taskId: string, automatic: boolean): Promise<boolean> {
@@ -2813,6 +2837,20 @@ export class TaskManager {
     return true;
   }
 
+  private expiredCopyLineage(lineageId: string, now: number) {
+    const tasks = [...this.tasks.values()];
+    const related = tasks.filter(task => task.project && !task.record.discardedAt && this.lineageKey(task) === lineageId);
+    if (!related.length || related.some(task => !this.canWriteOwner(task) || this.hasQuarantinedCopySibling(task.project!) || !terminal.has(task.record.status) || this.hasUnverifiedCleanup(task))) return;
+    const latest = Math.max(...related.map(task => Date.parse(task.record.completedAt || task.record.createdAt)));
+    if (now - latest < this.config.copyRetentionHours * 3600000) return;
+    const project = related[0]!.project!;
+    if (this.hasOpenCodeDamage(project)) return;
+    const hasOwnedActiveSibling = Boolean(project.workspaceStateDirectory) &&
+      tasks.some(other => other.owned && !terminal.has(other.record.status) &&
+        copyIdentity(other.record.workingDirectory) === copyIdentity(project.sourceDirectory));
+    return { related, project, hasOwnedActiveSibling };
+  }
+
   async cleanup(now = Date.now()): Promise<{ discardedTaskIds: string[] }> {
     if (this.degraded) return { discardedTaskIds: [] };
     this.refresh();
@@ -2822,44 +2860,63 @@ export class TaskManager {
       if (task.project && !task.record.discardedAt) lineageIds.add(this.lineageKey(task));
     }
     for (const lineageId of lineageIds) {
-      const related = [...this.tasks.values()].filter(task => task.project && !task.record.discardedAt && this.lineageKey(task) === lineageId);
-      if (!related.length || related.some(task => !this.canWriteOwner(task) || this.hasQuarantinedCopySibling(task.project!) || !terminal.has(task.record.status) || this.hasUnverifiedCleanup(task))) continue;
-      const latest = Math.max(...related.map(task => Date.parse(task.record.completedAt || task.record.createdAt)));
-      if (now - latest < this.config.copyRetentionHours * 3600000) continue;
-      const project = related[0]!.project!;
-      if (this.hasOpenCodeDamage(project)) continue;
-      const relatedIds = new Set(related.map(task => task.record.taskId));
-      const hasOwnedActiveSibling = Boolean(project.workspaceStateDirectory) &&
-        [...this.tasks.values()].some(other =>
-          !relatedIds.has(other.record.taskId) && other.owned && !terminal.has(other.record.status) &&
-          copyIdentity(other.record.workingDirectory) === copyIdentity(project.sourceDirectory));
-      if (hasOwnedActiveSibling) {
-        for (const task of related) this.assertTaskWritable(task);
-        if (related.some(task => task.record.processCleanup?.verified === false)) continue;
+      let lineage = this.expiredCopyLineage(lineageId, now);
+      if (!lineage) continue;
+      if (lineage.hasOwnedActiveSibling) {
+        let releaseRegistry: (() => void) | undefined;
+        let busyProject: ProjectCopy | undefined;
         try {
-          await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
-        } catch (error) {
-          if (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') continue;
-          throw error;
-        }
-        this.discardOpenCodeWriteRuntime(related);
-        this.failPendingInbox(lineageId, related[0]!, 'cancelled', 'COPY_DISCARDED');
-        for (const task of related) {
-          await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
-          if (task.project?.executionPolicy?.receiptPath) {
-            rmSync(task.project.executionPolicy.receiptPath, { force: true });
-            await removeMcpConfigWitness(
-              task.project.executionStateDirectory ?? this.config.stateDirectory,
-              task.project.executionPolicy.executionId,
-            );
+          if (process.platform === 'win32') {
+            // Only retire snapshots here. Serialize against admission of tests that can take MCP custody.
+            try {
+              releaseRegistry = this.state.acquire('registry');
+              this.refresh();
+              lineage = this.expiredCopyLineage(lineageId, now);
+              if (!lineage?.hasOwnedActiveSibling || this.isProjectBusy(lineage.project)) continue;
+              const { project, related } = lineage;
+              if (related.some(task => !this.sameCanonicalCopy(task.project!, project)) ||
+                  [...this.tasks.values()].some(task => !terminal.has(task.record.status) &&
+                    task.options.nativeTest && 'backend' in task.options.nativeTest &&
+                    task.options.nativeTest.backend === 'windows-lpac' &&
+                    copyIdentity(task.record.workingDirectory) === copyIdentity(project.sourceDirectory))) continue;
+              // Keep the reloaded snapshot references current across awaits, including concurrent status reads.
+              busyProject = project;
+              this.busyProjects.add(this.projectKey(project));
+              await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
+            } catch (error) {
+              if (error instanceof BridgeError && (error.code === 'STATE_BUSY' || error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED')) continue;
+              throw error;
+            }
           }
-          task.project = undefined;
-          task.record.discardedAt = new Date().toISOString();
-          this.events.append(task.record.taskId, 'copy.discarded', {});
+          const { related } = lineage;
+          for (const task of related) this.assertTaskWritable(task);
+          if (related.some(task => task.record.processCleanup?.verified === false)) continue;
+          this.discardOpenCodeWriteRuntime(related);
+          this.failPendingInbox(lineageId, related[0]!, 'cancelled', 'COPY_DISCARDED');
+          for (const task of related) {
+            await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
+            if (task.project?.executionPolicy?.receiptPath) {
+              rmSync(task.project.executionPolicy.receiptPath, { force: true });
+              await removeMcpConfigWitness(
+                task.project.executionStateDirectory ?? this.config.stateDirectory,
+                task.project.executionPolicy.executionId,
+              );
+            }
+            task.project = undefined;
+            task.record.discardedAt = new Date().toISOString();
+            this.events.append(task.record.taskId, 'copy.discarded', {});
+          }
+          discardedTaskIds.push(...related.map(task => task.record.taskId));
+        } finally {
+          releaseRegistry?.();
+          if (busyProject) {
+            this.busyProjects.delete(this.projectKey(busyProject));
+            this.scheduleInboxesForCopy(busyProject.copyDirectory);
+          }
         }
-        discardedTaskIds.push(...related.map(task => task.record.taskId));
         continue;
       }
+      const { related } = lineage;
       if (related.some(task => this.isProjectBusy(task.project!))) continue;
       if (!await this.discardTask(related[0]!.record.taskId, true)) continue;
       discardedTaskIds.push(...related.map(task => task.record.taskId));
@@ -3645,10 +3702,10 @@ export class TaskManager {
           }
         } else {
           // Legacy temp copy resume path
+          await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
           await verifyManagedCopy(task.project);
           task.workspacePrepared = true;
           if (policyStageOptions && task.project.executionPolicy?.executionId !== record.taskId) {
-            await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
             await removeStagedExecutionPolicyHelpers(task.project.copyDirectory);
             task.project.executionPolicy = undefined;
             task.project.executionStateDirectory = undefined;
@@ -4085,11 +4142,7 @@ export class TaskManager {
 
   private async beginLocalNativeTest(task: InternalTask, request: LocalNativeTestRequest): Promise<void> {
     if (request.backend === 'windows-lpac') {
-      await this.nativeRecovery;
-      if (this.nativeRecoveryError) throw this.nativeRecoveryError;
-      if (task.options.parentCheckpointTaskId) {
-        await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-      }
+      await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: Boolean(task.options.parentCheckpointTaskId), ifPending: true });
     }
     const label = request.backend === 'windows-lpac' ? 'Windows' : 'Linux';
     const release = this.state.acquire('sandbox-policy');
@@ -4300,7 +4353,7 @@ export class TaskManager {
     if (!task.project) throw new BridgeError('TASK_NOT_READY', `${label} tests require an isolated project copy`);
     task.releaseProject ??= this.state.acquire(this.projectLock(task.project));
     if (task.project.workspaceStateDirectory) {
-      await this.moveLegacyWorkspace(task.record.workingDirectory, task);
+      await this.moveLegacyWorkspace(task.record.workingDirectory, task, request.backend === 'windows-lpac');
       const parentTask = task.options.parentTaskId ? this.tasks.get(task.options.parentTaskId) : undefined;
       const metaFile = path.join(path.dirname(task.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta = readWorkspaceMetadata(metaFile);
@@ -4430,6 +4483,7 @@ export class TaskManager {
         }
       }
     } else {
+      await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
       task.workspacePrepared = true;
     }
     const initial = await previewProjectCopy(task.project, this.config);
@@ -5509,6 +5563,7 @@ export class TaskManager {
     if (this.hasQuarantinedCopySibling(canonical)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     }
+    await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
     const hasNonTerminal = [...this.tasks.values()].some(
       other =>
         other.record.taskId !== task.record.taskId &&

@@ -149,10 +149,17 @@ function assertLegacyIdle(legacy: string, alive: (pid: number) => boolean): void
     }
   }
   const leases = path.join(legacy, 'windows-lpac-leases');
-  if (kind(leases) === 'directory') {
+  const leaseKind = kind(leases);
+  if (leaseKind === 'other') throw new Blocked('legacy-state-busy', 'Windows execution lease directory ' + leases + ' is linked or invalid');
+  if (leaseKind === 'directory') {
     // Only lease files count: an interrupted lease update may leave a temporary file that recovery never reads.
-    const pending = entries(leases).filter(name => name.endsWith('.json'));
+    const pending = entries(leases).filter(name => name.toLowerCase().endsWith('.json'));
     if (pending.length > 0) throw new Blocked('legacy-state-busy', 'Windows execution lease ' + path.join(leases, pending[0]!) + ' is active or awaits recovery', true);
+  }
+  const custody = path.join(legacy, 'windows-lpac-custody');
+  const custodyKind = kind(custody);
+  if (custodyKind === 'other' || (custodyKind === 'directory' && entries(custody).length > 0)) {
+    throw new Blocked('legacy-state-busy', 'Windows MCP config custody in ' + custody + ' could not be confirmed clear');
   }
   for (const name of entries(legacy)) {
     if (!TASK_FILE.test(name)) continue;
