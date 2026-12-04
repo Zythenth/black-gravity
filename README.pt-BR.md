@@ -192,7 +192,7 @@ Tarefas gerenciadas do `agy` podem criar e reutilizar um projeto mesmo quando o 
 
 ## Requisitos
 
-- Node.js 24 ou mais recente, com npm. O Windows LPAC tem [requisitos adicionais de runtime](documentation/windows-runtime.md).
+- Node.js 24 ou mais recente, com npm. Consulte os [requisitos de runtime](documentation/windows-runtime.md) e o [diagnóstico do executor](documentation/windows-runtime.md#windows-lpac-backend-unavailable) do Windows LPAC.
 - Git 2.32 ou mais recente em uma entrada absoluta do `PATH`.
 - [CLI oficial do Antigravity](https://www.antigravity.google/docs/cli/install/) no `PATH` ou configurado com `AGY_PATH` absoluto, com a autenticação concluída no próprio `agy`.
 

@@ -192,7 +192,7 @@ Managed `agy` tasks can create and reuse a project even when the Antigravity app
 
 ## Requirements
 
-- Node.js 24 or newer, with npm. Windows LPAC has [additional runtime requirements](documentation/windows-runtime.md).
+- Node.js 24 or newer, with npm. See the Windows LPAC [runtime requirements](documentation/windows-runtime.md) and [backend diagnostics](documentation/windows-runtime.md#windows-lpac-backend-unavailable).
 - Git 2.32 or newer on an absolute `PATH` entry.
 - The [official Antigravity CLI](https://www.antigravity.google/docs/cli/install/) on `PATH` or configured by absolute `AGY_PATH`, with authentication completed in `agy`.
 

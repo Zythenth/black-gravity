@@ -9,6 +9,7 @@ import { windowsHelperSource } from './windows-helper-source.js';
 import { defaultStateDirectory, loadConfig } from './config.js';
 import { readMcpConfigWitness } from './execution-policy.js';
 import { stageWindowsCommand, validateWindowsCommand } from './windows-runtime.js';
+import { windowsControllerBlock, windowsInstallationRoot, type WindowsAuxiliaryLaunch } from './windows-test-availability.js';
 import { BridgeError } from './types.js';
 import { redactDiagnostic } from './subprocess.js';
 import type { TestCommand } from './native-tests.js';
@@ -140,56 +141,111 @@ async function ownedDirectory(directory: string, temp: string, prefix: string, s
   return canonical;
 }
 
-async function nativeProcess(executable: string, args: string[], options: WindowsExecutionOptions, input?: string): Promise<NativeInvocation> {
+type RecoveryPhase = 'recovery' | 'workspace initialization recovery' | 'post-execution recovery';
+type NativePhase = RecoveryPhase | 'controller build' | 'workspace initialization' | 'workspace lease commit' | 'test dispatch';
+
+class NativeLaunchFailure extends BridgeError {}
+
+function isSpawnError(error: unknown, executable: string): boolean {
+  const syscall = (error as NodeJS.ErrnoException | undefined)?.syscall;
+  return syscall === 'spawn' || syscall === 'spawn ' + executable;
+}
+
+async function nativeLaunchFailure(phase: NativePhase, executable: string, start: number, end: number, launch: WindowsAuxiliaryLaunch, signal?: AbortSignal) {
+  if (phase === 'controller build') {
+    return new NativeLaunchFailure('WINDOWS_EXECUTOR_UNAVAILABLE', 'windows-lpac: controller build could not launch the .NET Framework compiler');
+  }
+  if (phase === 'post-execution recovery' || phase === 'workspace initialization recovery' || phase === 'workspace lease commit') {
+    return new NativeLaunchFailure('WINDOWS_EXECUTION_RECOVERY_FAILED', `windows-lpac: ${phase} could not launch the native controller`);
+  }
+  const block = await windowsControllerBlock(executable, start, end, launch, signal);
+  return new NativeLaunchFailure('WINDOWS_EXECUTOR_UNAVAILABLE',
+    `windows-lpac: ${phase} could not launch the native controller (runner.exe)${block ? ': ' + block : ''}`);
+}
+
+async function nativeProcess(executable: string, args: string[], launch: WindowsAuxiliaryLaunch, options: WindowsExecutionOptions,
+  phase: NativePhase, input?: string,
+): Promise<NativeInvocation> {
   options.signal?.throwIfAborted();
-  const child = spawn(executable, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  options.onProcess?.(child);
+  const launchStarted = Date.now();
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(executable, args, { ...launch, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (error) {
+    if (!isSpawnError(error, executable)) throw error;
+    throw await nativeLaunchFailure(phase, executable, launchStarted, Date.now(), launch, options.signal);
+  }
+  if (child.pid !== undefined) options.onProcess?.(child);
   let stdout = '', stderr = '', oversized = false, stopping = false;
   const controllerOutputLimit = Math.max(100000, Math.min(400000, (options.sandbox?.maxOutputChars ?? 4000) * 6 + 12000));
   let hardStop: NodeJS.Timeout | undefined;
   const stop = () => {
     if (stopping) return;
     stopping = true;
-    if (input) child.stdin.write(input + '\n', () => {});
+    if (input) child.stdin?.write(input + '\n', () => {});
     else child.kill();
     hardStop = setTimeout(() => child.kill(), 5000);
     hardStop.unref();
   };
   options.signal?.addEventListener('abort', stop, { once: true });
   const timer = setTimeout(stop, (options.timeoutSeconds + 10) * 1000);
-  child.stdout.on('data', chunk => {
+  child.stdout?.on('data', chunk => {
+    if (oversized) return;
     stdout += String(chunk);
     if (stdout.length > controllerOutputLimit) { oversized = true; stop(); }
   });
-  child.stderr.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4000); });
-  child.stdin.on('error', () => {});
-  if (!input) child.stdin.end();
+  child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-4000); });
+  child.stdin?.on('error', () => {});
+  if (!input) child.stdin?.end();
+  let spawnFailedAt: number | undefined;
+  let spawned = false;
+  child.once('spawn', () => { spawned = true; });
   try {
-    const code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
-    if (oversized) throw new BridgeError('WINDOWS_EXECUTOR_FAILED', 'Native controller output exceeded its limit');
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', error => {
+        if (!spawned && child.pid === undefined && isSpawnError(error, executable)) spawnFailedAt = Date.now();
+        reject(error);
+      });
+      child.once('close', resolve);
+    }).finally(() => {
+      clearTimeout(timer); if (hardStop) clearTimeout(hardStop); options.signal?.removeEventListener('abort', stop);
+    });
+    if (oversized) throw new BridgeError('WINDOWS_EXECUTOR_FAILED', `windows-lpac: ${phase} output exceeded its limit`);
     return { code, stdout, stderr };
-  } finally {
-    clearTimeout(timer); if (hardStop) clearTimeout(hardStop); options.signal?.removeEventListener('abort', stop);
+  } catch (error) {
+    if (spawnFailedAt === undefined) throw error;
+    throw await nativeLaunchFailure(phase, executable, launchStarted, spawnFailedAt, launch, options.signal);
   }
 }
 
-async function compileController(temp: string, options: WindowsExecutionOptions): Promise<{ directory: string; helper: string; stat: BigIntStats }> {
-  const compiler = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-  if (!(await lstat(compiler).catch(() => undefined))?.isFile()) throw new BridgeError('WINDOWS_EXECUTOR_UNAVAILABLE', 'The existing Windows .NET Framework compiler is unavailable');
+async function compileController(temp: string, options: WindowsExecutionOptions) {
+  const systemRoot = await windowsInstallationRoot();
+  if (!systemRoot) {
+    throw new BridgeError('WINDOWS_EXECUTOR_UNAVAILABLE', 'windows-lpac: controller build could not resolve the Windows installation directory');
+  }
+  const system32 = path.win32.join(systemRoot, 'System32');
+  const launch: WindowsAuxiliaryLaunch = {
+    cwd: system32,
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot, PATH: system32, TEMP: temp, TMP: temp },
+  };
+  const compiler = path.win32.join(systemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  if (!(await lstat(compiler).catch(() => undefined))?.isFile()) {
+    throw new BridgeError('WINDOWS_EXECUTOR_UNAVAILABLE', 'windows-lpac: controller build could not find the .NET Framework compiler');
+  }
   const directory = await realpath(await mkdtemp(path.join(temp, 'black-gravity-controller-')));
   const stat = await lstat(directory, { bigint: true });
   const source = path.join(directory, 'runner.cs'), helper = path.join(directory, 'runner.exe');
   try {
     await writeFile(source, windowsHelperSource, { flag: 'wx' });
-    const built = await nativeProcess(compiler, ['/nologo', '/target:exe', '/platform:x64', '/r:System.Web.Extensions.dll', '/nowarn:0649', '/out:' + helper, source], options);
-    if (built.code !== 0) throw new BridgeError('WINDOWS_EXECUTOR_BUILD_FAILED', (built.stdout + built.stderr).slice(-4000));
-    return { directory, helper, stat };
+    // Keep the Framework compiler's adjacent csc.rsp defaults and the explicit Web Extensions reference.
+    const built = await nativeProcess(compiler, ['/nologo', '/target:exe', '/platform:x64', '/r:System.Web.Extensions.dll', '/nowarn:0649', '/out:' + helper, source], launch, options, 'controller build');
+    if (built.code === null) throw new BridgeError('WINDOWS_EXECUTION_UNVERIFIED', 'windows-lpac: the .NET Framework compiler did not report completion');
+    if (built.code !== 0) throw new BridgeError('WINDOWS_EXECUTOR_BUILD_FAILED', 'windows-lpac: the .NET Framework compiler failed to build the native controller');
+    return { directory, helper, stat, systemRoot, launch };
   } catch (error) {
     try { await removeOwned([[directory, 'black-gravity-controller-', stat]], temp); }
-    catch (cleanupError) {
-      const original = error instanceof Error ? error.message : String(error);
-      const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-      throw new BridgeError('UNSAFE_RUNTIME_PATH', redactExecutionDiagnostic('Controller build: ' + original + '; cleanup: ' + cleanup));
+    catch {
+      throw new BridgeError('UNSAFE_RUNTIME_PATH', 'windows-lpac: controller build failed and controller directory cleanup could not be verified');
     }
     throw error;
   }
@@ -302,16 +358,45 @@ async function grantPaths(selection: SandboxSelection, protectedPaths: string[],
   return [...paths.values()];
 }
 
-async function runRecoveryWithController(stateDirectory: string, options: WindowsExecutionOptions, requireIdle = false): Promise<void> {
+async function runRecoveryWithController(stateDirectory: string, options: WindowsExecutionOptions,
+  { requireIdle = false, knownPending = false, phase = 'recovery' }: {
+    requireIdle?: boolean; knownPending?: boolean; phase?: RecoveryPhase;
+  } = {},
+): Promise<void> {
   if (process.platform !== 'win32') return;
-  const temp = await realpath(os.tmpdir()), controller = await compileController(temp, options);
+  const mustRecover = phase !== 'recovery' || knownPending || await hasPendingWindowsExecutionLeases(stateDirectory);
   try {
-    const request = await writeRequest(controller.directory, { action: 'recover', stateDirectory });
-    const observed = await nativeProcess(controller.helper, [request], options);
-    const result = recoverySchema.parse(JSON.parse(observed.stdout));
-    if (observed.code !== 0 || result.error) throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', result.error || 'Windows LPAC recovery did not complete');
-    if (requireIdle && result.active !== 0) throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Active Windows executions prevent a recovery retry');
-  } finally { await removeOwned([[controller.directory, 'black-gravity-controller-', controller.stat]], temp); }
+    const temp = await realpath(os.tmpdir());
+    const controller = await compileController(temp, options);
+    try {
+      const request = await writeRequest(controller.directory, { action: 'recover', stateDirectory });
+      const observed = await nativeProcess(controller.helper, [request], controller.launch, options, phase);
+      let result: z.infer<typeof recoverySchema>;
+      try {
+        result = recoverySchema.parse(JSON.parse(observed.stdout));
+      } catch {
+        throw new BridgeError('WINDOWS_EXECUTION_UNVERIFIED', `windows-lpac: ${phase} returned an invalid response`);
+      }
+      if (observed.code !== 0 || result.error) {
+        const detail = redactExecutionDiagnostic(result.error);
+        throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED',
+          `windows-lpac: ${phase} did not complete successfully${detail ? '; native controller reported: ' + detail : ''}`);
+      }
+      if (requireIdle && result.active !== 0) throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', 'Active Windows executions prevent a recovery retry');
+    } finally {
+      await removeOwned([[controller.directory, 'black-gravity-controller-', controller.stat]], temp);
+    }
+  } catch (error) {
+    if (!mustRecover || (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED')) throw error;
+    if (error instanceof BridgeError && error.message.startsWith('windows-lpac: ')) {
+      const detail = error.message.slice('windows-lpac: '.length);
+      const message = detail.startsWith(phase + ' ') ? error.message : `windows-lpac: ${phase}: ${detail}`;
+      throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', message);
+    }
+    const reason = error instanceof BridgeError && error.code === 'UNSAFE_RUNTIME_PATH'
+      ? 'controller directory cleanup could not be verified' : 'could not verify native controller completion';
+    throw new BridgeError('WINDOWS_EXECUTION_RECOVERY_FAILED', `windows-lpac: ${phase} ${reason}`);
+  }
 }
 
 async function recoveryDirectoryEntries(directory: string, invalidMessage: string): Promise<string[]> {
@@ -336,7 +421,8 @@ export async function recoverWindowsExecutions(stateDirectory: string, options: 
   const effective = path.resolve(stateDirectory);
   if (options.ifPending && !await hasPendingWindowsExecutionLeases(effective)) return;
   await mkdir(effective, { recursive: true, mode: 0o700 });
-  await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 }, options.requireIdle);
+  await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 },
+    { requireIdle: options.requireIdle, knownPending: options.ifPending });
 }
 
 export function redactExecutionDiagnostic(value: string | undefined | null): string {
@@ -643,7 +729,7 @@ export function parseWindowsExecutionResult(
 }
 
 export async function executeWindowsTest(command: TestCommand, copyDirectory: string, options: WindowsExecutionOptions): Promise<WindowsExecution> {
-  if (process.platform !== 'win32') throw new BridgeError('WINDOWS_EXECUTOR_UNAVAILABLE', 'Native Windows execution is only available on Windows');
+  if (process.platform !== 'win32') throw new BridgeError('WINDOWS_EXECUTOR_UNAVAILABLE', 'windows-lpac: native execution requires Windows');
   validateWindowsCommand(command);
   const selection: SandboxSelection = options.sandbox ?? { readPaths: [], writePaths: [], network: false, childProcesses: true, maxOutputChars: 4000 };
   const mode = options.mode ?? 'write', maxFiles = options.maxFiles ?? 10000;
@@ -696,7 +782,7 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
         };
         const recoverFailedInit = async (): Promise<void> => {
           await releaseInitHold().catch(() => {});
-          await runRecoveryWithController(canonicalState, { ...options, signal: undefined }).catch(() => {});
+          await runRecoveryWithController(canonicalState, { ...options, signal: undefined }, { phase: 'workspace initialization recovery' });
         };
         try {
           const initRequestFile = await writeRequest(controller.directory, {
@@ -711,9 +797,9 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
           });
           let initObserved: NativeInvocation;
           try {
-            initObserved = await nativeProcess(controller.helper, [initRequestFile], options);
+            initObserved = await nativeProcess(controller.helper, [initRequestFile], controller.launch, options, 'workspace initialization');
           } catch (error) {
-            await recoverFailedInit();
+            if (!(error instanceof NativeLaunchFailure)) await recoverFailedInit();
             throw error;
           }
           let initParsed: z.infer<typeof initWorkspaceSchema>;
@@ -766,7 +852,7 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
             cwd,
             ...(mcpCustody ? { mcpCustody } : {}),
           });
-          const commitObserved = await nativeProcess(controller.helper, [commitRequestFile], options);
+          const commitObserved = await nativeProcess(controller.helper, [commitRequestFile], controller.launch, options, 'workspace lease commit');
           let commitParsed: z.infer<typeof commitWorkspaceLeaseSchema>;
           try {
             commitParsed = commitWorkspaceLeaseSchema.parse(JSON.parse(commitObserved.stdout));
@@ -796,11 +882,11 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
     const staged = await stageWindowsCommand(command, runtime, { maxBytes: options.maxRuntimeBytes, maxFiles: options.maxRuntimeFiles ?? maxFiles },
       runtimeSelection);
     const grants = await grantPaths(selection, [...(options.protectedPaths ?? []), canonicalState, ...(runtimeSelection.portableNodeCacheDirectory ? [runtimeSelection.portableNodeCacheDirectory] : [])], maxFiles);
-    const nonce = randomUUID(), systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const nonce = randomUUID(), { systemRoot } = controller;
     const environment: Record<string, string> = {
       SystemRoot: systemRoot,
       WINDIR: systemRoot,
-      PATH: [...staged.pathEntries, path.join(systemRoot, 'System32')].join(path.delimiter),
+      PATH: [...staged.pathEntries, controller.launch.cwd].join(path.delimiter),
       PATHEXT: '.COM;.EXE;.BAT;.CMD',
       TEMP: scratch,
       TMP: scratch,
@@ -808,7 +894,7 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
       HOME: scratch,
       APPDATA: scratch,
       LOCALAPPDATA: scratch,
-      COMSPEC: staged.comspec ?? path.join(systemRoot, 'System32', 'cmd.exe'),
+      COMSPEC: staged.comspec ?? path.win32.join(controller.launch.cwd, 'cmd.exe'),
     };
     if (staged.gitExecPath) {
       environment.GIT_EXEC_PATH = staged.gitExecPath;
@@ -826,8 +912,16 @@ export async function executeWindowsTest(command: TestCommand, copyDirectory: st
     };
     const file = await writeRequest(controller.directory, request);
     let observed: NativeInvocation;
-    try { observed = await nativeProcess(controller.helper, [file], options, 'cancel ' + nonce); }
-    finally { await runRecoveryWithController(canonicalState, { ...options, signal: undefined }); }
+    let launchRefused = false;
+    try {
+      observed = await nativeProcess(controller.helper, [file], controller.launch, options, 'test dispatch', 'cancel ' + nonce);
+    } catch (error) {
+      launchRefused = error instanceof NativeLaunchFailure;
+      throw error;
+    } finally {
+      // Writing the request alone cannot create a native lease. An uncertain launch still requires recovery.
+      if (!launchRefused) await runRecoveryWithController(canonicalState, { ...options, signal: undefined }, { phase: 'post-execution recovery' });
+    }
     const result = parseWindowsExecutionResult(observed, {
       expectedNonce: nonce,
       roots: { copy: cwd, runtime, scratch },

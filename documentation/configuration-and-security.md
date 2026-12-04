@@ -106,6 +106,8 @@ Registry checks are not proof of all sandbox boundaries, the CLI's project choic
 
 For each Windows `black_gravity_test`, the MCP caller can choose `sandbox: { readPaths, writePaths, network, childProcesses, maxOutputChars }` within the ceiling. The bridge rejects paths outside approved roots and paths that overlap the original project, credentials, bridge storage, controlled temporary files, links, aliases or other protected paths. Test evidence records the selection and policy hash. The legacy `agy` executor retains its existing behavior and rejects an explicit selection.
 
+If the selected Windows LPAC backend is unavailable, `black_gravity_test` fails the affected attempt before starting the project command and preserves the backend selection. See [Windows LPAC diagnostics](windows-runtime.md#windows-lpac-backend-unavailable).
+
 To change the ceiling, read the policy and call `black_gravity_set_sandbox_policy` with its current hash and the proposal. `auto` applies validated proposals without a form. `ask` requires an interactive MCP form and checks the previous hash. Comparing the hash prevents overwriting a policy changed during evaluation. The caller selects verified, narrow grants per test within the policy. Delegated agents have no authority to choose, authorize or modify grants. Changes apply to new and queued tests. Active grants remain in force, and the bridge has no fallback to host execution.
 
 Use specific verified directories, such as `"<approved-read-root>"` and `"<approved-write-root>"`, instead of entire disks or paths assumed to exist on another computer. In `ask`, confirm the ceiling in the form. In `auto`, submit the validated proposal. Select narrow subsets for the test.

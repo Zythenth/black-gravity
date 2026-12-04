@@ -409,11 +409,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants10) {
+      optimizeNames(names, constants11) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants10);
+          this.rhs = optimizeExpr(this.rhs, names, constants11);
         return this;
       }
       get names() {
@@ -430,10 +430,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants10) {
+      optimizeNames(names, constants11) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants10);
+        this.rhs = optimizeExpr(this.rhs, names, constants11);
         return this;
       }
       get names() {
@@ -494,8 +494,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants10) {
-        this.code = optimizeExpr(this.code, names, constants10);
+      optimizeNames(names, constants11) {
+        this.code = optimizeExpr(this.code, names, constants11);
         return this;
       }
       get names() {
@@ -524,12 +524,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants10) {
+      optimizeNames(names, constants11) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants10))
+          if (n.optimizeNames(names, constants11))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i, 1);
@@ -582,12 +582,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants10) {
+      optimizeNames(names, constants11) {
         var _a3;
-        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants10);
-        if (!(super.optimizeNames(names, constants10) || this.else))
+        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants11);
+        if (!(super.optimizeNames(names, constants11) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants10);
+        this.condition = optimizeExpr(this.condition, names, constants11);
         return this;
       }
       get names() {
@@ -610,10 +610,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants10) {
-        if (!super.optimizeNames(names, constants10))
+      optimizeNames(names, constants11) {
+        if (!super.optimizeNames(names, constants11))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants10);
+        this.iteration = optimizeExpr(this.iteration, names, constants11);
         return this;
       }
       get names() {
@@ -649,10 +649,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants10) {
-        if (!super.optimizeNames(names, constants10))
+      optimizeNames(names, constants11) {
+        if (!super.optimizeNames(names, constants11))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants10);
+        this.iterable = optimizeExpr(this.iterable, names, constants11);
         return this;
       }
       get names() {
@@ -694,11 +694,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants10) {
+      optimizeNames(names, constants11) {
         var _a3, _b;
-        super.optimizeNames(names, constants10);
-        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants10);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants10);
+        super.optimizeNames(names, constants11);
+        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants11);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants11);
         return this;
       }
       get names() {
@@ -999,7 +999,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants10) {
+    function optimizeExpr(expr, names, constants11) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -1014,14 +1014,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants10[n.str];
+        const c = constants11[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants10[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants11[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -34783,9 +34783,9 @@ async function hookMain(displayablePath) {
     const hints = manifest.projectPaths?.hints;
     if (!Array.isArray(hints) || !hints.length)
       return examples;
-    const { constants: constants10 } = await import("node:fs");
+    const { constants: constants11 } = await import("node:fs");
     const canPinDirectories = process.platform === "linux";
-    const directoryFlags = constants10.O_RDONLY | constants10.O_DIRECTORY | constants10.O_NOFOLLOW;
+    const directoryFlags = constants11.O_RDONLY | constants11.O_DIRECTORY | constants11.O_NOFOLLOW;
     const descriptorPath = (handle) => `/proc/self/fd/${handle.fd}`;
     const root = canPinDirectories ? await fsp3.open("..", directoryFlags).catch(() => void 0) : void 0;
     try {
@@ -42783,19 +42783,19 @@ var AgyExecutionAdapter = class {
 };
 
 // dist/src/opencode-registration.js
-import { accessSync as accessSync4, constants as constants9, statSync as statSync5 } from "node:fs";
+import { accessSync as accessSync4, constants as constants10, statSync as statSync5 } from "node:fs";
 import path28 from "node:path";
 
 // dist/src/opencode-execution-adapter.js
-import { execFile as execFile4, spawn as spawn8 } from "node:child_process";
-import { accessSync as accessSync3, constants as constants8, lstatSync as lstatSync8, mkdirSync as mkdirSync7, mkdtempSync, readFileSync as readFileSync7, readlinkSync as readlinkSync2, realpathSync as realpathSync10, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync8 } from "node:fs";
+import { execFile as execFile5, spawn as spawn8 } from "node:child_process";
+import { accessSync as accessSync3, constants as constants9, lstatSync as lstatSync8, mkdirSync as mkdirSync7, mkdtempSync, readFileSync as readFileSync7, readlinkSync as readlinkSync2, realpathSync as realpathSync10, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync8 } from "node:fs";
 import os10 from "node:os";
 import path27 from "node:path";
 import { isDeepStrictEqual, promisify as promisify4 } from "node:util";
 
 // dist/src/linux-executor.js
-import { accessSync, constants as constants6, realpathSync as realpathSync7, statSync as statSync3 } from "node:fs";
-import { access as access3, chmod as chmod3, lstat as lstat15, mkdtemp as mkdtemp4, readdir as readdir12, readlink, realpath as realpath10, rm as rm9 } from "node:fs/promises";
+import { accessSync, constants as constants7, realpathSync as realpathSync7, statSync as statSync3 } from "node:fs";
+import { access as access3, chmod as chmod3, lstat as lstat16, mkdtemp as mkdtemp4, readdir as readdir12, readlink, realpath as realpath11, rm as rm9 } from "node:fs/promises";
 import { spawn as spawn7, spawnSync as spawnSync2 } from "node:child_process";
 import { randomUUID as randomUUID14 } from "node:crypto";
 import os9 from "node:os";
@@ -42803,7 +42803,7 @@ import path25 from "node:path";
 
 // dist/src/windows-executor.js
 import { spawn as spawn6 } from "node:child_process";
-import { lstat as lstat14, mkdir as mkdir10, mkdtemp as mkdtemp3, open as open8, readdir as readdir11, realpath as realpath9, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
+import { lstat as lstat15, mkdir as mkdir10, mkdtemp as mkdtemp3, open as open9, readdir as readdir11, realpath as realpath10, rm as rm8, writeFile as writeFile8 } from "node:fs/promises";
 import { constants as fsConstants2 } from "node:fs";
 import { randomUUID as randomUUID13 } from "node:crypto";
 import path24 from "node:path";
@@ -48612,6 +48612,222 @@ async function stageWindowsCommand(command2, runtimeDirectory, limits, selection
   return result;
 }
 
+// dist/src/windows-test-availability.js
+import { execFile as execFile3 } from "node:child_process";
+import { createHash as createHash20 } from "node:crypto";
+import { addAbortListener } from "node:events";
+import { constants as constants6 } from "node:fs";
+import { lstat as lstat14, open as open8, realpath as realpath9 } from "node:fs/promises";
+import { win32 } from "node:path";
+import timers from "node:timers/promises";
+var systemRootAnchor = String.raw`\\?\GLOBALROOT\SystemRoot`;
+var channel = "Microsoft-Windows-CodeIntegrity/Operational";
+var query = "*[System[Provider[@Name='Microsoft-Windows-CodeIntegrity'] and EventID=3077 and TimeCreated[timediff(@SystemTime) <= 5000]]]";
+var recordLimit = 16;
+var outputLimit = 256 * 1024;
+var controllerImageLimit = 4 * 1024 * 1024;
+var eventCreationGraceMs = 250;
+var observationMs = 3e3;
+var retryIntervalMs = 250;
+var queryTimeoutMs = 1e3;
+var sacPolicy = "{0283ac0f-fff1-49ae-ada1-8a933130cad6}";
+function decodePath(value) {
+  const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  if (/&(?!amp;|lt;|gt;|quot;|apos;)/.test(value))
+    return "";
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => entities[name]);
+}
+function validPathTail(value) {
+  return value.length <= 32764 && value.split("\\").every((part) => part.length > 0 && !/[:/<>|"?*\x00-\x1f]|[. ]$/.test(part));
+}
+function localPath(value) {
+  const dos = value.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
+  if (!/^[a-z]:\\/i.test(dos) || !validPathTail(dos.slice(3)))
+    return;
+  return dos[0].toUpperCase() + dos.slice(1);
+}
+function eventPath(encoded) {
+  const value = decodePath(encoded);
+  const ntTail = /^\\Device\\HarddiskVolume[1-9]\d{0,8}\\(.+)$/i.exec(value)?.[1];
+  return ntTail && validPathTail(ntTail) ? "\\" + ntTail : localPath(value);
+}
+async function controllerFlatHash(executable, signal) {
+  signal.throwIfAborted();
+  const before = await lstat14(executable, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > controllerImageLimit)
+    return;
+  const sameImage = (stat4) => stat4.isFile() && stat4.nlink === 1n && stat4.dev === before.dev && stat4.ino === before.ino && stat4.size === before.size && stat4.mtimeNs === before.mtimeNs && stat4.ctimeNs === before.ctimeNs;
+  signal.throwIfAborted();
+  const handle = await open8(executable, constants6.O_RDONLY | (constants6.O_NOFOLLOW ?? 0));
+  try {
+    if (!sameImage(await handle.stat({ bigint: true })))
+      return;
+    signal.throwIfAborted();
+    const bytes = Buffer.alloc(Number(before.size));
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== bytes.length || !sameImage(await handle.stat({ bigint: true })))
+      return;
+    signal.throwIfAborted();
+    return createHash20("sha256").update(bytes).digest("hex");
+  } finally {
+    await handle.close();
+  }
+}
+async function windowsInstallationRoot() {
+  const resolved = await realpath9(systemRootAnchor).catch(() => void 0);
+  const root = resolved && localPath(resolved);
+  return root && !root.includes(";") ? root : void 0;
+}
+async function correlateBlock(xml, executable, start, end, signal) {
+  const controller = win32.basename(win32.dirname(executable));
+  if (!/^black-gravity-controller-[a-z0-9]+$/i.test(controller) || win32.basename(executable) !== "runner.exe")
+    return;
+  const imageSuffix = "\\" + controller + "\\runner.exe";
+  const text = xml.trim();
+  if (!text)
+    return null;
+  const document = text.replace(/^<\?xml version=(['"])1\.0\1(?: encoding=(['"])[Uu][Tt][Ff]-(?:8|16(?:[Ll][Ee])?)\2)?\?>\s*/, "");
+  if (/^<Events\s*\/>$/.test(document))
+    return null;
+  const envelope = /^<Events>([\s\S]*)<\/Events>$/.exec(document);
+  if (!envelope)
+    return;
+  const body = envelope[1].trim();
+  if (!body)
+    return null;
+  const records = body.split(/(?<=<\/Event>)\s*(?=<Event )/);
+  if (records.length >= recordLimit)
+    return;
+  const callerImage = await realpath9(process.execPath).catch(() => void 0);
+  const caller = callerImage && localPath(callerImage);
+  if (!caller || signal.aborted)
+    return;
+  let policy;
+  for (const record2 of records) {
+    const event = /^<Event xmlns=(['"])http:\/\/schemas\.microsoft\.com\/win\/2004\/08\/events\/event\1>\s*<System>([\s\S]*?)<\/System>\s*<EventData>([\s\S]*?)<\/EventData>\s*<\/Event>$/.exec(record2);
+    if (!event)
+      return;
+    const system = event[2];
+    const element = /<([A-Za-z][A-Za-z0-9]*)(?: [A-Za-z][A-Za-z0-9]*=(?:'[^'<]*'|"[^"<]*"))*\s*(?:\/>|>[^<]*<\/\1>)/g;
+    const tags = /* @__PURE__ */ new Map();
+    if (system.replace(element, "").trim())
+      return;
+    for (const [tag, name] of system.matchAll(element)) {
+      if (tags.has(name))
+        return;
+      tags.set(name, tag);
+    }
+    if (!/^<Provider Name=(['"])Microsoft-Windows-CodeIntegrity\1(?: Guid=(['"])\{4ee76bd8-3cf4-44a0-a0ac-3937643e37a3\}\2)?\s*\/>$/i.test(tags.get("Provider") ?? "") || tags.get("Channel") !== `<Channel>${channel}</Channel>` || tags.get("EventID") !== "<EventID>3077</EventID>")
+      continue;
+    const time3 = /^<TimeCreated SystemTime=(['"])([^'"]+)\1\s*\/>$/.exec(tags.get("TimeCreated") ?? "")?.[2];
+    if (!time3 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(time3))
+      return;
+    const timestamp2 = Date.parse(time3);
+    if (!Number.isFinite(timestamp2) || new Date(timestamp2).toISOString().slice(0, 19) !== time3.slice(0, 19))
+      return;
+    const data = event[3];
+    const field = /<Data Name=(['"])([^<>'"]{1,80})\1(?:>([^<]*)<\/Data>|\s*\/>)/g;
+    const fields2 = /* @__PURE__ */ new Map();
+    if (data.replace(field, "").trim())
+      return;
+    for (const [, , name, value] of data.matchAll(field)) {
+      if (fields2.has(name))
+        return;
+      fields2.set(name, value ?? "");
+    }
+    const reportedImage = eventPath(fields2.get("File Name") ?? "");
+    const reportedCaller = eventPath(fields2.get("Process Name") ?? "");
+    if (!reportedImage || !reportedCaller)
+      return;
+    if (timestamp2 < start || timestamp2 > end || !reportedImage.endsWith(imageSuffix))
+      continue;
+    if (reportedCaller !== caller && reportedCaller !== caller.slice(2))
+      continue;
+    const guid3 = fields2.get("PolicyGUID")?.toLowerCase();
+    if (policy || !guid3 || !/^\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$/.test(guid3))
+      return;
+    const flatHash = fields2.get("SHA256 Flat Hash");
+    if (flatHash !== void 0 && (!/^[0-9a-f]{64}$/i.test(flatHash) || flatHash.toLowerCase() !== await controllerFlatHash(executable, signal)))
+      return;
+    policy = guid3;
+  }
+  if (policy === sacPolicy)
+    return "Smart App Control enforced a block";
+  if (policy)
+    return "Windows App Control enforced a block";
+  return null;
+}
+function queryControllerBlock(executable, start, end, launch, signal) {
+  const output2 = new Promise((resolve2, reject) => {
+    execFile3(win32.join(launch.cwd, "wevtutil.exe"), [
+      "qe",
+      channel,
+      "/q:" + query,
+      "/rd:true",
+      "/c:" + recordLimit,
+      "/f:xml",
+      "/e:Events",
+      "/uni:true"
+    ], {
+      ...launch,
+      windowsHide: true,
+      shell: false,
+      encoding: "buffer",
+      maxBuffer: outputLimit,
+      signal
+    }, (error62, bytes) => error62 ? reject(error62) : resolve2({ bytes, observedAt: Date.now() }));
+  });
+  return new Promise((resolve2) => {
+    const finish = (result) => {
+      abort[Symbol.dispose]();
+      resolve2(signal.aborted ? void 0 : result);
+    };
+    const abort = addAbortListener(signal, () => finish(void 0));
+    void output2.then(({ bytes, observedAt }) => {
+      if (signal.aborted || !Buffer.isBuffer(bytes) || bytes.length > outputLimit)
+        return;
+      const latestCreation = Math.min(end + eventCreationGraceMs, observedAt);
+      return correlateBlock(new TextDecoder("utf-16le", { fatal: true }).decode(bytes), executable, start, latestCreation, signal);
+    }).then(finish, () => finish(void 0));
+  });
+}
+async function windowsControllerBlock(executable, start, end, launch, cancellation) {
+  const deadline = end + observationMs;
+  const budget = deadline - Date.now();
+  if (end < start || end - start > 2e3 || budget <= 0 || cancellation?.aborted)
+    return;
+  const overall = new AbortController();
+  const deadlineTimer = setTimeout(() => overall.abort(), Math.min(budget, observationMs));
+  const signal = cancellation ? AbortSignal.any([cancellation, overall.signal]) : overall.signal;
+  try {
+    while (!signal.aborted) {
+      const queriedAt = Date.now();
+      const remaining = deadline - queriedAt;
+      if (remaining <= 0)
+        return;
+      const query2 = new AbortController();
+      const queryTimer = setTimeout(() => query2.abort(), Math.min(queryTimeoutMs, remaining));
+      let result;
+      try {
+        result = await queryControllerBlock(executable, start, end, launch, AbortSignal.any([signal, query2.signal]));
+      } finally {
+        clearTimeout(queryTimer);
+      }
+      const now = Date.now();
+      if (signal.aborted || now >= deadline)
+        return;
+      if (result !== null)
+        return result;
+      const delay4 = Math.min(queriedAt + retryIntervalMs, deadline) - now;
+      if (delay4 > 0)
+        await timers.setTimeout(delay4, void 0, { signal });
+    }
+  } catch {
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
+}
+
 // dist/src/windows-executor.js
 var pathMappingSchema = external_exports.object({ kind: external_exports.enum(["copy", "runtime", "scratch"]), aliasRoot: external_exports.string().regex(/^[A-Z]:\\$/), physicalRoot: external_exports.string().min(3).max(32767) }).strict();
 var executionSchema = external_exports.object({
@@ -48683,13 +48899,13 @@ function overlaps(left, right) {
   return contains(left, right) || contains(right, left);
 }
 async function ownedDirectory(directory, temp, prefix, stateDirectory) {
-  const stat4 = await lstat14(directory);
+  const stat4 = await lstat15(directory);
   if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
     throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage was replaced or linked");
   }
-  const canonical = await realpath9(directory);
+  const canonical = await realpath10(directory);
   if (stateDirectory) {
-    const canonicalState = await realpath9(stateDirectory).catch(() => void 0);
+    const canonicalState = await realpath10(stateDirectory).catch(() => void 0);
     if (canonicalState && isOwnedWorkspacePath(canonical, "copy", [canonicalState])) {
       await assertNoLinkAncestryAsync(directory, canonicalState);
       const meta3 = readWorkspaceMetadata(path24.join(path24.dirname(canonical), WORKSPACE_META_FILE_NAME));
@@ -48704,10 +48920,35 @@ async function ownedDirectory(directory, temp, prefix, stateDirectory) {
   }
   return canonical;
 }
-async function nativeProcess(executable, args, options, input2) {
+var NativeLaunchFailure = class extends BridgeError {
+};
+function isSpawnError(error62, executable) {
+  const syscall = error62?.syscall;
+  return syscall === "spawn" || syscall === "spawn " + executable;
+}
+async function nativeLaunchFailure(phase, executable, start, end, launch, signal) {
+  if (phase === "controller build") {
+    return new NativeLaunchFailure("WINDOWS_EXECUTOR_UNAVAILABLE", "windows-lpac: controller build could not launch the .NET Framework compiler");
+  }
+  if (phase === "post-execution recovery" || phase === "workspace initialization recovery" || phase === "workspace lease commit") {
+    return new NativeLaunchFailure("WINDOWS_EXECUTION_RECOVERY_FAILED", `windows-lpac: ${phase} could not launch the native controller`);
+  }
+  const block = await windowsControllerBlock(executable, start, end, launch, signal);
+  return new NativeLaunchFailure("WINDOWS_EXECUTOR_UNAVAILABLE", `windows-lpac: ${phase} could not launch the native controller (runner.exe)${block ? ": " + block : ""}`);
+}
+async function nativeProcess(executable, args, launch, options, phase, input2) {
   options.signal?.throwIfAborted();
-  const child = spawn6(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
-  options.onProcess?.(child);
+  const launchStarted = Date.now();
+  let child;
+  try {
+    child = spawn6(executable, args, { ...launch, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (error62) {
+    if (!isSpawnError(error62, executable))
+      throw error62;
+    throw await nativeLaunchFailure(phase, executable, launchStarted, Date.now(), launch, options.signal);
+  }
+  if (child.pid !== void 0)
+    options.onProcess?.(child);
   let stdout = "", stderr = "", oversized = false, stopping2 = false;
   const controllerOutputLimit = Math.max(1e5, Math.min(4e5, (options.sandbox?.maxOutputChars ?? 4e3) * 6 + 12e3));
   let hardStop;
@@ -48716,7 +48957,7 @@ async function nativeProcess(executable, args, options, input2) {
       return;
     stopping2 = true;
     if (input2)
-      child.stdin.write(input2 + "\n", () => {
+      child.stdin?.write(input2 + "\n", () => {
       });
     else
       child.kill();
@@ -48725,55 +48966,80 @@ async function nativeProcess(executable, args, options, input2) {
   };
   options.signal?.addEventListener("abort", stop, { once: true });
   const timer = setTimeout(stop, (options.timeoutSeconds + 10) * 1e3);
-  child.stdout.on("data", (chunk) => {
+  child.stdout?.on("data", (chunk) => {
+    if (oversized)
+      return;
     stdout += String(chunk);
     if (stdout.length > controllerOutputLimit) {
       oversized = true;
       stop();
     }
   });
-  child.stderr.on("data", (chunk) => {
+  child.stderr?.on("data", (chunk) => {
     stderr = (stderr + String(chunk)).slice(-4e3);
   });
-  child.stdin.on("error", () => {
+  child.stdin?.on("error", () => {
   });
   if (!input2)
-    child.stdin.end();
+    child.stdin?.end();
+  let spawnFailedAt;
+  let spawned = false;
+  child.once("spawn", () => {
+    spawned = true;
+  });
   try {
     const code = await new Promise((resolve2, reject) => {
-      child.once("error", reject);
+      child.once("error", (error62) => {
+        if (!spawned && child.pid === void 0 && isSpawnError(error62, executable))
+          spawnFailedAt = Date.now();
+        reject(error62);
+      });
       child.once("close", resolve2);
+    }).finally(() => {
+      clearTimeout(timer);
+      if (hardStop)
+        clearTimeout(hardStop);
+      options.signal?.removeEventListener("abort", stop);
     });
     if (oversized)
-      throw new BridgeError("WINDOWS_EXECUTOR_FAILED", "Native controller output exceeded its limit");
+      throw new BridgeError("WINDOWS_EXECUTOR_FAILED", `windows-lpac: ${phase} output exceeded its limit`);
     return { code, stdout, stderr };
-  } finally {
-    clearTimeout(timer);
-    if (hardStop)
-      clearTimeout(hardStop);
-    options.signal?.removeEventListener("abort", stop);
+  } catch (error62) {
+    if (spawnFailedAt === void 0)
+      throw error62;
+    throw await nativeLaunchFailure(phase, executable, launchStarted, spawnFailedAt, launch, options.signal);
   }
 }
 async function compileController(temp, options) {
-  const compiler = path24.join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
-  if (!(await lstat14(compiler).catch(() => void 0))?.isFile())
-    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "The existing Windows .NET Framework compiler is unavailable");
-  const directory = await realpath9(await mkdtemp3(path24.join(temp, "black-gravity-controller-")));
-  const stat4 = await lstat14(directory, { bigint: true });
+  const systemRoot = await windowsInstallationRoot();
+  if (!systemRoot) {
+    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "windows-lpac: controller build could not resolve the Windows installation directory");
+  }
+  const system32 = path24.win32.join(systemRoot, "System32");
+  const launch = {
+    cwd: system32,
+    env: { SystemRoot: systemRoot, WINDIR: systemRoot, PATH: system32, TEMP: temp, TMP: temp }
+  };
+  const compiler = path24.win32.join(systemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  if (!(await lstat15(compiler).catch(() => void 0))?.isFile()) {
+    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "windows-lpac: controller build could not find the .NET Framework compiler");
+  }
+  const directory = await realpath10(await mkdtemp3(path24.join(temp, "black-gravity-controller-")));
+  const stat4 = await lstat15(directory, { bigint: true });
   const source = path24.join(directory, "runner.cs"), helper = path24.join(directory, "runner.exe");
   try {
     await writeFile8(source, windowsHelperSource, { flag: "wx" });
-    const built = await nativeProcess(compiler, ["/nologo", "/target:exe", "/platform:x64", "/r:System.Web.Extensions.dll", "/nowarn:0649", "/out:" + helper, source], options);
+    const built = await nativeProcess(compiler, ["/nologo", "/target:exe", "/platform:x64", "/r:System.Web.Extensions.dll", "/nowarn:0649", "/out:" + helper, source], launch, options, "controller build");
+    if (built.code === null)
+      throw new BridgeError("WINDOWS_EXECUTION_UNVERIFIED", "windows-lpac: the .NET Framework compiler did not report completion");
     if (built.code !== 0)
-      throw new BridgeError("WINDOWS_EXECUTOR_BUILD_FAILED", (built.stdout + built.stderr).slice(-4e3));
-    return { directory, helper, stat: stat4 };
+      throw new BridgeError("WINDOWS_EXECUTOR_BUILD_FAILED", "windows-lpac: the .NET Framework compiler failed to build the native controller");
+    return { directory, helper, stat: stat4, systemRoot, launch };
   } catch (error62) {
     try {
       await removeOwned([[directory, "black-gravity-controller-", stat4]], temp);
-    } catch (cleanupError) {
-      const original = error62 instanceof Error ? error62.message : String(error62);
-      const cleanup = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-      throw new BridgeError("UNSAFE_RUNTIME_PATH", redactExecutionDiagnostic("Controller build: " + original + "; cleanup: " + cleanup));
+    } catch {
+      throw new BridgeError("UNSAFE_RUNTIME_PATH", "windows-lpac: controller build failed and controller directory cleanup could not be verified");
     }
     throw error62;
   }
@@ -48798,17 +49064,17 @@ async function removeOwned(directories, temp) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage prefix mismatch");
       }
       const parent = path24.dirname(directory);
-      const parentStat = await lstat14(parent, { bigint: true });
+      const parentStat = await lstat15(parent, { bigint: true });
       if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage parent is invalid or linked");
       }
-      const canonicalParent = await realpath9(parent);
+      const canonicalParent = await realpath10(parent);
       if (canonicalParent !== temp) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage parent is not the trusted temporary directory");
       }
       let stat4;
       try {
-        stat4 = await lstat14(directory, { bigint: true });
+        stat4 = await lstat15(directory, { bigint: true });
       } catch (error62) {
         const err = error62;
         if (err && err.code === "ENOENT" && err.syscall === "lstat" && typeof err.path === "string" && path24.resolve(err.path).toLocaleLowerCase("en-US") === path24.resolve(directory).toLocaleLowerCase("en-US")) {
@@ -48819,7 +49085,7 @@ async function removeOwned(directories, temp) {
       if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage was replaced or linked");
       }
-      const canonical = await realpath9(directory);
+      const canonical = await realpath10(directory);
       if (path24.dirname(canonical) !== temp || !path24.basename(canonical).startsWith(prefix)) {
         throw new BridgeError("UNSAFE_RUNTIME_PATH", "Windows executor temporary storage was replaced or linked");
       }
@@ -48840,7 +49106,7 @@ async function removeOwned(directories, temp) {
 async function grantPaths(selection, protectedPaths2, maxFiles) {
   const protectedCanonical = await Promise.all(protectedPaths2.map(async (value) => {
     try {
-      return await realpath9(value);
+      return await realpath10(value);
     } catch {
       return path24.resolve(value);
     }
@@ -48850,14 +49116,14 @@ async function grantPaths(selection, protectedPaths2, maxFiles) {
     if (!path24.isAbsolute(value) || /^(?:\\\\|\/\/)/.test(value) || value.replace(/^[A-Za-z]:[\\/]/, "").includes(":") || value.includes("\0")) {
       throw new BridgeError("INVALID_SANDBOX_PATH", "Windows permission targets must be local absolute paths");
     }
-    const canonical = await realpath9(value), root = path24.parse(canonical).root;
+    const canonical = await realpath10(value), root = path24.parse(canonical).root;
     if (canonical === root || protectedCanonical.some((blocked) => overlaps(blocked, canonical))) {
       throw new BridgeError("SANDBOX_PATH_PROTECTED", "Windows permission target overlaps a protected path or volume root");
     }
     const relative2 = path24.relative(root, canonical).split(path24.sep).filter(Boolean);
     let current = root, entries2 = 0;
     const walk = async (candidate) => {
-      const stat4 = await lstat14(candidate);
+      const stat4 = await lstat15(candidate);
       if (stat4.isSymbolicLink() || !stat4.isDirectory() && !stat4.isFile() || stat4.isFile() && stat4.nlink > 1) {
         throw new BridgeError("INVALID_SANDBOX_PATH", "Windows permission targets cannot contain links, hard links, or non-regular files");
       }
@@ -48870,7 +49136,7 @@ async function grantPaths(selection, protectedPaths2, maxFiles) {
     };
     for (const part of relative2) {
       current = path24.join(current, part);
-      const stat4 = await lstat14(current);
+      const stat4 = await lstat15(current);
       if (stat4.isSymbolicLink() || !stat4.isDirectory() && current !== canonical)
         throw new BridgeError("INVALID_SANDBOX_PATH", "Windows permission target contains a link or non-directory component");
     }
@@ -48885,25 +49151,46 @@ async function grantPaths(selection, protectedPaths2, maxFiles) {
     await inspect(value, "modify");
   return [...paths2.values()];
 }
-async function runRecoveryWithController(stateDirectory, options, requireIdle = false) {
+async function runRecoveryWithController(stateDirectory, options, { requireIdle = false, knownPending = false, phase = "recovery" } = {}) {
   if (process.platform !== "win32")
     return;
-  const temp = await realpath9(os8.tmpdir()), controller = await compileController(temp, options);
+  const mustRecover = phase !== "recovery" || knownPending || await hasPendingWindowsExecutionLeases(stateDirectory);
   try {
-    const request = await writeRequest(controller.directory, { action: "recover", stateDirectory });
-    const observed = await nativeProcess(controller.helper, [request], options);
-    const result = recoverySchema.parse(JSON.parse(observed.stdout));
-    if (observed.code !== 0 || result.error)
-      throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", result.error || "Windows LPAC recovery did not complete");
-    if (requireIdle && result.active !== 0)
-      throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Active Windows executions prevent a recovery retry");
-  } finally {
-    await removeOwned([[controller.directory, "black-gravity-controller-", controller.stat]], temp);
+    const temp = await realpath10(os8.tmpdir());
+    const controller = await compileController(temp, options);
+    try {
+      const request = await writeRequest(controller.directory, { action: "recover", stateDirectory });
+      const observed = await nativeProcess(controller.helper, [request], controller.launch, options, phase);
+      let result;
+      try {
+        result = recoverySchema.parse(JSON.parse(observed.stdout));
+      } catch {
+        throw new BridgeError("WINDOWS_EXECUTION_UNVERIFIED", `windows-lpac: ${phase} returned an invalid response`);
+      }
+      if (observed.code !== 0 || result.error) {
+        const detail = redactExecutionDiagnostic(result.error);
+        throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", `windows-lpac: ${phase} did not complete successfully${detail ? "; native controller reported: " + detail : ""}`);
+      }
+      if (requireIdle && result.active !== 0)
+        throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Active Windows executions prevent a recovery retry");
+    } finally {
+      await removeOwned([[controller.directory, "black-gravity-controller-", controller.stat]], temp);
+    }
+  } catch (error62) {
+    if (!mustRecover || error62 instanceof BridgeError && error62.code === "WINDOWS_EXECUTION_RECOVERY_FAILED")
+      throw error62;
+    if (error62 instanceof BridgeError && error62.message.startsWith("windows-lpac: ")) {
+      const detail = error62.message.slice("windows-lpac: ".length);
+      const message = detail.startsWith(phase + " ") ? error62.message : `windows-lpac: ${phase}: ${detail}`;
+      throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", message);
+    }
+    const reason = error62 instanceof BridgeError && error62.code === "UNSAFE_RUNTIME_PATH" ? "controller directory cleanup could not be verified" : "could not verify native controller completion";
+    throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", `windows-lpac: ${phase} ${reason}`);
   }
 }
 async function recoveryDirectoryEntries(directory, invalidMessage) {
   try {
-    const info = await lstat14(directory);
+    const info = await lstat15(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) {
       throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", invalidMessage);
     }
@@ -48923,7 +49210,7 @@ async function recoverWindowsExecutions(stateDirectory, options = {}) {
   if (options.ifPending && !await hasPendingWindowsExecutionLeases(effective))
     return;
   await mkdir10(effective, { recursive: true, mode: 448 });
-  await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 }, options.requireIdle);
+  await runRecoveryWithController(effective, { timeoutSeconds: 30, maxRuntimeBytes: 256 * 1024 * 1024 }, { requireIdle: options.requireIdle, knownPending: options.ifPending });
 }
 function redactExecutionDiagnostic(value) {
   if (!value)
@@ -48959,7 +49246,7 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
   if (process.platform !== "win32")
     return;
   const resolvedState = path24.resolve(stateDirectory);
-  const stateStat = await lstat14(resolvedState).catch((error62) => {
+  const stateStat = await lstat15(resolvedState).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -48969,7 +49256,7 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
   if (stateStat.isSymbolicLink() || !stateStat.isDirectory()) {
     throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "State directory is linked or invalid; cannot verify pending MCP config custody");
   }
-  const canonicalState = await realpath9(resolvedState);
+  const canonicalState = await realpath10(resolvedState);
   const custodyRoot = path24.join(canonicalState, "windows-lpac-custody");
   const custodySlots = await recoveryDirectoryEntries(custodyRoot, "Windows LPAC MCP custody directory is linked or invalid; cannot verify pending MCP config custody");
   if (custodySlots.length === 0)
@@ -48978,7 +49265,7 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
     throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC MCP custody remains pending or uncertain after recovery");
   }
   const leaseDir = path24.join(canonicalState, "windows-lpac-leases");
-  const leaseDirStat = await lstat14(leaseDir).catch((error62) => {
+  const leaseDirStat = await lstat15(leaseDir).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -48987,12 +49274,12 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
     throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC lease directory is missing, linked, or invalid while MCP custody slots exist; refusing destructive copy operation");
   }
   const resolvedCopy = path24.resolve(copyDirectory);
-  const canonicalCopy = await realpath9(resolvedCopy).catch(() => resolvedCopy);
+  const canonicalCopy = await realpath10(resolvedCopy).catch(() => resolvedCopy);
   for (const slotName of custodySlots) {
     const slotPath = path24.join(custodyRoot, slotName);
     let slotStat;
     try {
-      slotStat = await lstat14(slotPath, { bigint: true });
+      slotStat = await lstat15(slotPath, { bigint: true });
     } catch (error62) {
       if (error62.code === "ENOENT")
         continue;
@@ -49005,10 +49292,10 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
     const leasePath = path24.join(leaseDir, `${slotNonce}.json`);
     let leaseLstat;
     try {
-      leaseLstat = await lstat14(leasePath, { bigint: true });
+      leaseLstat = await lstat15(leasePath, { bigint: true });
     } catch (error62) {
       if (error62.code === "ENOENT") {
-        const stillPresent = await lstat14(slotPath).then(() => true, (slotError) => slotError.code !== "ENOENT");
+        const stillPresent = await lstat15(slotPath).then(() => true, (slotError) => slotError.code !== "ENOENT");
         if (!stillPresent)
           continue;
         throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Pending Windows LPAC MCP custody slot has no readable lease; refusing destructive copy operation until recovery completes");
@@ -49021,7 +49308,7 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
     let parsed;
     let handle;
     try {
-      handle = await open8(leasePath, fsConstants2.O_RDONLY | (fsConstants2.O_NOFOLLOW ?? 0));
+      handle = await open9(leasePath, fsConstants2.O_RDONLY | (fsConstants2.O_NOFOLLOW ?? 0));
       const handleStat = await handle.stat({ bigint: true });
       if (!handleStat.isFile() || handleStat.isSymbolicLink() || handleStat.nlink !== 1n || handleStat.dev !== leaseLstat.dev || handleStat.ino !== leaseLstat.ino || handleStat.size <= 0n || handleStat.size > 262144n) {
         throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Windows LPAC custody lease changed during custody verification");
@@ -49029,7 +49316,7 @@ async function assertNoPendingMcpCustodyForCopy(stateDirectory, copyDirectory) {
       parsed = JSON.parse(await handle.readFile({ encoding: "utf8" }));
     } catch (error62) {
       if (error62.code === "ENOENT") {
-        const stillPresent = await lstat14(slotPath).then(() => true, (slotError) => slotError.code !== "ENOENT");
+        const stillPresent = await lstat15(slotPath).then(() => true, (slotError) => slotError.code !== "ENOENT");
         if (!stillPresent)
           continue;
         throw new BridgeError("WINDOWS_EXECUTION_RECOVERY_FAILED", "Pending Windows LPAC MCP custody slot has no readable lease; refusing destructive copy operation until recovery completes");
@@ -49067,7 +49354,7 @@ async function resolveManagedMcpCustodyRequest(cwd, canonicalState, binding) {
     throw new BridgeError("EXECUTION_POLICY_VERIFICATION_FAILED", "Managed MCP config custody binding is incomplete or invalid");
   }
   if (binding.executionStateDirectory !== void 0) {
-    const resolvedExecState = await realpath9(binding.executionStateDirectory).catch(() => void 0);
+    const resolvedExecState = await realpath10(binding.executionStateDirectory).catch(() => void 0);
     if (!resolvedExecState || !sameWindowsPath(resolvedExecState, canonicalState)) {
       throw new BridgeError("EXECUTION_POLICY_VERIFICATION_FAILED", "Managed MCP config witness state boundary mismatch");
     }
@@ -49154,7 +49441,7 @@ function parseWindowsExecutionResult(observed, options) {
 }
 async function executeWindowsTest(command2, copyDirectory, options) {
   if (process.platform !== "win32")
-    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "Native Windows execution is only available on Windows");
+    throw new BridgeError("WINDOWS_EXECUTOR_UNAVAILABLE", "windows-lpac: native execution requires Windows");
   validateWindowsCommand(command2);
   const selection = options.sandbox ?? { readPaths: [], writePaths: [], network: false, childProcesses: true, maxOutputChars: 4e3 };
   const mode = options.mode ?? "write", maxFiles = options.maxFiles ?? 1e4;
@@ -49176,9 +49463,9 @@ async function executeWindowsTest(command2, copyDirectory, options) {
   }
   const stateDirectory = path24.resolve(options.stateDirectory ?? defaultStateDirectory());
   await mkdir10(stateDirectory, { recursive: true, mode: 448 });
-  const canonicalState = await realpath9(stateDirectory);
+  const canonicalState = await realpath10(stateDirectory);
   await runRecoveryWithController(canonicalState, options);
-  const temp = await realpath9(os8.tmpdir()), cwd = await ownedDirectory(copyDirectory, temp, path24.basename(copyDirectory).startsWith("agy-mcp-copy-") ? "agy-mcp-copy-" : "black-gravity-copy-", canonicalState);
+  const temp = await realpath10(os8.tmpdir()), cwd = await ownedDirectory(copyDirectory, temp, path24.basename(copyDirectory).startsWith("agy-mcp-copy-") ? "agy-mcp-copy-" : "black-gravity-copy-", canonicalState);
   const mcpCustody = await resolveManagedMcpCustodyRequest(cwd, canonicalState, options.managedMcpConfig);
   const isCanonicalCopy = isOwnedWorkspacePath(cwd, "copy", [canonicalState]);
   const controller = await compileController(temp, options);
@@ -49209,8 +49496,7 @@ async function executeWindowsTest(command2, copyDirectory, options) {
         const recoverFailedInit = async () => {
           await releaseInitHold().catch(() => {
           });
-          await runRecoveryWithController(canonicalState, { ...options, signal: void 0 }).catch(() => {
-          });
+          await runRecoveryWithController(canonicalState, { ...options, signal: void 0 }, { phase: "workspace initialization recovery" });
         };
         try {
           const initRequestFile = await writeRequest(controller.directory, {
@@ -49225,9 +49511,10 @@ async function executeWindowsTest(command2, copyDirectory, options) {
           });
           let initObserved;
           try {
-            initObserved = await nativeProcess(controller.helper, [initRequestFile], options);
+            initObserved = await nativeProcess(controller.helper, [initRequestFile], controller.launch, options, "workspace initialization");
           } catch (error62) {
-            await recoverFailedInit();
+            if (!(error62 instanceof NativeLaunchFailure))
+              await recoverFailedInit();
             throw error62;
           }
           let initParsed;
@@ -49273,7 +49560,7 @@ async function executeWindowsTest(command2, copyDirectory, options) {
             cwd,
             ...mcpCustody ? { mcpCustody } : {}
           });
-          const commitObserved = await nativeProcess(controller.helper, [commitRequestFile], options);
+          const commitObserved = await nativeProcess(controller.helper, [commitRequestFile], controller.launch, options, "workspace lease commit");
           let commitParsed;
           try {
             commitParsed = commitWorkspaceLeaseSchema.parse(JSON.parse(commitObserved.stdout));
@@ -49296,17 +49583,17 @@ async function executeWindowsTest(command2, copyDirectory, options) {
         await verifyFixedWorkspaceLpacPermissions(cwd, canonicalState);
       }
     }
-    runtime2 = await realpath9(await mkdtemp3(path24.join(temp, "black-gravity-runtime-")));
-    runtimeStat = await lstat14(runtime2, { bigint: true });
-    scratch = await realpath9(await mkdtemp3(path24.join(temp, "black-gravity-scratch-")));
-    scratchStat = await lstat14(scratch, { bigint: true });
+    runtime2 = await realpath10(await mkdtemp3(path24.join(temp, "black-gravity-runtime-")));
+    runtimeStat = await lstat15(runtime2, { bigint: true });
+    scratch = await realpath10(await mkdtemp3(path24.join(temp, "black-gravity-scratch-")));
+    scratchStat = await lstat15(scratch, { bigint: true });
     const staged = await stageWindowsCommand(command2, runtime2, { maxBytes: options.maxRuntimeBytes, maxFiles: options.maxRuntimeFiles ?? maxFiles }, runtimeSelection);
     const grants = await grantPaths(selection, [...options.protectedPaths ?? [], canonicalState, ...runtimeSelection.portableNodeCacheDirectory ? [runtimeSelection.portableNodeCacheDirectory] : []], maxFiles);
-    const nonce = randomUUID13(), systemRoot = process.env.SystemRoot || "C:\\Windows";
+    const nonce = randomUUID13(), { systemRoot } = controller;
     const environment = {
       SystemRoot: systemRoot,
       WINDIR: systemRoot,
-      PATH: [...staged.pathEntries, path24.join(systemRoot, "System32")].join(path24.delimiter),
+      PATH: [...staged.pathEntries, controller.launch.cwd].join(path24.delimiter),
       PATHEXT: ".COM;.EXE;.BAT;.CMD",
       TEMP: scratch,
       TMP: scratch,
@@ -49314,7 +49601,7 @@ async function executeWindowsTest(command2, copyDirectory, options) {
       HOME: scratch,
       APPDATA: scratch,
       LOCALAPPDATA: scratch,
-      COMSPEC: staged.comspec ?? path24.join(systemRoot, "System32", "cmd.exe")
+      COMSPEC: staged.comspec ?? path24.win32.join(controller.launch.cwd, "cmd.exe")
     };
     if (staged.gitExecPath) {
       environment.GIT_EXEC_PATH = staged.gitExecPath;
@@ -49344,10 +49631,15 @@ async function executeWindowsTest(command2, copyDirectory, options) {
     };
     const file3 = await writeRequest(controller.directory, request);
     let observed;
+    let launchRefused = false;
     try {
-      observed = await nativeProcess(controller.helper, [file3], options, "cancel " + nonce);
+      observed = await nativeProcess(controller.helper, [file3], controller.launch, options, "test dispatch", "cancel " + nonce);
+    } catch (error62) {
+      launchRefused = error62 instanceof NativeLaunchFailure;
+      throw error62;
     } finally {
-      await runRecoveryWithController(canonicalState, { ...options, signal: void 0 });
+      if (!launchRefused)
+        await runRecoveryWithController(canonicalState, { ...options, signal: void 0 }, { phase: "post-execution recovery" });
     }
     const result = parseWindowsExecutionResult(observed, {
       expectedNonce: nonce,
@@ -49512,7 +49804,7 @@ function isExecutableFile(candidate) {
   try {
     if (!statSync3(candidate).isFile())
       return false;
-    accessSync(candidate, constants6.X_OK);
+    accessSync(candidate, constants7.X_OK);
     return true;
   } catch {
     return false;
@@ -49798,13 +50090,13 @@ function validateLinuxCommand(command2) {
   }
 }
 async function ownedDirectory2(directory, temp, prefix, stateDirectory) {
-  const stat4 = await lstat15(directory);
+  const stat4 = await lstat16(directory);
   if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
     throw new BridgeError("UNSAFE_RUNTIME_PATH", "Linux executor temporary storage was replaced or linked");
   }
-  const canonical = await realpath10(directory);
+  const canonical = await realpath11(directory);
   if (stateDirectory) {
-    const canonicalState = await realpath10(stateDirectory).catch(() => void 0);
+    const canonicalState = await realpath11(stateDirectory).catch(() => void 0);
     if (canonicalState && isOwnedWorkspacePath(canonical, "copy", [canonicalState])) {
       await assertNoLinkAncestryAsync(directory, canonicalState);
       return canonical;
@@ -49821,7 +50113,7 @@ async function restoreScratchDirectoryPermissions(root) {
     const current = stack.pop();
     let stat4;
     try {
-      stat4 = await lstat15(current);
+      stat4 = await lstat16(current);
     } catch {
       continue;
     }
@@ -49853,7 +50145,7 @@ async function removeOwnedScratch(directory, expectedStat, temp, restorePermissi
   }
   let stat4;
   try {
-    stat4 = await lstat15(directory, { bigint: true });
+    stat4 = await lstat16(directory, { bigint: true });
   } catch (error62) {
     if (error62.code === "ENOENT")
       return;
@@ -49862,7 +50154,7 @@ async function removeOwnedScratch(directory, expectedStat, temp, restorePermissi
   if (stat4.isSymbolicLink() || !stat4.isDirectory()) {
     throw new BridgeError("UNSAFE_RUNTIME_PATH", "Linux executor scratch storage was replaced or linked");
   }
-  const canonical = await realpath10(directory);
+  const canonical = await realpath11(directory);
   if (path25.dirname(canonical) !== temp || path25.resolve(canonical) !== path25.resolve(directory)) {
     throw new BridgeError("UNSAFE_RUNTIME_PATH", "Linux executor scratch storage was replaced or linked");
   }
@@ -49896,7 +50188,7 @@ async function findFifoInTrees(roots, maxEntries) {
     const current = stack.pop();
     let stat4;
     try {
-      stat4 = await lstat15(current);
+      stat4 = await lstat16(current);
     } catch (error62) {
       if (error62.code === "ENOENT") {
         continue;
@@ -49917,7 +50209,7 @@ async function findFifoInTrees(roots, maxEntries) {
       continue;
     }
     try {
-      await access3(current, constants6.X_OK);
+      await access3(current, constants7.X_OK);
     } catch (error62) {
       if (error62.code === "ENOENT") {
         continue;
@@ -49961,7 +50253,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
     throw new BridgeError("LINUX_BWRAP_MISSING", "bwrap path must be outside the task copy");
   }
   const effectiveStateDir = options.stateDirectory ? path25.resolve(options.stateDirectory) : defaultStateDirectory();
-  const temp = await realpath10(os9.tmpdir());
+  const temp = await realpath11(os9.tmpdir());
   const cwd = await ownedDirectory2(copyDirectory, temp, path25.basename(copyDirectory).startsWith("agy-mcp-copy-") ? "agy-mcp-copy-" : "black-gravity-copy-", effectiveStateDir);
   const candidateProtected = [
     ...options.protectedPaths ?? [],
@@ -49975,14 +50267,14 @@ async function executeLinuxTest(command2, copyDirectory, options) {
       continue;
     let resolved;
     try {
-      resolved = await realpath10(rawPath);
+      resolved = await realpath11(rawPath);
     } catch {
       resolved = path25.resolve(rawPath);
     }
     canonicalProtected.push(resolved);
     if (resolved === "/" || resolved === "/tmp")
       continue;
-    const info = await lstat15(resolved).catch(() => void 0);
+    const info = await lstat16(resolved).catch(() => void 0);
     if (!info)
       continue;
     if (info.isDirectory())
@@ -49994,7 +50286,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
     if (!path25.isAbsolute(grant) || grant.includes("\0")) {
       throw new BridgeError("INVALID_SANDBOX_PATH", "Linux permission targets must be absolute paths");
     }
-    const canonicalGrant = await realpath10(grant);
+    const canonicalGrant = await realpath11(grant);
     if (canonicalGrant === "/" || canonicalProtected.some((blocked) => overlaps2(blocked, canonicalGrant))) {
       throw new BridgeError("SANDBOX_PATH_PROTECTED", "Linux permission target overlaps a protected path or filesystem root");
     }
@@ -50026,14 +50318,14 @@ async function executeLinuxTest(command2, copyDirectory, options) {
   if (selection.network !== true && !seccompFilter) {
     return preSpawnFailure(`Unix socket filter is not available for architecture ${process.arch}`);
   }
-  const scratch = await realpath10(await mkdtemp4(path25.join(temp, "black-gravity-scratch-")));
-  const scratchStat = await lstat15(scratch, { bigint: true });
+  const scratch = await realpath11(await mkdtemp4(path25.join(temp, "black-gravity-scratch-")));
+  const scratchStat = await lstat16(scratch, { bigint: true });
   const rawRuntimeDir = process.env.XDG_RUNTIME_DIR;
   let hostRuntimeDirectory;
   if (rawRuntimeDir && !rawRuntimeDir.includes("\0") && path25.posix.isAbsolute(rawRuntimeDir)) {
     try {
-      const resolved = await realpath10(rawRuntimeDir);
-      if ((await lstat15(resolved)).isDirectory())
+      const resolved = await realpath11(rawRuntimeDir);
+      if ((await lstat16(resolved)).isDirectory())
         hostRuntimeDirectory = resolved;
     } catch {
     }
@@ -50041,8 +50333,8 @@ async function executeLinuxTest(command2, copyDirectory, options) {
   let resolvConfPath;
   if (selection.network === true) {
     try {
-      const resolved = await realpath10("/etc/resolv.conf");
-      if (resolved !== "/run" && posixContains("/run", resolved) && (await lstat15(resolved)).isFile()) {
+      const resolved = await realpath11("/etc/resolv.conf");
+      if (resolved !== "/run" && posixContains("/run", resolved) && (await lstat16(resolved)).isFile()) {
         resolvConfPath = resolved;
       }
     } catch {
@@ -50051,7 +50343,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
   const systemRootSymlinks = [];
   for (const root of LINUX_SYSTEM_ROOTS) {
     try {
-      if ((await lstat15(root)).isSymbolicLink()) {
+      if ((await lstat16(root)).isSymbolicLink()) {
         const target = await readlink(root);
         if (target && !target.includes("\0")) {
           systemRootSymlinks.push({ path: root, target });
@@ -50065,7 +50357,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
   if (rawHome && !rawHome.includes("\0") && path25.isAbsolute(rawHome)) {
     homeRoots.push(path25.resolve(rawHome));
     try {
-      const realHome = await realpath10(rawHome);
+      const realHome = await realpath11(rawHome);
       if (!homeRoots.includes(realHome))
         homeRoots.push(realHome);
     } catch {
@@ -50097,21 +50389,21 @@ async function executeLinuxTest(command2, copyDirectory, options) {
       continue;
     aliasCandidates.push(entry2);
     try {
-      const resolved = await realpath10(entry2);
-      if ((await lstat15(resolved)).isDirectory())
+      const resolved = await realpath11(entry2);
+      if ((await lstat16(resolved)).isDirectory())
         addToolchainCandidate(resolved);
     } catch {
     }
   }
   aliasCandidates.push(path25.dirname(path25.dirname(process.execPath)));
   try {
-    addToolchainCandidate(path25.dirname(path25.dirname(await realpath10(process.execPath))));
+    addToolchainCandidate(path25.dirname(path25.dirname(await realpath11(process.execPath))));
   } catch {
   }
   if (path25.isAbsolute(command2.executable)) {
     aliasCandidates.push(path25.dirname(command2.executable));
     try {
-      addToolchainCandidate(path25.dirname(await realpath10(command2.executable)));
+      addToolchainCandidate(path25.dirname(await realpath11(command2.executable)));
     } catch {
     }
   }
@@ -50126,8 +50418,8 @@ async function executeLinuxTest(command2, copyDirectory, options) {
       continue;
     seenAliasOriginals.add(original);
     try {
-      const real = await realpath10(original);
-      if (!(await lstat15(real)).isDirectory())
+      const real = await realpath11(original);
+      if (!(await lstat16(real)).isDirectory())
         continue;
       resolvedAliasCandidates.push({ original, real });
     } catch {
@@ -50442,7 +50734,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
 }
 
 // dist/src/opencode-write-sandbox.js
-import { accessSync as accessSync2, chmodSync as chmodSync2, closeSync as closeSync4, constants as constants7, fstatSync as fstatSync4, lstatSync as lstatSync7, mkdirSync as mkdirSync6, openSync as openSync4, readFileSync as readFileSync6, readdirSync as readdirSync5, realpathSync as realpathSync8, rmSync as rmSync6, rmdirSync as rmdirSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync7 } from "node:fs";
+import { accessSync as accessSync2, chmodSync as chmodSync2, closeSync as closeSync4, constants as constants8, fstatSync as fstatSync4, lstatSync as lstatSync7, mkdirSync as mkdirSync6, openSync as openSync4, readFileSync as readFileSync6, readdirSync as readdirSync5, realpathSync as realpathSync8, rmSync as rmSync6, rmdirSync as rmdirSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync7 } from "node:fs";
 import path26 from "node:path";
 var OPENCODE_WRITE_UNCONTAINED = "OPENCODE_WRITE_UNCONTAINED";
 var OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED = "OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED";
@@ -50642,12 +50934,12 @@ function configureWriteSandbox(copy, executable, config2, env, runtimeState, und
     }
     nativeFiles.push({ name, file: file3, stat: stat4 });
   }
-  accessSync2(lower, constants7.R_OK | constants7.X_OK);
+  accessSync2(lower, constants8.R_OK | constants8.X_OK);
   if ((origin.mode & 18n) !== 0n)
     throw nativeModeError();
   for (const { name, file: file3, stat: stat4 } of nativeFiles) {
     try {
-      accessSync2(file3, constants7.R_OK);
+      accessSync2(file3, constants8.R_OK);
     } catch (error62) {
       if (error62.code === "ENOENT")
         continue;
@@ -50847,10 +51139,10 @@ function configureWriteSandbox(copy, executable, config2, env, runtimeState, und
 }
 
 // dist/src/opencode-write-credentials.js
-import { execFile as execFile3 } from "node:child_process";
+import { execFile as execFile4 } from "node:child_process";
 import { realpathSync as realpathSync9 } from "node:fs";
 import { promisify as promisify3 } from "node:util";
-var exec = promisify3(execFile3);
+var exec = promisify3(execFile4);
 var helperPath = `${OPEN_CODE_RUNTIME}/node`;
 var helperStarted = "sqlite-helper\n";
 var comparisonUnavailable = "OpenCode credential comparison could not be verified; a change requiring a new login may have gone undetected.";
@@ -51309,7 +51601,7 @@ var VERSION_PATTERN = /^opencode v?(\S+)\s*$/m;
 var VERIFIED_CLI_VERSION = "2.4.3";
 var CONFIG_CHECK_TIMEOUT = 15e3;
 var OVERLAY_PROBE_TIMEOUT = 5e3;
-var execFileAsync2 = promisify4(execFile4);
+var execFileAsync2 = promisify4(execFile5);
 var EXTENSION_POLICY = {
   policies: [
     { action: "mcp.use", resource: "*", effect: "deny" },
@@ -53068,7 +53360,7 @@ var OpenCodeExecutionAdapter = class {
         return { available: false, reason: "OPENCODE_UNAVAILABLE: OpenCode executable is not a regular file" };
       }
       if (process.platform !== "win32") {
-        accessSync3(real, constants8.X_OK);
+        accessSync3(real, constants9.X_OK);
       }
       return { available: true };
     } catch (error62) {
@@ -53278,7 +53570,7 @@ function findOpenCodeInPath(env, platform) {
       if (!stat4.isFile())
         continue;
       if (platform !== "win32")
-        accessSync4(candidate, constants9.X_OK);
+        accessSync4(candidate, constants10.X_OK);
       return candidate;
     } catch {
     }
@@ -53309,7 +53601,7 @@ function resolveOpenCodeRegistration(config2, env = process.env, platform = proc
 }
 
 // dist/src/workflows.js
-import { createHash as createHash20 } from "node:crypto";
+import { createHash as createHash21 } from "node:crypto";
 var HASH_REGEX = /^[a-f0-9]{64}$/;
 var workflowHookSchema = external_exports.object({
   requireReview: external_exports.boolean().optional(),
@@ -53443,7 +53735,7 @@ function workflowCheckpointSha256(checkpoint) {
   if (!parsed.success) {
     throw new BridgeError("INVALID_WORKFLOW_CHECKPOINT", parsed.error.issues[0]?.message ?? "Invalid workflow checkpoint");
   }
-  return createHash20("sha256").update(Buffer.from(JSON.stringify(parsed.data), "utf8")).digest("hex");
+  return createHash21("sha256").update(Buffer.from(JSON.stringify(parsed.data), "utf8")).digest("hex");
 }
 var workflowInputSchema = external_exports.object({
   nodeKey: nodeKeySchema,
@@ -53518,7 +53810,7 @@ function buildWorkflowContext(inputs) {
   if (bytes > MAX_WORKFLOW_CONTEXT_BYTES) {
     throw new BridgeError("WORKFLOW_CONTEXT_TOO_LARGE", `Workflow context size (${bytes} bytes) exceeds limit of ${MAX_WORKFLOW_CONTEXT_BYTES} bytes`);
   }
-  const sha256 = createHash20("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+  const sha256 = createHash21("sha256").update(Buffer.from(text, "utf8")).digest("hex");
   return { text, sha256, bytes };
 }
 
@@ -53590,10 +53882,10 @@ function requireGroupBudget(status2) {
 }
 
 // dist/src/group-contract.js
-import { createHash as createHash22 } from "node:crypto";
+import { createHash as createHash23 } from "node:crypto";
 
 // dist/src/verification.js
-import { createHash as createHash21 } from "node:crypto";
+import { createHash as createHash22 } from "node:crypto";
 import { createReadStream as createReadStream5 } from "node:fs";
 var criterionSchema = external_exports.object({
   id: external_exports.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
@@ -53637,7 +53929,7 @@ async function verifyCriteria(project, sha256, criteria = [], reviews = []) {
         chunks.push(chunk);
       }
       const buffer = Buffer.concat(chunks);
-      fileHashes[relative2] = createHash21("sha256").update(buffer).digest("hex");
+      fileHashes[relative2] = createHash22("sha256").update(buffer).digest("hex");
       contents.set(relative2, buffer);
       return buffer;
     } catch (error62) {
@@ -53734,7 +54026,7 @@ var groupDefinitionSchema = external_exports.object({
     ctx.addIssue({ code: "custom", message: "Group definition exceeds 4 MiB" });
 });
 function groupDefinitionSha256(definition) {
-  return createHash22("sha256").update(JSON.stringify(groupDefinitionSchema.parse(definition))).digest("hex");
+  return createHash23("sha256").update(JSON.stringify(groupDefinitionSchema.parse(definition))).digest("hex");
 }
 var groupStateSchema = external_exports.enum(["created", "running", "paused", "completed", "failed", "cancelled"]);
 var groupNodeRecordSchema = external_exports.object({
@@ -53759,7 +54051,7 @@ var peerDeliverySchema = external_exports.object({
   error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
 }).strict().superRefine((delivery, ctx) => {
   if (typeof delivery.text === "string") {
-    const expectedSha256 = createHash22("sha256").update(delivery.text, "utf8").digest("hex");
+    const expectedSha256 = createHash23("sha256").update(delivery.text, "utf8").digest("hex");
     if (delivery.sha256 !== expectedSha256) {
       ctx.addIssue({
         code: "custom",
@@ -61862,13 +62154,13 @@ var EMPTY_COMPLETION_RESULT = {
 };
 
 // dist/src/state-store.js
-import { createHash as createHash24, randomUUID as randomUUID15 } from "node:crypto";
+import { createHash as createHash25, randomUUID as randomUUID15 } from "node:crypto";
 import { closeSync as closeSync5, lstatSync as lstatSync9, mkdirSync as mkdirSync8, openSync as openSync5, readFileSync as readFileSync8, readdirSync as readdirSync6, realpathSync as realpathSync11, renameSync as renameSync6, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "node:fs";
 import path30 from "node:path";
 
 // dist/src/sandbox-policy.js
-import { createHash as createHash23 } from "node:crypto";
-import { lstat as lstat16, readdir as readdir13, realpath as realpath11 } from "node:fs/promises";
+import { createHash as createHash24 } from "node:crypto";
+import { lstat as lstat17, readdir as readdir13, realpath as realpath12 } from "node:fs/promises";
 import os11 from "node:os";
 import path29 from "node:path";
 var paths = external_exports.array(external_exports.string().min(1).max(1e3)).max(20);
@@ -61958,7 +62250,7 @@ function requireNormalizedPolicy(value) {
 }
 function sandboxPolicyDigest(policy) {
   const normalized = requireNormalizedPolicy(policy);
-  return createHash23("sha256").update(JSON.stringify({ version: 1, policy: normalized })).digest("hex");
+  return createHash24("sha256").update(JSON.stringify({ version: 1, policy: normalized })).digest("hex");
 }
 function parseSandboxPolicySnapshot(value) {
   const snapshot = external_exports.object({
@@ -61998,7 +62290,7 @@ async function inspectExistingPath(absolute) {
     current = path29.join(current, parts[index]);
     let info;
     try {
-      info = await lstat16(current);
+      info = await lstat17(current);
     } catch (error62) {
       if (error62.code === "ENOENT") {
         throw new BridgeError("INVALID_SANDBOX_PATH", "Sandbox permission targets must already exist");
@@ -62011,11 +62303,11 @@ async function inspectExistingPath(absolute) {
   }
   let canonical;
   try {
-    canonical = await realpath11(absolute);
+    canonical = await realpath12(absolute);
   } catch {
     throw new BridgeError("INVALID_SANDBOX_PATH", "Could not canonicalize a sandbox permission target");
   }
-  const final = await lstat16(canonical).catch(() => void 0);
+  const final = await lstat17(canonical).catch(() => void 0);
   if (!final || final.isSymbolicLink() || !final.isDirectory() && !final.isFile() || final.isFile() && final.nlink > 1) {
     throw new BridgeError("INVALID_SANDBOX_PATH", "Sandbox permission targets must resolve to regular files or directories");
   }
@@ -62034,7 +62326,7 @@ async function inspectDirectoryGrant(directory, limits) {
       const child = path29.join(current, name);
       let info;
       try {
-        info = await lstat16(child);
+        info = await lstat17(child);
       } catch {
         throw new BridgeError("INVALID_SANDBOX_PATH", "Sandbox directory grants cannot change during validation");
       }
@@ -62068,7 +62360,7 @@ async function canonicalProtectedPath(value) {
     const next = path29.join(current, parts[index]);
     let info;
     try {
-      info = await lstat16(next);
+      info = await lstat17(next);
     } catch (error62) {
       if (error62.code === "ENOENT") {
         firstMissing = index;
@@ -62083,7 +62375,7 @@ async function canonicalProtectedPath(value) {
   }
   let canonical;
   try {
-    canonical = await realpath11(current);
+    canonical = await realpath12(current);
   } catch {
     throw new BridgeError("INVALID_SANDBOX_PATH", "Could not canonicalize a protected sandbox path");
   }
@@ -62328,7 +62620,7 @@ function extractCopyHints(raw) {
   return hints;
 }
 function copyLockName(copyDirectory, platform = process.platform) {
-  return "copy-" + createHash24("sha256").update(workspaceCopyLockPath(copyDirectory, platform)).digest("hex");
+  return "copy-" + createHash25("sha256").update(workspaceCopyLockPath(copyDirectory, platform)).digest("hex");
 }
 function processAlive3(pid) {
   try {
@@ -62688,7 +62980,7 @@ var StateStore = class {
         return void 0;
       throw new SnapshotRejection("unreadable", "Invalid persisted task: " + name);
     }
-    const fingerprint = createHash24("sha256").update(text).digest("hex");
+    const fingerprint = createHash25("sha256").update(text).digest("hex");
     let parsed;
     try {
       parsed = JSON.parse(text);
@@ -62857,7 +63149,7 @@ var StateStore = class {
       }
       throw new BridgeError("STATE_BUSY", "Quarantined task snapshot could not be read for discard");
     }
-    const fingerprint = createHash24("sha256").update(text).digest("hex");
+    const fingerprint = createHash25("sha256").update(text).digest("hex");
     if (fingerprint !== expectedFingerprint) {
       throw new BridgeError("STATE_BUSY", "Quarantined task snapshot changed before discard");
     }
@@ -65146,7 +65438,7 @@ var GroupStore = class {
 };
 
 // dist/src/group-manager.js
-import { createHash as createHash25, randomUUID as randomUUID17 } from "node:crypto";
+import { createHash as createHash26, randomUUID as randomUUID17 } from "node:crypto";
 import { setTimeout as delay2 } from "node:timers/promises";
 import path33 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -65189,7 +65481,7 @@ function coordinationCause(error62) {
   return cause;
 }
 function profileHash(value) {
-  return createHash25("sha256").update(JSON.stringify(value)).digest("hex");
+  return createHash26("sha256").update(JSON.stringify(value)).digest("hex");
 }
 function graph(record2) {
   return { nodes: record2.definition.jobs.map(({ key, owner, dependsOn }) => ({ key, owner, dependsOn })) };
@@ -65309,7 +65601,7 @@ var GroupManager = class {
           messageId,
           toNode: input2.toNode,
           text: input2.text,
-          sha256: createHash25("sha256").update(input2.text).digest("hex"),
+          sha256: createHash26("sha256").update(input2.text).digest("hex"),
           transportId: randomUUID17(),
           state: allowed ? "pending" : "failed",
           ...!allowed ? { error: { code: "PEER_ROUTE_DENIED", message: "This directed peer route was not selected" } } : {}
@@ -65609,7 +65901,7 @@ var GroupManager = class {
         taskId: input2.taskId,
         outputSha256: input2.outputSha256,
         ...summary ? { summary: summary.slice(0, 2e3) } : {},
-        reference: { tool: "black_gravity_read_result", taskId: task2.taskId, contentSha256: createHash25("sha256").update(JSON.stringify(task2.result ?? null)).digest("hex") }
+        reference: { tool: "black_gravity_read_result", taskId: task2.taskId, contentSha256: createHash26("sha256").update(JSON.stringify(task2.result ?? null)).digest("hex") }
       };
     } finally {
       registry2?.();
@@ -65857,16 +66149,16 @@ var GroupManager = class {
 };
 
 // dist/src/task-manager.js
-import { createHash as createHash28, randomUUID as randomUUID19 } from "node:crypto";
+import { createHash as createHash29, randomUUID as randomUUID19 } from "node:crypto";
 import { createReadStream as createReadStream6, existsSync as existsSync4, lstatSync as lstatSync13, renameSync as renameSync8, rmSync as rmSync10, writeFileSync as writeFileSync11 } from "node:fs";
-import { lstat as lstat18, readdir as readdir15 } from "node:fs/promises";
+import { lstat as lstat19, readdir as readdir15 } from "node:fs/promises";
 import path35 from "node:path";
 import os12 from "node:os";
 
 // dist/src/workspace-archive.js
-import { createHash as createHash26, randomUUID as randomUUID18 } from "node:crypto";
+import { createHash as createHash27, randomUUID as randomUUID18 } from "node:crypto";
 import { lstatSync as lstatSync12, realpathSync as realpathSync13, renameSync as renameSync7 } from "node:fs";
-import { chmod as chmod4, lstat as lstat17, mkdir as mkdir11, open as open9, readdir as readdir14, readFile as readFile11, realpath as realpath12, rm as rm10, writeFile as writeFile9 } from "node:fs/promises";
+import { chmod as chmod4, lstat as lstat18, mkdir as mkdir11, open as open10, readdir as readdir14, readFile as readFile11, realpath as realpath13, rm as rm10, writeFile as writeFile9 } from "node:fs/promises";
 import path34 from "node:path";
 var ARCHIVE_MANIFEST_FILE_NAME = "manifest.json";
 var ARCHIVE_PATCH_FILE_NAME = "patch.diff";
@@ -65960,18 +66252,18 @@ function hasTaskArchive(stateDirectory, taskId) {
   }
 }
 async function writeImmutableBlob(blobsDir, sha256, bytes) {
-  const actual = createHash26("sha256").update(bytes).digest("hex");
+  const actual = createHash27("sha256").update(bytes).digest("hex");
   if (actual !== sha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Blob hash mismatch while archiving checkpoint");
   }
   const target = path34.join(blobsDir, sha256);
   try {
-    const existing = await lstat17(target);
+    const existing = await lstat18(target);
     if (!existing.isFile() || existing.isSymbolicLink() || existing.size !== bytes.length) {
       throw new BridgeError("CHECKPOINT_INVALID", "Existing archive blob is corrupted or linked");
     }
     const disk = await readFile11(target);
-    if (createHash26("sha256").update(disk).digest("hex") !== sha256) {
+    if (createHash27("sha256").update(disk).digest("hex") !== sha256) {
       throw new BridgeError("CHECKPOINT_INVALID", "Existing archive blob digest mismatch");
     }
     return;
@@ -65989,7 +66281,7 @@ async function writeImmutableBlob(blobsDir, sha256, bytes) {
   }
 }
 function computeManifestDigest(payload) {
-  return createHash26("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+  return createHash27("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
 }
 function managedAuxPathsForArchive(project) {
   const aux = new Set((project.providedSkills ?? []).flatMap((skill) => skill.files.map((file3) => validRelative(file3.path))));
@@ -66007,7 +66299,7 @@ function managedAuxPathsForArchive(project) {
 async function archiveProvidedSkillBlobs(stateDirectory, taskId, copyDirectory, providedSkills) {
   if (!providedSkills?.length)
     return;
-  const canonicalState = await realpath12(stateDirectory);
+  const canonicalState = await realpath13(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   const skillBlobsDir = path34.join(archiveDir, ARCHIVE_SKILLS_DIR_NAME);
   await mkdir11(skillBlobsDir, { recursive: true, mode: 448 });
@@ -66016,7 +66308,7 @@ async function archiveProvidedSkillBlobs(stateDirectory, taskId, copyDirectory, 
     for (const file3 of skill.files) {
       const source = await checkedPath(copyDirectory, validRelative(file3.path), true);
       const bytes = await readFile11(source);
-      if (createHash26("sha256").update(bytes).digest("hex") !== file3.sha256) {
+      if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
         throw new BridgeError("PROVIDED_SKILL_CHANGED", `Provided skill digest mismatch while archiving: ${file3.path}`);
       }
       await writeImmutableBlob(skillBlobsDir, file3.sha256, bytes);
@@ -66028,7 +66320,7 @@ async function archiveTaskCheckpoint(params) {
   const { project, taskId, lineageId, mode } = params;
   const archiveDir = archiveDirectoryFor(params.stateDirectory, taskId);
   if (params.requireFreshArchive) {
-    const existingArchive = await lstat17(archiveDir).catch((error62) => {
+    const existingArchive = await lstat18(archiveDir).catch((error62) => {
       if (error62.code === "ENOENT")
         return void 0;
       throw error62;
@@ -66072,13 +66364,13 @@ async function archiveTaskCheckpoint(params) {
         if (auxPaths.has(rel))
           continue;
         const relValid = validRelative(rel);
-        const stat4 = await lstat17(full);
+        const stat4 = await lstat18(full);
         workingTotalBytes += stat4.size;
         if (workingBlobs.length + 1 > limits.maxCopyFiles || workingTotalBytes > limits.maxCopyBytes) {
           throw new BridgeError("COPY_LIMIT_EXCEEDED", "Workspace exceeds copy limits while archiving");
         }
         const bytes = await readFile11(full);
-        const sha256 = createHash26("sha256").update(bytes).digest("hex");
+        const sha256 = createHash27("sha256").update(bytes).digest("hex");
         workingBlobs.push({ path: relValid, sha256, mode: stat4.mode & 511, bytes });
       } else {
         throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace contains a non-regular file: " + rel);
@@ -66102,7 +66394,7 @@ async function archiveTaskCheckpoint(params) {
   if (project.executionPolicy) {
     const receiptPath = project.executionPolicy.receiptPath;
     await assertNoLinkAncestryAsync(receiptPath);
-    const stat4 = await lstat17(receiptPath, { bigint: true });
+    const stat4 = await lstat18(receiptPath, { bigint: true });
     if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1n || stat4.dev.toString() !== project.executionPolicy.receiptIdentity.dev || stat4.ino.toString() !== project.executionPolicy.receiptIdentity.ino) {
       throw new BridgeError("INVALID_RECEIPT", "Execution policy receipt identity mismatch while archiving");
     }
@@ -66110,7 +66402,7 @@ async function archiveTaskCheckpoint(params) {
     receiptSnapshot = {
       executionId: project.executionPolicy.executionId,
       receiptPath,
-      sha256: createHash26("sha256").update(receiptBytes).digest("hex"),
+      sha256: createHash27("sha256").update(receiptBytes).digest("hex"),
       bytes: receiptBytes.length
     };
   }
@@ -66125,7 +66417,7 @@ async function archiveTaskCheckpoint(params) {
   }
   await archiveProvidedSkillBlobs(params.stateDirectory, taskId, project.copyDirectory, project.providedSkills);
   const patchBytes = Buffer.from(preview.patch, "utf8");
-  if (createHash26("sha256").update(patchBytes).digest("hex") !== preview.sha256) {
+  if (createHash27("sha256").update(patchBytes).digest("hex") !== preview.sha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Preview patch digest mismatch while archiving");
   }
   const patchPath = path34.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
@@ -66199,13 +66491,13 @@ async function archiveTaskCheckpoint(params) {
   return manifest;
 }
 async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
-  const canonicalState = await realpath12(stateDirectory);
+  const canonicalState = await realpath13(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   await assertNoLinkAncestryAsync(archiveDir, canonicalState);
   const manifestPath = path34.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
   let manifestText;
   try {
-    const stat4 = await lstat17(manifestPath);
+    const stat4 = await lstat18(manifestPath);
     if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.size > 5e7) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived checkpoint manifest is unsafe or oversized");
     }
@@ -66238,7 +66530,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
   await assertNoLinkAncestryAsync(patchPath, archiveDir);
   let patchBuf;
   try {
-    const stat4 = await lstat17(patchPath);
+    const stat4 = await lstat18(patchPath);
     if (!stat4.isFile() || stat4.isSymbolicLink()) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived patch is not a regular file");
     }
@@ -66248,7 +66540,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
       throw error62;
     throw new BridgeError("CHECKPOINT_INVALID", "Archived patch file is missing or unreadable");
   }
-  if (createHash26("sha256").update(patchBuf).digest("hex") !== manifest.patchSha256 || manifest.preview.sha256 !== manifest.patchSha256) {
+  if (createHash27("sha256").update(patchBuf).digest("hex") !== manifest.patchSha256 || manifest.preview.sha256 !== manifest.patchSha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Archived patch hash mismatch");
   }
   if (manifest.receipt) {
@@ -66256,7 +66548,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
     await assertNoLinkAncestryAsync(receiptPath, archiveDir);
     let receiptBuf;
     try {
-      const stat4 = await lstat17(receiptPath);
+      const stat4 = await lstat18(receiptPath);
       if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.size !== manifest.receipt.bytes) {
         throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt file identity or size mismatch");
       }
@@ -66266,7 +66558,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
         throw error62;
       throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt file is missing or unreadable");
     }
-    if (createHash26("sha256").update(receiptBuf).digest("hex") !== manifest.receipt.sha256) {
+    if (createHash27("sha256").update(receiptBuf).digest("hex") !== manifest.receipt.sha256) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt hash mismatch");
     }
   }
@@ -66281,7 +66573,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
       await assertNoLinkAncestryAsync(blobPath, archiveDir);
       let stat4;
       try {
-        stat4 = await lstat17(blobPath);
+        stat4 = await lstat18(blobPath);
       } catch {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob is missing for ${entry2.path}`);
       }
@@ -66289,7 +66581,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob size/type mismatch for ${entry2.path}`);
       }
       const bytes = await readFile11(blobPath);
-      if (createHash26("sha256").update(bytes).digest("hex") !== entry2.sha256) {
+      if (createHash27("sha256").update(bytes).digest("hex") !== entry2.sha256) {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob hash mismatch for ${entry2.path}`);
       }
     }
@@ -66305,7 +66597,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
           await assertNoLinkAncestryAsync(skillPath, archiveDir);
           let stat4;
           try {
-            stat4 = await lstat17(skillPath);
+            stat4 = await lstat18(skillPath);
           } catch {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob is missing for ${file3.path}`);
           }
@@ -66313,7 +66605,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob size/type mismatch for ${file3.path}`);
           }
           const bytes = await readFile11(skillPath);
-          if (createHash26("sha256").update(bytes).digest("hex") !== file3.sha256) {
+          if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob hash mismatch for ${file3.path}`);
           }
         }
@@ -66329,7 +66621,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
 async function removeTaskArchive(stateDirectory, taskId) {
   if (!UUID_RE.test(taskId))
     return;
-  const canonicalState = await realpath12(stateDirectory);
+  const canonicalState = await realpath13(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   await assertNoLinkAncestryAsync(archiveDir, canonicalState);
   await rm10(archiveDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -66382,14 +66674,14 @@ async function readArtifactFromArchive(archive, reference, expectedSha256, offse
   }
   const blobPath = path34.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, archived.sha256);
   await assertNoLinkAncestryAsync(blobPath, archive.archiveDirectory);
-  const handle = await open9(blobPath, "r");
+  const handle = await open10(blobPath, "r");
   try {
     const stat4 = await handle.stat();
     if (!stat4.isFile() || stat4.size !== parsedRef.bytes) {
       throw new BridgeError("CONTENT_CHANGED", "Archived artifact blob size mismatch");
     }
     const bytes = await handle.readFile();
-    const actualSha256 = createHash26("sha256").update(bytes).digest("hex");
+    const actualSha256 = createHash27("sha256").update(bytes).digest("hex");
     if (actualSha256 !== parsedRef.sha256 || actualSha256 !== expectedSha256) {
       throw new BridgeError("CONTENT_CHANGED", "Archived artifact blob hash mismatch");
     }
@@ -66435,7 +66727,7 @@ async function verifyCriteriaFromArchive(archive, sha256, criteria = [], reviews
     }
     const blobPath = path34.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, entry2.sha256);
     const bytes = await readFile11(blobPath);
-    const actualSha = createHash26("sha256").update(bytes).digest("hex");
+    const actualSha = createHash27("sha256").update(bytes).digest("hex");
     if (actualSha !== entry2.sha256) {
       throw new BridgeError("CHECKPOINT_INVALID", `Archived verification blob hash mismatch for ${valid}`);
     }
@@ -66503,7 +66795,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
   assertLegacyWorkspaceMoved(workspace);
   await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
   await assertNoLinkAncestryAsync(workspace.gitDirectory, workspace.stateDirectory);
-  const existingGit = await lstat17(workspace.gitDirectory).catch((error62) => {
+  const existingGit = await lstat18(workspace.gitDirectory).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -66521,7 +66813,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       throw new BridgeError("LINE_ENDINGS_UNRESTORED", "Cannot restore workspace while line endings remain unrestored");
     }
   }
-  const existingCopy = await lstat17(workspace.copyDirectory).catch((error62) => {
+  const existingCopy = await lstat18(workspace.copyDirectory).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -66565,7 +66857,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
         const target = path34.join(baselineWorktree, ...validRelative(entry2.path).split("/"));
         await mkdir11(path34.dirname(target), { recursive: true });
         const blob = await readFile11(path34.join(blobsDir, entry2.sha256));
-        if (createHash26("sha256").update(blob).digest("hex") !== entry2.sha256) {
+        if (createHash27("sha256").update(blob).digest("hex") !== entry2.sha256) {
           throw new BridgeError("CHECKPOINT_INVALID", `Baseline blob hash mismatch during restore: ${entry2.path}`);
         }
         await writeFile9(target, blob, { flag: "wx", mode: entry2.mode & 511 });
@@ -66594,7 +66886,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       const target = path34.join(workspace.copyDirectory, ...validRelative(entry2.path).split("/"));
       await mkdir11(path34.dirname(target), { recursive: true });
       const blob = await readFile11(path34.join(blobsDir, entry2.sha256));
-      if (createHash26("sha256").update(blob).digest("hex") !== entry2.sha256) {
+      if (createHash27("sha256").update(blob).digest("hex") !== entry2.sha256) {
         throw new BridgeError("CHECKPOINT_INVALID", `Working blob hash mismatch during restore: ${entry2.path}`);
       }
       await writeFile9(target, blob, { flag: "wx", mode: entry2.mode & 511 });
@@ -66614,7 +66906,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
           const target = path34.join(workspace.copyDirectory, ...validRelative(file3.path).split("/"));
           await mkdir11(path34.dirname(target), { recursive: true });
           const bytes = await readFile11(path34.join(archivedSkillBlobsDir, file3.sha256));
-          if (createHash26("sha256").update(bytes).digest("hex") !== file3.sha256) {
+          if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob mismatch: ${file3.path}`);
           }
           await writeFile9(target, bytes, { flag: "wx", mode: 384 });
@@ -66661,9 +66953,9 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
 }
 
 // dist/src/chunks.js
-import { createHash as createHash27 } from "node:crypto";
+import { createHash as createHash28 } from "node:crypto";
 function textChunk(text, offset = 0, limit = 1e4, expectedSha256) {
-  const sha256 = createHash27("sha256").update(text).digest("hex");
+  const sha256 = createHash28("sha256").update(text).digest("hex");
   if (expectedSha256 !== void 0 && expectedSha256 !== sha256)
     throw new BridgeError("CONTENT_CHANGED", "The result changed; restart reading from offset zero");
   if (!Number.isInteger(offset) || offset < 0 || offset > text.length || !Number.isInteger(limit) || limit < 2 || limit > 5e4) {
@@ -67582,7 +67874,7 @@ var TaskManager = class {
         const existing = this.tasks.get(item.record.taskId);
         if (existing?.owned || existing?.project && this.isProjectBusy(existing.project))
           continue;
-        const legacy = item.redacted || !item.fingerprint ? void 0 : createHash28("sha256").update(item.fingerprint + ":" + redactionContextDigest()).digest("hex");
+        const legacy = item.redacted || !item.fingerprint ? void 0 : createHash29("sha256").update(item.fingerprint + ":" + redactionContextDigest()).digest("hex");
         const cacheKey = legacy && this.canWriteOwner(item) ? legacy : void 0;
         const cached2 = cacheKey ? this.state.loadSanitized(item.record.taskId, cacheKey) : void 0;
         if (cached2)
@@ -67615,7 +67907,7 @@ var TaskManager = class {
           item.options = { ...item.options, prompt: item.record.prompt };
           const structured = structuredResult && sanitizePayload(structuredResult.value, RESTORE_LIMITS);
           if (structured && (structured.redacted || structured.truncated)) {
-            item.record.structuredResult = { value: structured.value, sha256: createHash28("sha256").update(JSON.stringify(structured.value)).digest("hex") };
+            item.record.structuredResult = { value: structured.value, sha256: createHash29("sha256").update(JSON.stringify(structured.value)).digest("hex") };
           } else if (structuredResult)
             item.record.structuredResult = structuredResult;
           if (restored.truncated)
@@ -68808,7 +69100,7 @@ var TaskManager = class {
       const observedTests = lastObservedTest && lastObservedTest.sha256 === preview.sha256 && lastObservedTest.treeSha256 === treeSha256 && lastObservedTest.beforeTreeSha256 === treeSha256 && lastObservedTest.exitCode === 0 && !lastObservedTest.executionError && !lastObservedTest.truncated ? [lastObservedTest] : [];
       const needsReview = hooks.requireReview || criteria.some((criterion) => !criterion.check) || reviewed?.status === "failed";
       const phase = needsReview && !reviewPassed ? "pending-review" : hooks.requireTests && !observedTests.length ? "pending-tests" : "validated";
-      const validationSha256 = createHash28("sha256").update(JSON.stringify({
+      const validationSha256 = createHash29("sha256").update(JSON.stringify({
         criteria,
         fileHashes: automatic.fileHashes,
         reviews: reviewed ? { checks: reviewed.checks, fileHashes: reviewed.fileHashes, evidence: previous.review.evidence } : null,
@@ -68822,7 +69114,7 @@ var TaskManager = class {
           sandboxPolicySha256: test.sandboxPolicySha256,
           portableNode: test.portableNode,
           testTaskId: test.testTaskId,
-          outputSha256: createHash28("sha256").update(test.output).digest("hex")
+          outputSha256: createHash29("sha256").update(test.output).digest("hex")
         })),
         phase
       })).digest("hex");
@@ -69669,7 +69961,7 @@ var TaskManager = class {
       if (!auto && approval !== true && (typeof approval !== "object" || approval?.confirmed !== true)) {
         throw new BridgeError("APPROVAL_DENIED", "Integration was not confirmed");
       }
-      const releaseSource = this.state.acquire("source-" + createHash28("sha256").update(task2.record.workingDirectory).digest("hex"));
+      const releaseSource = this.state.acquire("source-" + createHash29("sha256").update(task2.record.workingDirectory).digest("hex"));
       try {
         const lineage = [...this.tasks.values()].filter((related) => this.sameLineage(related, task2));
         for (const related of lineage)
@@ -70725,7 +71017,7 @@ var TaskManager = class {
         entries2.set(file3.path, file3.sha256);
       }
     }
-    const digest = createHash28("sha256");
+    const digest = createHash29("sha256");
     for (const relative2 of [...entries2.keys()].sort()) {
       digest.update(relative2 + "\0" + entries2.get(relative2) + "\0");
     }
@@ -70766,17 +71058,17 @@ var TaskManager = class {
         if (!expected)
           return false;
         seen.add(rel);
-        const st = await lstat18(full);
+        const st = await lstat19(full);
         if (st.isSymbolicLink() || !st.isFile() || st.size !== expected.bytes)
           return false;
         const actualSha = await new Promise((resolve2, reject) => {
-          const hash3 = createHash28("sha256");
+          const hash3 = createHash29("sha256");
           const stream = createReadStream6(full);
           stream.on("data", (chunk) => hash3.update(chunk));
           stream.on("end", () => resolve2(hash3.digest("hex")));
           stream.on("error", reject);
         });
-        const post = await lstat18(full);
+        const post = await lstat19(full);
         if (actualSha !== expected.sha256 || post.isSymbolicLink() || !post.isFile() || post.ino !== st.ino || post.dev !== st.dev || post.size !== st.size || post.mtimeMs !== st.mtimeMs) {
           return false;
         }
@@ -71990,7 +72282,7 @@ var TaskManager = class {
             else
               task2.editReceipts.pending.set(edit.pathSha256, [edit]);
           }
-          const pathSha256 = createHash28("sha256").update(String(params?.Path), "utf8").digest("hex");
+          const pathSha256 = createHash29("sha256").update(String(params?.Path), "utf8").digest("hex");
           if (!task2.editReceipts.ambiguous.has(pathSha256)) {
             const pending = task2.editReceipts.pending.get(pathSha256);
             if (pending && pending.length > 1) {
@@ -72061,7 +72353,7 @@ var TaskManager = class {
     for (const decoded of extractAgentMessages(text)) {
       const input2 = { ...decoded, text: redactDiagnostic(decoded.text) };
       const payload = JSON.stringify(input2);
-      const key = step + ":" + createHash28("sha256").update(payload).digest("hex");
+      const key = step + ":" + createHash29("sha256").update(payload).digest("hex");
       if (task2.messageKeys.has(key) || final && task2.record.messages?.some((message2) => message2.source === "agy-reported" && message2.kind === input2.kind && message2.text === input2.text))
         continue;
       if (task2.messageKeys.size >= 1e3) {
