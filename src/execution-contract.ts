@@ -37,6 +37,7 @@ export interface ExecutionIdentity {
   observed: {
     model: string | null;
     status: 'observed' | 'not-observable';
+    effort?: Effort;
   };
 }
 
@@ -82,7 +83,8 @@ export interface ExecutionContext {
   // Adapters call it right before onProcessStarted to report the containment level (and start identity when known) of that launch.
   readonly onProcessLaunch?: (launch: ProcessLaunch) => void;
   readonly onProcessStarted?: (pid: number | undefined) => void;
-  readonly onProcessCleanup?: (cleanup: NonNullable<TaskRecord['processCleanup']>) => void;
+  // Pass the launch PID when more than one subprocess can be active.
+  readonly onProcessCleanup?: (cleanup: NonNullable<TaskRecord['processCleanup']>, pid?: number) => void;
 }
 
 export interface ExecutionAdapter {

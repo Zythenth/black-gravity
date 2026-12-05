@@ -108,7 +108,9 @@ function maintenanceErrorCode(error: unknown): string {
   return typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(candidate) ? candidate : 'UNEXPECTED_ERROR';
 }
 
-interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; options: RunOptions; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError } }
+interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; options: RunOptions; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError };
+  pendingOpenCodeEffort?: Effort;
+}
 // Only an orderly shutdown in this process can attest to a closed manager without a process exit.
 const closedTaskOwners = new Set<string>();
 const terminal = new Set(['completed', 'failed', 'cancelled', 'timeout']);
@@ -4231,6 +4233,10 @@ export class TaskManager {
   private async repairLocalTest(task: InternalTask, request: LocalNativeTestRequest, observedExitCode: number, timeoutSeconds: number): Promise<void> {
     if (task.termination) return;
     if (!task.project) throw new BridgeError('TASK_NOT_READY', 'Local test copy is unavailable');
+    if (task.record.execution?.provider === 'opencode' && task.record.effort !== undefined) {
+      delete task.pendingOpenCodeEffort;
+      delete task.record.execution.observed.effort;
+    }
     const { nativeTest: _nativeTest, outputSchema: _outputSchema, artifactPaths: _artifactPaths, ...baseOptions } = task.options;
     const options: RunOptions = { ...baseOptions, timeoutSeconds,
       prompt: 'The bridge observed this exact test command exit with code ' + observedExitCode + ': ' +
@@ -4882,6 +4888,17 @@ export class TaskManager {
     if (!hookResultSeen && record.result === undefined) {
       if (result.raw !== undefined) {
         record.result = sanitizePayload(result.raw).value;
+        if (executor instanceof OpenCodeExecutionAdapter && request.effort !== undefined &&
+            record.result && typeof record.result === 'object' && !Array.isArray(record.result)) {
+          const receipt = record.result as Record<string, unknown>;
+          const { effectiveEffort, processCleanup } = result as OpenCodeExecutionResult;
+          // Keep the evidence private until all task-level checks succeed.
+          delete receipt.effectiveEffort;
+          if (receipt.effortVerification === 'confirmed') delete receipt.effortVerification;
+          if (result.status === 'completed' && effectiveEffort === request.effort && processCleanup?.verified) {
+            task.pendingOpenCodeEffort = effectiveEffort;
+          }
+        }
       } else if (result.status === 'completed') {
         record.result = sanitizePayload({
           status: 'SUCCESS',
@@ -4917,7 +4934,13 @@ export class TaskManager {
     }
     if (isCapabilitySupported(adapter.capabilities, 'cancel')) {
       let processStartedAtMs: number | undefined;
-      let currentLaunch: { launchId: string; pid: number | undefined; spawnedAt: string; containment: ProcessContainment; start?: string } | undefined;
+      type ActiveLaunch = { launchId: string; pid: number | undefined; spawnedAt: string; containment: ProcessContainment; start?: string };
+      let currentLaunch: ActiveLaunch | undefined;
+      const parallelLaunches = adapter instanceof OpenCodeExecutionAdapter && request.effort !== undefined;
+      const unsettledLaunches = new Map<number | undefined, {
+        launch: ActiveLaunch;
+        cleanup: NonNullable<TaskRecord['processCleanup']>;
+      }>();
       let pendingLaunch: ProcessLaunch | undefined;
       let fallbackSettled = false;
       const context = {
@@ -4954,6 +4977,8 @@ export class TaskManager {
             containment,
             ...(start ? { start } : {}),
           };
+          if (!parallelLaunches) unsettledLaunches.clear();
+          unsettledLaunches.set(pid, { launch: currentLaunch, cleanup: task.record.processCleanup });
           if (task.project) {
             upsertProcessCleanupMarkerEntrySync(task.project, {
               launchId,
@@ -4968,30 +4993,35 @@ export class TaskManager {
           this.events.append(task.record.taskId, 'process.started', { pid });
           this.persist(task.record.taskId);
         },
-        onProcessCleanup: cleanup => {
+        onProcessCleanup: (cleanup, pid) => {
           if (fallbackSettled) return;
-          const containment = cleanup.containment ?? currentLaunch?.containment ?? declaredProcessContainment(adapter);
-          const start = cleanup.start ?? currentLaunch?.start;
+          const launchPid = pid ?? currentLaunch?.pid;
+          const matchingLaunch = unsettledLaunches.get(launchPid)?.launch ?? (pid === undefined ? currentLaunch : undefined);
+          const containment = cleanup.containment ?? matchingLaunch?.containment ?? declaredProcessContainment(adapter);
+          const start = cleanup.start ?? matchingLaunch?.start;
           const mergedCleanup: NonNullable<TaskRecord['processCleanup']> = {
             ...cleanup,
             containment,
             ...(start ? { start } : {}),
           };
-          task.record.processCleanup = mergedCleanup;
+          const launch = matchingLaunch ?? {
+            launchId: randomUUID(),
+            pid: launchPid,
+            spawnedAt: mergedCleanup.spawnedAt,
+            containment,
+            ...(start ? { start } : {}),
+          };
+          if (mergedCleanup.verified) unsettledLaunches.delete(launchPid);
+          else unsettledLaunches.set(launchPid, { launch, cleanup: mergedCleanup });
+          const outstanding = unsettledLaunches.values().next().value;
+          task.record.processCleanup = outstanding?.cleanup ?? mergedCleanup;
+          if (outstanding?.launch.pid !== undefined) task.record.pid = outstanding.launch.pid;
           if (task.project) {
             if (mergedCleanup.verified) {
-              if (currentLaunch) {
-                removeProcessCleanupMarkerEntrySync(task.project, currentLaunch.launchId);
+              if (matchingLaunch) {
+                removeProcessCleanupMarkerEntrySync(task.project, matchingLaunch.launchId);
               }
             } else {
-              const launch = currentLaunch ?? {
-                launchId: randomUUID(),
-                pid: typeof task.record.pid === 'number' ? task.record.pid : undefined,
-                spawnedAt: mergedCleanup.spawnedAt,
-                containment,
-                ...(start ? { start } : {}),
-              };
-              currentLaunch = launch;
               upsertProcessCleanupMarkerEntrySync(task.project, {
                 launchId: launch.launchId,
                 taskId: task.record.taskId,
@@ -5029,7 +5059,7 @@ export class TaskManager {
             fallbackSettled = true;
             cleanup();
             const nowIso = new Date().toISOString();
-            const launch = currentLaunch ?? {
+            const launch = unsettledLaunches.values().next().value?.launch ?? currentLaunch ?? {
               launchId: randomUUID(),
               pid: undefined,
               spawnedAt: new Date(processStartedAtMs ?? Date.now()).toISOString(),
@@ -5343,6 +5373,23 @@ export class TaskManager {
       status = task.termination;
       code = status === 'timeout' ? 'TASK_TIMEOUT' : 'TASK_CANCELLED';
       message = status === 'timeout' ? 'Task execution timed out' : 'Task cancelled';
+    }
+    const execution = task.record.execution;
+    if (execution?.provider === 'opencode' && task.record.effort !== undefined) {
+      const receipt = typeof task.record.result === 'object' && task.record.result !== null && !Array.isArray(task.record.result)
+        ? task.record.result as Record<string, unknown> : undefined;
+      const effort = task.pendingOpenCodeEffort;
+      if (status === 'completed' && effort !== undefined && task.record.processCleanup?.verified === true && receipt) {
+        task.record.execution = { ...execution, observed: { ...execution.observed, effort } };
+        task.record.result = { ...receipt, effectiveEffort: effort, effortVerification: 'confirmed' };
+      } else {
+        delete execution.observed.effort;
+        if (receipt) {
+          delete receipt.effectiveEffort;
+          if (receipt.effortVerification === 'confirmed') delete receipt.effortVerification;
+        }
+      }
+      delete task.pendingOpenCodeEffort;
     }
     task.record.status = status;
     task.record.completedAt = new Date().toISOString();

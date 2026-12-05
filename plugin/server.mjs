@@ -28647,11 +28647,11 @@ function replaceStateFile(temporary, target) {
       return;
     } catch (error62) {
       const code = error62.code;
-      const delay4 = delays[attempt];
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "") || delay4 === void 0) {
+      const delay5 = delays[attempt];
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "") || delay5 === void 0) {
         throw error62;
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay4);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay5);
     }
   }
 }
@@ -28851,11 +28851,11 @@ var ProjectMemoryStore = class {
         const lockPid = lockData.pid;
         const lockToken = lockData.token;
         if (processAlive(lockPid)) {
-          const delay4 = delays[attempt];
-          if (delay4 === void 0) {
+          const delay5 = delays[attempt];
+          if (delay5 === void 0) {
             throw new BridgeError("MEMORY_BUSY", "Project memory is busy");
           }
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay4);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay5);
           continue;
         }
         const recoveryFile = path.join(this.memoryDirectory, "memory-recovery.lock");
@@ -42788,9 +42788,11 @@ import path28 from "node:path";
 
 // dist/src/opencode-execution-adapter.js
 import { execFile as execFile5, spawn as spawn8 } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { accessSync as accessSync3, constants as constants9, lstatSync as lstatSync8, mkdirSync as mkdirSync7, mkdtempSync, readFileSync as readFileSync7, readlinkSync as readlinkSync2, realpathSync as realpathSync10, rmSync as rmSync7, statSync as statSync4, writeFileSync as writeFileSync8 } from "node:fs";
 import os10 from "node:os";
 import path27 from "node:path";
+import { setTimeout as delay2 } from "node:timers/promises";
 import { isDeepStrictEqual, promisify as promisify4 } from "node:util";
 
 // dist/src/linux-executor.js
@@ -48818,9 +48820,9 @@ async function windowsControllerBlock(executable, start, end, launch, cancellati
         return;
       if (result !== null)
         return result;
-      const delay4 = Math.min(queriedAt + retryIntervalMs, deadline) - now;
-      if (delay4 > 0)
-        await timers.setTimeout(delay4, void 0, { signal });
+      const delay5 = Math.min(queriedAt + retryIntervalMs, deadline) - now;
+      if (delay5 > 0)
+        await timers.setTimeout(delay5, void 0, { signal });
     }
   } catch {
   } finally {
@@ -51595,12 +51597,48 @@ var MAX_UNKNOWN_EFFECTS = 10;
 var MAX_ERROR_MESSAGE_CHARS = 2e3;
 var MAX_TRACKED_PROCESSES = 256;
 var MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+var VARIANT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+var CATALOG_LISTENER_PATTERN = /^server listening on http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+var CATALOG_POLL_MS = 4e3;
+var CATALOG_MAX_BYTES = 8 * MAX_RESPONSE_CHARS;
+var EFFORT_VERIFICATION_UNAVAILABLE = "OPENCODE_EFFORT_VERIFICATION_UNAVAILABLE";
 var LISTED_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*\/\S+$/;
 var SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]{1,124}$/;
 var VERSION_PATTERN = /^opencode v?(\S+)\s*$/m;
 var VERIFIED_CLI_VERSION = "2.4.3";
 var CONFIG_CHECK_TIMEOUT = 15e3;
 var OVERLAY_PROBE_TIMEOUT = 5e3;
+var EFFORT_UTILITY_LAUNCHER = `
+  const { spawn } = require('node:child_process');
+  let utility;
+  let stopping = false;
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    if (utility && utility.exitCode === null && utility.signalCode === null) utility.kill('SIGKILL');
+    if (!utility) finish(1);
+  }
+  function finish(code) {
+    process.exitCode = code;
+    if (process.connected) process.send({ reaped: true }, () => {
+      if (process.connected) process.disconnect();
+    });
+  }
+  process.on('disconnect', () => {
+    if (utility) stop();
+  });
+  if (process.platform !== 'win32') process.on('SIGTERM', stop);
+  process.on('message', message => {
+    if (message === 'stop') return stop();
+    if (stopping || utility || !process.connected) return;
+    const { command, args, cwd, env } = message;
+    utility = spawn(command, args, { cwd, env, shell: false, windowsHide: true,
+      stdio: ['ignore', 'inherit', 'inherit'] });
+    utility.on('error', () => { process.exitCode = 1; });
+    if (utility.pid) process.send({ utilityPid: utility.pid }, () => {});
+    utility.once('close', code => finish(code === 0 && !process.exitCode ? 0 : 1));
+  });
+`;
 var execFileAsync2 = promisify4(execFile5);
 var EXTENSION_POLICY = {
   policies: [
@@ -52241,6 +52279,10 @@ var OpenCodeExecutionAdapter = class {
     if (model !== void 0 && model !== "" && !MODEL_ID_PATTERN.test(model)) {
       throw new BridgeError("INVALID_MODEL", `Invalid OpenCode model identifier: ${redactDiagnostic(model).slice(0, 200)}`);
     }
+    const effort = request.effort;
+    if (effort !== void 0 && (!effortSchema.safeParse(effort).success || !model)) {
+      throw new BridgeError("INVALID_EFFORT", "OpenCode effort requires low, medium, high, xhigh or max and a selected provider/model.");
+    }
     if (request.session && !SESSION_ID_PATTERN.test(request.session.id)) {
       throw new BridgeError("INVALID_SESSION", `Invalid OpenCode session identifier: ${redactDiagnostic(request.session.id).slice(0, 200)}`);
     }
@@ -52278,14 +52320,14 @@ var OpenCodeExecutionAdapter = class {
       try {
         if (sandbox)
           await this.prepareWriteSandboxData(bwrapPath, sandbox, context?.signal);
-        await this.checkConfig(request.workingDirectory, env, config2.directory, bwrapPath, context?.signal, sandbox?.configArgs);
+        await this.checkConfig(request.workingDirectory, env, config2.directory, bwrapPath, context?.signal, sandbox?.configArgs, executable);
       } catch (error62) {
         if (!context?.signal?.aborted || error62 instanceof BridgeError && error62.code === OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED)
           throw error62;
         const reason = terminationReason(context.signal);
         return { taskId: request.taskId, status: reason, error: terminationError(reason) };
       }
-      const result = await this.executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools, sandbox?.args);
+      const result = await this.executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools, config2.root, sandbox?.args, sandbox?.configArgs);
       if (!sandbox)
         return result;
       const openCodeCredentialCheck = await compareOpenCodeWriteCredentials(bwrapPath, sandbox.comparisonArgs, result.processCleanup?.verified === true);
@@ -52298,13 +52340,17 @@ var OpenCodeExecutionAdapter = class {
       }
     }
   }
-  async executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools, writeSandbox) {
+  async executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools, configRoot, writeSandbox, configSandbox) {
     const isWrite = request.mode === "write";
     const model = request.model;
     let sessionListCleanup;
     if (request.session || isWrite) {
       let listStdout = "";
       let listStdoutExceeded = false;
+      const listContext = request.effort ? {
+        ...context,
+        signal: AbortSignal.any([AbortSignal.timeout(CONFIG_CHECK_TIMEOUT), ...context?.signal ? [context.signal] : []])
+      } : context;
       const sessionListResult = await this.runContainedCommand({
         commandArgs: ["session", "list", "--standalone", "--format", "json"],
         workingDirectory: request.workingDirectory,
@@ -52313,7 +52359,8 @@ var OpenCodeExecutionAdapter = class {
         writeSandbox,
         env,
         childSecrets,
-        context,
+        context: listContext,
+        captureNamespace: request.effort !== void 0,
         onStdoutLine: (line) => {
           if (listStdoutExceeded)
             return;
@@ -52330,15 +52377,16 @@ var OpenCodeExecutionAdapter = class {
         }
       });
       sessionListCleanup = sessionListResult.processCleanup;
-      if (sessionListResult.hostStopReason) {
+      const hostStopReason2 = request.effort ? context?.signal?.aborted ? terminationReason(context.signal) : void 0 : sessionListResult.hostStopReason;
+      if (hostStopReason2) {
         return {
           taskId: request.taskId,
-          status: sessionListResult.hostStopReason,
-          error: terminationError(sessionListResult.hostStopReason),
+          status: hostStopReason2,
+          error: terminationError(hostStopReason2),
           processCleanup: sessionListResult.processCleanup
         };
       }
-      if (listStdoutExceeded || sessionListResult.exitCode !== 0 || sessionListResult.closeSignal !== null || isWrite && !sessionListResult.processCleanup.verified) {
+      if (request.effort && listContext?.signal?.aborted || listStdoutExceeded || sessionListResult.exitCode !== 0 || sessionListResult.closeSignal !== null || (isWrite || request.effort) && !sessionListResult.processCleanup.verified) {
         if (isWrite) {
           const { code, message } = openCodeWriteRuntimeError();
           return {
@@ -52404,6 +52452,37 @@ var OpenCodeExecutionAdapter = class {
         }
       }
     }
+    if (model && request.effort && !context?.signal?.aborted) {
+      try {
+        await this.checkEffort(model, request.effort, configRoot, configSandbox, {
+          workingDirectory: request.workingDirectory,
+          executable,
+          bwrapPath,
+          writeSandbox,
+          env,
+          childSecrets,
+          context: {
+            ...context,
+            onProcessCleanup: (cleanup, pid) => {
+              if (sessionListCleanup?.verified !== false)
+                sessionListCleanup = cleanup;
+              context?.onProcessCleanup?.(cleanup, pid);
+            }
+          }
+        });
+      } catch (error62) {
+        if (!(error62 instanceof BridgeError))
+          throw error62;
+        if (!context?.signal?.aborted || error62.code === "OPENCODE_EFFORT_CLEANUP_FAILED") {
+          return {
+            taskId: request.taskId,
+            status: "failed",
+            error: { code: error62.code, message: error62.message },
+            ...sessionListCleanup ? { processCleanup: sessionListCleanup } : {}
+          };
+        }
+      }
+    }
     if (context?.signal?.aborted) {
       const reason = terminationReason(context.signal);
       return {
@@ -52421,7 +52500,7 @@ var OpenCodeExecutionAdapter = class {
       "--archived",
       "--agent",
       agent,
-      ...model ? ["--model", model] : [],
+      ...model ? ["--model", request.effort ? `${model}#${request.effort}` : model] : [],
       ...request.session ? ["--session", request.session.id] : []
     ];
     let sessionID;
@@ -52430,6 +52509,9 @@ var OpenCodeExecutionAdapter = class {
     let stepSessionId;
     let stepStarts = 0;
     let stepFinishes = 0;
+    const finishedMessages = /* @__PURE__ */ new Set();
+    let missingFinishedMessage = false;
+    let variantUnavailable = false;
     let protocolErrors = 0;
     let truncated = false;
     let totalResponseChars = 0;
@@ -52554,6 +52636,13 @@ var OpenCodeExecutionAdapter = class {
           case "step_finish":
             stepFinishes += 1;
             accumulateStepFinish(tokenAcc, part);
+            if (request.effort) {
+              if (part?.type === "step-finish" && typeof part.messageID === "string" && part.messageID && typeof stepId === "string" && SESSION_ID_PATTERN.test(stepId)) {
+                finishedMessages.add(part.messageID);
+              } else {
+                missingFinishedMessage = true;
+              }
+            }
             break;
           case "background_wait": {
             const jobs = Array.isArray(parsed.jobs) ? parsed.jobs.length : 0;
@@ -52607,6 +52696,8 @@ var OpenCodeExecutionAdapter = class {
         protocolErrors += 1;
       },
       onStderrLine: (line) => {
+        if (request.effort && /variant unavailable/i.test(line))
+          variantUnavailable = true;
         const redacted = redactChild(line, childSecrets, stderrState);
         stderr = appendBoundedStderr(stderr, redacted);
         const lower = redacted.toLowerCase();
@@ -52626,7 +52717,7 @@ var OpenCodeExecutionAdapter = class {
     const response2 = redactChild([...textParts.values()].join("\n\n"), childSecrets);
     const usage = finalizeUsage(tokenAcc, stepFinishes);
     const session = sessionID ? { id: sessionID } : void 0;
-    const isCompleted = !hostStopReason && !sessionMismatch && !providerFailure && incompleteItems.length === 0 && exitCode === 0 && closeSignal === null && errorMessages.length === 0 && protocolErrors === 0 && !truncated && stepFinishes > 0;
+    const isCompleted = !hostStopReason && !sessionMismatch && !providerFailure && incompleteItems.length === 0 && exitCode === 0 && closeSignal === null && errorMessages.length === 0 && !variantUnavailable && protocolErrors === 0 && !truncated && stepFinishes > 0;
     const unknownEffects = isCompleted ? [] : [...latestToolCalls.values()].filter((item) => item.status === "pending" || item.status === "running").slice(0, MAX_UNKNOWN_EFFECTS).map(({ tool, status: status2 }) => ({ tool, status: status2 }));
     if (isWrite && !isCompleted && stepStarts > stepFinishes && unknownEffects.length < MAX_UNKNOWN_EFFECTS) {
       if (!unknownEffects.some((item) => item.tool === "unknown" && item.status === "interrupted")) {
@@ -52706,7 +52797,7 @@ var OpenCodeExecutionAdapter = class {
         }
       };
     }
-    if (exitCode !== 0 || closeSignal !== null || errorMessages.length > 0 || protocolErrors > 0 || truncated) {
+    if (!variantUnavailable && (exitCode !== 0 || closeSignal !== null || errorMessages.length > 0 || protocolErrors > 0 || truncated)) {
       const detail = errorMessages.length > 0 ? errorMessages.join("; ") : stderr.trim() ? stderr.trim() : closeSignal !== null ? `OpenCode terminated with signal ${closeSignal}` : exitCode !== 0 ? `OpenCode exited with code ${exitCode ?? "unknown"}` : protocolErrors > 0 ? `OpenCode emitted ${protocolErrors} protocol error(s)` : "OpenCode response exceeded 1048576 characters and was truncated";
       return {
         ...common,
@@ -52715,6 +52806,17 @@ var OpenCodeExecutionAdapter = class {
         error: {
           code: "OPENCODE_PROCESS_FAILED",
           message: withUnknownEffects(redactChild(detail, childSecrets))
+        }
+      };
+    }
+    if (request.effort && (stepFinishes === 0 || variantUnavailable)) {
+      return {
+        ...common,
+        raw: { ...baseRaw, response: response2, effortVerification: "unavailable" },
+        status: "failed",
+        error: {
+          code: EFFORT_VERIFICATION_UNAVAILABLE,
+          message: withUnknownEffects(variantUnavailable ? "OpenCode reported Variant unavailable during the run." : "OpenCode produced no finished step to verify the requested effort.")
         }
       };
     }
@@ -52730,34 +52832,324 @@ var OpenCodeExecutionAdapter = class {
       };
     }
     const toolErrors = toolErrorTotal > 0 ? { total: toolErrorTotal, items: toolErrorItems } : void 0;
+    let effortVerification;
+    let effectiveEffort;
+    if (model && request.effort) {
+      effortVerification = "unavailable";
+      if (!context?.signal?.aborted && processCleanup.verified && sessionID && SESSION_ID_PATTERN.test(sessionID) && stepSessionId === sessionID && !conflictingSession && !missingFinishedMessage && finishedMessages.size > 0) {
+        const verification2 = await this.verifyEffort(sessionID, model, request.effort, finishedMessages, {
+          workingDirectory: request.workingDirectory,
+          executable,
+          bwrapPath,
+          writeSandbox,
+          env,
+          childSecrets,
+          context
+        });
+        effortVerification = verification2.status;
+        if (verification2.cleanup)
+          common.processCleanup = verification2.cleanup;
+        if (effortVerification === "confirmed")
+          effectiveEffort = request.effort;
+      }
+      if (context?.signal?.aborted && common.processCleanup.verified) {
+        const reason = terminationReason(context.signal);
+        return {
+          ...common,
+          raw: { ...baseRaw, response: response2, effortVerification: "unavailable" },
+          status: reason,
+          error: terminationError(reason)
+        };
+      }
+      if (effortVerification !== "confirmed") {
+        return {
+          ...common,
+          raw: { ...baseRaw, response: response2, effortVerification },
+          status: "failed",
+          error: effortVerification === "mismatch" ? { code: "OPENCODE_EFFORT_MISMATCH", message: "OpenCode session metadata differs from the requested model or effort." } : { code: EFFORT_VERIFICATION_UNAVAILABLE, message: "OpenCode did not confirm the effort used for the completed turn." }
+        };
+      }
+    }
     return {
       ...common,
-      raw: { ...baseRaw, response: response2 },
+      raw: {
+        ...baseRaw,
+        response: response2,
+        ...effortVerification ? { effortVerification } : {},
+        ...effectiveEffort ? { effectiveEffort } : {}
+      },
+      ...effectiveEffort ? { effectiveEffort } : {},
       status: "completed",
       response: response2,
       ...toolErrors ? { toolErrors } : {}
     };
   }
+  async checkEffort(model, effort, configRoot, configSandbox, target) {
+    const unavailable = () => new BridgeError("OPENCODE_EFFORT_CATALOG_UNAVAILABLE", "OpenCode did not return a valid private effort catalog.");
+    const cleanupFailed = () => new BridgeError("OPENCODE_EFFORT_CLEANUP_FAILED", "Could not confirm cleanup of a private OpenCode effort catalog process.");
+    const catalogDirectory = path27.join(configRoot, "catalog");
+    mkdirSync7(catalogDirectory, { mode: 448 });
+    const password = randomBytes(32).toString("hex");
+    const serverEnv = { ...target.env, PWD: catalogDirectory, OPENCODE_PASSWORD: password };
+    for (const key of Object.keys(serverEnv)) {
+      if (/_proxy$/i.test(key))
+        delete serverEnv[key];
+    }
+    const clientEnv = {};
+    for (const [key, value] of Object.entries(target.env)) {
+      if (/^(PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|OPENCODE_.*|XDG_CONFIG_(HOME|DIRS))$/i.test(key)) {
+        clientEnv[key] = value;
+      }
+    }
+    Object.assign(clientEnv, {
+      OPENCODE_PASSWORD: password,
+      HOME: catalogDirectory,
+      USERPROFILE: catalogDirectory,
+      APPDATA: catalogDirectory,
+      LOCALAPPDATA: catalogDirectory,
+      XDG_DATA_HOME: catalogDirectory,
+      XDG_STATE_HOME: catalogDirectory,
+      XDG_CACHE_HOME: catalogDirectory,
+      XDG_RUNTIME_DIR: catalogDirectory,
+      TMPDIR: catalogDirectory,
+      TEMP: catalogDirectory,
+      TMP: catalogDirectory,
+      PWD: catalogDirectory
+    });
+    const stop = new AbortController();
+    const exited = new AbortController();
+    const deadline = AbortSignal.timeout(CONFIG_CHECK_TIMEOUT);
+    const signals = [deadline, ...target.context?.signal ? [target.context.signal] : []];
+    const childSecrets = [...target.childSecrets, password];
+    let unverifiedCleanup = false;
+    const lifecycle = {
+      ...target.context,
+      onProcessCleanup: (cleanup, pid) => {
+        unverifiedCleanup ||= !cleanup.verified;
+        target.context?.onProcessCleanup?.(cleanup, pid);
+      }
+    };
+    let publishPort;
+    const ready = new Promise((resolve2) => {
+      publishPort = resolve2;
+    });
+    let port;
+    let outputSize = 0;
+    const invalidateListener = () => exited.abort();
+    const server = this.runContainedCommand({
+      ...target,
+      commandArgs: ["serve", "--hostname", "127.0.0.1", "--port", "0"],
+      workingDirectory: catalogDirectory,
+      // model.list qualifies its location inside serve. Expose only the validated task copy.
+      writeSandbox: target.writeSandbox && [
+        ...target.writeSandbox,
+        "--ro-bind",
+        target.workingDirectory,
+        target.workingDirectory
+      ],
+      env: serverEnv,
+      childSecrets,
+      captureNamespace: true,
+      stdoutLineLimit: MAX_STDERR_CHARS,
+      context: { ...lifecycle, signal: AbortSignal.any([...signals, stop.signal, exited.signal]) },
+      onExit: invalidateListener,
+      onStdoutLine: (line) => {
+        outputSize += line.length + 1;
+        if (outputSize > MAX_STDERR_CHARS)
+          return invalidateListener();
+        const listener = CATALOG_LISTENER_PATTERN.exec(line);
+        if (!listener) {
+          if (line.startsWith("server listening"))
+            invalidateListener();
+          return;
+        }
+        const advertisedPort = Number(listener[1]);
+        if (port !== void 0 || advertisedPort > 65535)
+          return invalidateListener();
+        port = advertisedPort;
+        publishPort(port);
+      },
+      onStdoutOverflow: invalidateListener,
+      onStderrLine: (line) => {
+        outputSize += line.length + 1;
+        if (outputSize > MAX_STDERR_CHARS)
+          invalidateListener();
+      },
+      onStderrOverflow: invalidateListener
+    }).catch(() => void 0).finally(invalidateListener);
+    const signal = AbortSignal.any([...signals, exited.signal]);
+    const failIfAborted = () => publishPort(void 0);
+    signal.addEventListener("abort", failIfAborted, { once: true });
+    try {
+      if (signal.aborted)
+        failIfAborted();
+      const serverPort = await ready;
+      if (serverPort === void 0)
+        throw unavailable();
+      signal.throwIfAborted();
+      const args = [
+        "api",
+        "model.list",
+        "--param",
+        `location[directory]=${target.workingDirectory}`,
+        "--server",
+        `http://127.0.0.1:${serverPort}`
+      ];
+      const pollUntil = performance.now() + CATALOG_POLL_MS;
+      for (; ; ) {
+        signal.throwIfAborted();
+        let stdout = "";
+        let outputBytes = 0;
+        const oversized = new AbortController();
+        const countOutput = (line) => {
+          outputBytes += Buffer.byteLength(line) + 1;
+          if (outputBytes > CATALOG_MAX_BYTES)
+            oversized.abort();
+        };
+        const query2 = await this.runContainedCommand({
+          ...target,
+          commandArgs: args,
+          workingDirectory: catalogDirectory,
+          writeSandbox: configSandbox,
+          writableCopy: true,
+          env: clientEnv,
+          childSecrets,
+          context: { ...lifecycle, signal: AbortSignal.any([
+            signal,
+            oversized.signal,
+            ...target.bwrapPath ? [AbortSignal.timeout(5e3)] : []
+          ]) },
+          captureNamespace: true,
+          gateUtility: true,
+          stdoutLineLimit: CATALOG_MAX_BYTES,
+          onStdoutLine: (line) => {
+            countOutput(line);
+            if (!oversized.signal.aborted)
+              stdout += `${line}
+`;
+          },
+          onStdoutOverflow: () => oversized.abort(),
+          onStderrLine: countOutput,
+          onStderrOverflow: () => oversized.abort()
+        });
+        if (!query2.processCleanup.verified)
+          throw cleanupFailed();
+        signal.throwIfAborted();
+        if (oversized.signal.aborted || query2.hostStopReason || query2.exitCode !== 0 || query2.closeSignal !== null)
+          throw unavailable();
+        const result = catalogEffort(stdout, target.workingDirectory, model, effort);
+        if (result === "invalid")
+          throw unavailable();
+        if (result === "available")
+          return;
+        const remaining = pollUntil - performance.now();
+        if (remaining <= 0) {
+          const displayModel = redactChild(model, target.childSecrets).slice(0, 200);
+          if (result === "model-missing") {
+            throw new BridgeError("MODEL_NOT_AVAILABLE", `OpenCode effort catalog does not list ${displayModel}.`);
+          }
+          throw new BridgeError("OPENCODE_EFFORT_UNAVAILABLE", `OpenCode model ${displayModel} does not list effort ${effort}.`);
+        }
+        await delay2(Math.min(250, remaining), void 0, { signal });
+      }
+    } catch (error62) {
+      if (error62 instanceof BridgeError)
+        throw error62;
+      throw unavailable();
+    } finally {
+      signal.removeEventListener("abort", failIfAborted);
+      stop.abort();
+      const result = await server;
+      if (unverifiedCleanup)
+        throw cleanupFailed();
+      if (!result)
+        throw unavailable();
+    }
+  }
+  async verifyEffort(sessionId, model, effort, finishedMessages, target) {
+    const timeout = AbortSignal.timeout(CONFIG_CHECK_TIMEOUT);
+    const signal = target.context?.signal ? AbortSignal.any([target.context.signal, timeout]) : timeout;
+    let stdout = "";
+    let invalid = false;
+    let result;
+    try {
+      result = await this.runContainedCommand({
+        ...target,
+        commandArgs: ["session", "export", sessionId, "--standalone", "--sanitize"],
+        captureNamespace: true,
+        gateUtility: true,
+        stdoutLineLimit: MAX_RESPONSE_CHARS,
+        context: { ...target.context, signal },
+        onStdoutLine: (line, stop) => {
+          if (invalid)
+            return;
+          if (stdout.length + line.length + 1 > MAX_RESPONSE_CHARS) {
+            invalid = true;
+            stop();
+          } else {
+            stdout += `${line}
+`;
+          }
+        },
+        onStdoutOverflow: () => {
+          invalid = true;
+        },
+        onStderrLine: () => {
+          invalid = true;
+        },
+        onStderrOverflow: () => {
+          invalid = true;
+        }
+      });
+    } catch (error62) {
+      if (error62 instanceof BridgeError && error62.code === "OPENCODE_UNAVAILABLE")
+        return { status: "unavailable" };
+      throw error62;
+    }
+    const cleanup = result.processCleanup;
+    if (signal.aborted || invalid || result.exitCode !== 0 || result.closeSignal !== null || !cleanup.verified) {
+      return { status: "unavailable", cleanup };
+    }
+    return { status: exportedEffort(stdout, sessionId, model, effort, finishedMessages), cleanup };
+  }
   async runContainedCommand(options) {
-    const { commandArgs, workingDirectory, executable, bwrapPath, writeSandbox, writableCopy, env, childSecrets, context, stdinText, onStdoutLine, onStdoutOverflow, onStderrLine, onStderrOverflow } = options;
+    const { commandArgs, workingDirectory, executable, bwrapPath, writeSandbox, writableCopy, captureNamespace, gateUtility, env, childSecrets, context, stdinText, onExit, stdoutLineLimit, onStdoutLine, onStdoutOverflow, onStderrLine, onStderrOverflow } = options;
     const prefixArgs = this.options.prefixArgs ? [...this.options.prefixArgs] : [];
     const args = [...prefixArgs, ...commandArgs];
-    const listProcesses = this.options.listProcesses ?? listProcessIdentities;
     const isPosix = process.platform !== "win32";
     const usePidNamespace = bwrapPath !== void 0;
-    const statusFd = writeSandbox ? 3 : void 0;
+    const gated = gateUtility === true && !usePidNamespace;
+    const listProcesses = gated ? async () => {
+      const capture = new AbortController();
+      try {
+        return await Promise.race([
+          this.options.listProcesses?.() ?? listProcessIdentities({ signal: capture.signal }),
+          delay2(PROCESS_LISTING_TIMEOUT_MS, void 0, { signal: capture.signal }).then(() => {
+            throw new Error("OpenCode utility process listing timed out");
+          })
+        ]);
+      } finally {
+        capture.abort();
+      }
+    } : this.options.listProcesses ?? listProcessIdentities;
+    const statusFd = writeSandbox || usePidNamespace && captureNamespace ? 3 : void 0;
     const launch = this.wrapWithContainment(bwrapPath, workingDirectory, executable, args, writeSandbox, writableCopy, statusFd);
     const containmentMode = launch.containment;
     const spawnedAt = Date.now();
     let child;
     try {
-      child = spawn8(launch.command, launch.args, {
-        cwd: workingDirectory,
-        env,
+      child = spawn8(gated ? process.execPath : launch.command, gated ? ["--input-type=commonjs", "-e", EFFORT_UTILITY_LAUNCHER] : launch.args, {
+        cwd: gated ? path27.dirname(process.execPath) : workingDirectory,
+        env: gated ? { SystemRoot: process.env.SystemRoot } : env,
         detached: isPosix,
         windowsHide: true,
         shell: false,
-        stdio: [stdinText !== void 0 ? "pipe" : "ignore", "pipe", "pipe", ...statusFd !== void 0 ? ["pipe"] : []]
+        stdio: [
+          stdinText !== void 0 ? "pipe" : "ignore",
+          "pipe",
+          "pipe",
+          ...gated ? ["ipc"] : statusFd !== void 0 ? ["pipe"] : []
+        ]
       });
     } catch (error62) {
       throw spawnFailureError(error62, childSecrets);
@@ -52768,6 +53160,17 @@ var OpenCodeExecutionAdapter = class {
     let childClosed = false;
     let exitCode = null;
     let closeSignal = null;
+    let utilityReleased = false;
+    let utilityReaped = false;
+    let utilityPid;
+    if (gated) {
+      child.on("message", (message) => {
+        if (message.reaped)
+          utilityReaped = true;
+        if (message.utilityPid !== void 0)
+          utilityPid = message.utilityPid;
+      });
+    }
     const tracked = /* @__PURE__ */ new Map();
     let rootStart;
     let namespaceInit;
@@ -52894,7 +53297,7 @@ var OpenCodeExecutionAdapter = class {
           trackingFailed = true;
           return;
         }
-        const rootEntry = list.find((p) => p.pid === child.pid);
+        const rootEntry = list.find((p) => p.pid === child.pid && (!gated || p.parentPid === process.pid && Number.isFinite(startOrder(p))));
         if (rootEntry) {
           rootStart = rootEntry.start;
           recordTracked(list);
@@ -52923,6 +53326,28 @@ var OpenCodeExecutionAdapter = class {
       resolveGrace?.();
       resolveGrace = void 0;
     };
+    const startGrace = () => {
+      graceTimer = setTimeout(() => {
+        if (child.connected) {
+          child.disconnect();
+          if (!utilityReaped && isChildUnreaped(child)) {
+            graceTimer = setTimeout(clearGrace, OPENCODE_TERMINATION_GRACE_MS);
+            graceTimer.unref();
+            return;
+          }
+        }
+        clearGrace();
+      }, OPENCODE_TERMINATION_GRACE_MS);
+      graceTimer.unref();
+    };
+    const sendToLauncher = (message) => {
+      if (childClosed || !isChildUnreaped(child) || !child.connected)
+        return;
+      child.send(message, (error62) => {
+        if (error62 && !childClosed)
+          stop("caller");
+      });
+    };
     const stop = (reason) => {
       stopRequested = true;
       if (reason === "host-cancelled")
@@ -52933,11 +53358,29 @@ var OpenCodeExecutionAdapter = class {
         return;
       stopPromise = (async () => {
         await initialCapturePromise;
+        if (gated) {
+          if (utilityReleased && isChildUnreaped(child)) {
+            try {
+              recordTracked(await listProcesses());
+            } catch {
+              trackingFailed = true;
+            }
+          }
+          if (!childClosed) {
+            sendToLauncher("stop");
+            startGrace();
+          }
+          return;
+        }
         if (childClosed || !isChildUnreaped(child) || child.pid === void 0) {
           clearGrace();
           return;
         }
         if (usePidNamespace) {
+          if (captureNamespace) {
+            graceTimer = setTimeout(clearGrace, OPENCODE_TERMINATION_GRACE_MS);
+            graceTimer.unref();
+          }
           if (namespaceInit && verifyProcessIdentity(namespaceInit)) {
             try {
               process.kill(namespaceInit.pid, "SIGKILL");
@@ -53010,7 +53453,7 @@ var OpenCodeExecutionAdapter = class {
     const requestStop = () => {
       stop("caller");
     };
-    const stdoutParser = new LineParser((line) => onStdoutLine(line, requestStop), MAX_LINE_CHARS, onStdoutOverflow);
+    const stdoutParser = new LineParser((line) => onStdoutLine(line, requestStop), stdoutLineLimit ?? MAX_LINE_CHARS, onStdoutOverflow);
     const stderrParser = new LineParser((line) => onStderrLine?.(line), MAX_LINE_CHARS, onStderrOverflow);
     const onStdoutData = (chunk) => stdoutParser.write(chunk);
     const onStderrData = (chunk) => stderrParser.write(chunk);
@@ -53026,18 +53469,17 @@ var OpenCodeExecutionAdapter = class {
         return;
       stop(terminationReason(context.signal) === "timeout" ? "host-timeout" : "host-cancelled");
     };
-    let pollInFlight = false;
+    let pollInFlight;
     const pollTimer = !usePidNamespace ? setInterval(() => {
       if (childClosed || pollInFlight || child.pid === void 0 || !initialCaptureDone)
         return;
-      pollInFlight = true;
-      void Promise.resolve().then(() => listProcesses()).then((list) => {
-        if (!childClosed)
+      pollInFlight = Promise.resolve().then(() => listProcesses()).then((list) => {
+        if (captureNamespace || !childClosed)
           recordTracked(list);
       }, () => {
         trackingFailed = true;
       }).finally(() => {
-        pollInFlight = false;
+        pollInFlight = void 0;
       });
     }, 1e3) : void 0;
     pollTimer?.unref();
@@ -53054,9 +53496,17 @@ var OpenCodeExecutionAdapter = class {
       child.stderr?.removeListener("error", onStreamError);
     };
     let spawnError;
+    if (onExit)
+      child.once("exit", onExit);
+    if (gated) {
+      child.once("disconnect", () => {
+        if (!utilityReaped)
+          stop("caller");
+      });
+    }
     const closePromise = new Promise((resolve2) => {
       const onChildError = (error62) => {
-        if (childClosed)
+        if (childClosed || captureNamespace && child.pid !== void 0)
           return;
         childClosed = true;
         spawnError = error62;
@@ -53101,7 +53551,14 @@ var OpenCodeExecutionAdapter = class {
       }
     }
     await initialCapturePromise;
-    if (!hasStartHookError) {
+    if (gated) {
+      if (trackingFailed || stopRequested || !isChildUnreaped(child) || !child.connected) {
+        stop("caller");
+      } else {
+        utilityReleased = true;
+        sendToLauncher({ command: launch.command, args: launch.args, cwd: workingDirectory, env });
+      }
+    } else if (!hasStartHookError) {
       if (stdinText !== void 0) {
         child.stdin?.end(stdinText, "utf8", () => {
           stdinWritten = child.stdin?.writableFinished === true;
@@ -53117,6 +53574,8 @@ var OpenCodeExecutionAdapter = class {
     if (pollTimer)
       clearInterval(pollTimer);
     context?.signal?.removeEventListener("abort", onAbort);
+    if (captureNamespace)
+      await pollInFlight;
     if (spawnError && !hasStartHookError) {
       cleanupListeners();
       try {
@@ -53170,11 +53629,32 @@ var OpenCodeExecutionAdapter = class {
           }
         }
       }
-      const cleanup = child.pid !== void 0 ? await reconcileTrackedProcesses({ pid: child.pid, ...rootStart !== void 0 ? { start: rootStart } : {}, processGroup: isPosix }, [...tracked.values()], { list: listProcesses }) : { verified: false, method: "process-tree", remaining: [] };
+      let unconfirmedLeftovers = false;
+      const cleanup = child.pid !== void 0 ? await reconcileTrackedProcesses({ pid: child.pid, ...rootStart !== void 0 ? { start: rootStart } : {}, processGroup: isPosix }, [...tracked.values()], { list: gated && !isPosix ? async () => {
+        const list = await listProcesses();
+        unconfirmedLeftovers = list.some((proc) => (proc.parentPid === child.pid || utilityPid !== void 0 && proc.parentPid === utilityPid) && Number(proc.start) >= spawnedAt - 2e3);
+        return list;
+      } : listProcesses }) : { verified: false, method: "process-tree", remaining: [] };
       cleanupVerified = cleanup.verified && !trackingFailed;
+      if (gated && isPosix && child.pid !== void 0 && child.pid > 1) {
+        try {
+          process.kill(-child.pid, 0);
+          unconfirmedLeftovers = true;
+        } catch (error62) {
+          unconfirmedLeftovers = error62.code !== "ESRCH";
+        }
+      }
+      if (gated && (!utilityReaped || unconfirmedLeftovers))
+        cleanupVerified = false;
       cleanupRemaining = cleanup.remaining.length;
     }
     if (!childClosed) {
+      if (captureNamespace && usePidNamespace && isChildUnreaped(child)) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+        }
+      }
       await Promise.race([
         closePromise,
         new Promise((resolve2) => {
@@ -53193,14 +53673,17 @@ var OpenCodeExecutionAdapter = class {
     stdoutParser.end();
     stderrParser.end();
     const processCleanup = {
-      verified: cleanupVerified,
+      verified: cleanupVerified && (!captureNamespace || childClosed),
       spawnedAt: new Date(spawnedAt).toISOString(),
       checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
       remaining: cleanupRemaining,
       containment: usePidNamespace ? "contained" : "none"
     };
     try {
-      context?.onProcessCleanup?.(processCleanup);
+      if (captureNamespace)
+        context?.onProcessCleanup?.(processCleanup, child.pid);
+      else
+        context?.onProcessCleanup?.(processCleanup);
     } catch (error62) {
       if (!hasStartHookError) {
         throw error62;
@@ -53531,6 +54014,74 @@ var OpenCodeExecutionAdapter = class {
     });
   }
 };
+function catalogEffort(stdout, directory, model, effort) {
+  let catalog;
+  try {
+    catalog = JSON.parse(stdout);
+    if (!isRecord(catalog) || !isRecord(catalog.location) || typeof catalog.location.directory !== "string" || !path27.isAbsolute(catalog.location.directory) || process.platform === "win32" && path27.parse(catalog.location.directory).root.length === 1 || catalog.location.directory.includes("\0") || !Array.isArray(catalog.data))
+      return "invalid";
+    const comparable = (dir) => process.platform === "win32" ? path27.toNamespacedPath(path27.resolve(dir)).toLowerCase() : path27.resolve(dir);
+    const reported = comparable(catalog.location.directory);
+    if (reported !== comparable(directory) && reported !== comparable(realpathSync10(directory)))
+      return "invalid";
+  } catch {
+    return "invalid";
+  }
+  const separator = model.indexOf("/");
+  const providerID = model.slice(0, separator);
+  const modelID = model.slice(separator + 1);
+  const seen = /* @__PURE__ */ new Set();
+  let status2 = "model-missing";
+  for (const entry2 of catalog.data) {
+    if (!isRecord(entry2) || typeof entry2.providerID !== "string" || !entry2.providerID || typeof entry2.id !== "string" || !entry2.id || !Array.isArray(entry2.variants))
+      return "invalid";
+    const key = JSON.stringify([entry2.providerID, entry2.id]);
+    if (seen.has(key))
+      return "invalid";
+    seen.add(key);
+    const variants = /* @__PURE__ */ new Set();
+    for (const variant of entry2.variants) {
+      if (!isRecord(variant) || typeof variant.id !== "string" || !VARIANT_ID_PATTERN.test(variant.id) || variants.has(variant.id))
+        return "invalid";
+      variants.add(variant.id);
+    }
+    if (entry2.providerID === providerID && entry2.id === modelID)
+      status2 = variants.has(effort) ? "available" : "variant-missing";
+  }
+  return status2;
+}
+function exportedEffort(stdout, sessionId, model, effort, finishedMessages) {
+  let exported;
+  try {
+    exported = JSON.parse(stdout);
+  } catch {
+    return "unavailable";
+  }
+  if (!isRecord(exported) || !isRecord(exported.info) || exported.info.id !== sessionId || !Array.isArray(exported.messages))
+    return "unavailable";
+  const separator = model.indexOf("/");
+  const providerID = model.slice(0, separator);
+  const modelID = model.slice(separator + 1);
+  const seen = /* @__PURE__ */ new Set();
+  let mismatch = false;
+  for (const message of exported.messages) {
+    if (!isRecord(message) || typeof message.id !== "string" || !message.id || typeof message.type !== "string" || !message.type) {
+      return "unavailable";
+    }
+    const { id: id2 } = message;
+    if (!finishedMessages.has(id2))
+      continue;
+    const observed = message.model;
+    if (seen.has(id2) || message.type !== "assistant" || message.error !== void 0 || !isRecord(observed) || typeof observed.providerID !== "string" || !observed.providerID || typeof observed.id !== "string" || !observed.id || typeof observed.variant !== "string" || !VARIANT_ID_PATTERN.test(observed.variant))
+      return "unavailable";
+    seen.add(id2);
+    if (observed.providerID !== providerID || observed.id !== modelID || observed.variant !== effort)
+      mismatch = true;
+  }
+  if (mismatch)
+    return "mismatch";
+  return seen.size === finishedMessages.size ? "confirmed" : "unavailable";
+}
 function parseOpenCodeModels(stdout) {
   const seen = /* @__PURE__ */ new Set();
   const models = [];
@@ -62451,7 +63002,8 @@ var executionIdentitySchema = external_exports.object({
   }).strict(),
   observed: external_exports.object({
     model: external_exports.string().min(1).max(256).nullable(),
-    status: external_exports.enum(["observed", "not-observable"])
+    status: external_exports.enum(["observed", "not-observable"]),
+    effort: effortSchema.optional()
   }).strict()
 }).strict();
 var deniedReadsSchema = external_exports.object({
@@ -65439,7 +65991,7 @@ var GroupStore = class {
 
 // dist/src/group-manager.js
 import { createHash as createHash26, randomUUID as randomUUID17 } from "node:crypto";
-import { setTimeout as delay2 } from "node:timers/promises";
+import { setTimeout as delay3 } from "node:timers/promises";
 import path33 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 var finished = /* @__PURE__ */ new Set(["completed", "failed", "cancelled"]);
@@ -65810,7 +66362,7 @@ var GroupManager = class {
           return;
         }
       }
-      await delay2(100);
+      await delay3(100);
     }
   }
   async checkWorkflow(record2, retained, recheck) {
@@ -66122,7 +66674,7 @@ var GroupManager = class {
         if (ready || group.resumeRequired || page.hasMessages || Date.now() >= deadline)
           return { group, ready, timedOut: !ready && !group.resumeRequired && !page.hasMessages, hasMoreMessages: page.hasMoreMessages, tasks: page.tasks };
         try {
-          await delay2(Math.min(100, Math.max(1, deadline - Date.now())), void 0, { signal });
+          await delay3(Math.min(100, Math.max(1, deadline - Date.now())), void 0, { signal });
         } catch {
           throw new BridgeError("WAIT_CANCELLED", "Waiting cancelled; group execution continues");
         }
@@ -66981,7 +67533,7 @@ function textChunk(text, offset = 0, limit = 1e4, expectedSha256) {
 }
 
 // dist/src/task-manager.js
-import { setTimeout as delay3 } from "node:timers/promises";
+import { setTimeout as delay4 } from "node:timers/promises";
 var RESTORE_LIMITS = { maxDepth: 256, maxNodes: 5e6 };
 var RESUME_GUIDANCE = "Pass the taskId of the task to continue, or a sessionId obtained from black_gravity_status";
 var RESUME_REFUSED = `Resume requires a completed, non-integrated task in this project. ${RESUME_GUIDANCE}`;
@@ -67263,7 +67815,7 @@ var TaskManager = class {
       } catch (error62) {
         if (acquired || attempt >= 2 || !(error62 instanceof BridgeError && error62.code === "STATE_BUSY"))
           throw error62;
-        await delay3(20);
+        await delay4(20);
       }
     }
   }
@@ -70373,7 +70925,7 @@ var TaskManager = class {
         if (page.ready || page.hasMessages || Date.now() >= deadline)
           return { ready: page.ready, timedOut: !page.ready && !page.hasMessages, hasMoreMessages: page.hasMoreMessages, tasks: page.tasks };
         try {
-          await delay3(Math.min(100, Math.max(1, deadline - Date.now())), void 0, { signal });
+          await delay4(Math.min(100, Math.max(1, deadline - Date.now())), void 0, { signal });
         } catch {
           throw new BridgeError("WAIT_CANCELLED", "Waiting cancelled; tasks continue");
         }
@@ -70417,7 +70969,7 @@ var TaskManager = class {
               ...messages,
               tokenUsage: task2.tokenUsage
             };
-          await delay3(Math.min(250, Math.max(1, deadline - Date.now())), void 0, { signal });
+          await delay4(Math.min(250, Math.max(1, deadline - Date.now())), void 0, { signal });
           continue;
         }
         const page = this.events.read(taskId, cursor, 1e3);
@@ -70438,7 +70990,7 @@ var TaskManager = class {
             ...this.events.read(taskId, after, 1e3),
             tokenUsage: task2.tokenUsage
           };
-        await delay3(Math.min(250, Math.max(1, deadline - Date.now())), void 0, { signal });
+        await delay4(Math.min(250, Math.max(1, deadline - Date.now())), void 0, { signal });
       }
     } catch (error62) {
       if (signal?.aborted)
@@ -71264,6 +71816,10 @@ var TaskManager = class {
       return;
     if (!task2.project)
       throw new BridgeError("TASK_NOT_READY", "Local test copy is unavailable");
+    if (task2.record.execution?.provider === "opencode" && task2.record.effort !== void 0) {
+      delete task2.pendingOpenCodeEffort;
+      delete task2.record.execution.observed.effort;
+    }
     const { nativeTest: _nativeTest, outputSchema: _outputSchema, artifactPaths: _artifactPaths, ...baseOptions } = task2.options;
     const options = {
       ...baseOptions,
@@ -71942,6 +72498,16 @@ var TaskManager = class {
     if (!hookResultSeen && record2.result === void 0) {
       if (result.raw !== void 0) {
         record2.result = sanitizePayload(result.raw).value;
+        if (executor instanceof OpenCodeExecutionAdapter && request.effort !== void 0 && record2.result && typeof record2.result === "object" && !Array.isArray(record2.result)) {
+          const receipt = record2.result;
+          const { effectiveEffort, processCleanup } = result;
+          delete receipt.effectiveEffort;
+          if (receipt.effortVerification === "confirmed")
+            delete receipt.effortVerification;
+          if (result.status === "completed" && effectiveEffort === request.effort && processCleanup?.verified) {
+            task2.pendingOpenCodeEffort = effectiveEffort;
+          }
+        }
       } else if (result.status === "completed") {
         record2.result = sanitizePayload({
           status: "SUCCESS",
@@ -71971,6 +72537,8 @@ var TaskManager = class {
     if (isCapabilitySupported(adapter.capabilities, "cancel")) {
       let processStartedAtMs;
       let currentLaunch;
+      const parallelLaunches = adapter instanceof OpenCodeExecutionAdapter && request.effort !== void 0;
+      const unsettledLaunches = /* @__PURE__ */ new Map();
       let pendingLaunch;
       let fallbackSettled = false;
       const context = {
@@ -72010,6 +72578,9 @@ var TaskManager = class {
             containment,
             ...start ? { start } : {}
           };
+          if (!parallelLaunches)
+            unsettledLaunches.clear();
+          unsettledLaunches.set(pid, { launch: currentLaunch, cleanup: task2.record.processCleanup });
           if (task2.project) {
             upsertProcessCleanupMarkerEntrySync(task2.project, {
               launchId,
@@ -72024,31 +72595,39 @@ var TaskManager = class {
           this.events.append(task2.record.taskId, "process.started", { pid });
           this.persist(task2.record.taskId);
         },
-        onProcessCleanup: (cleanup) => {
+        onProcessCleanup: (cleanup, pid) => {
           if (fallbackSettled)
             return;
-          const containment = cleanup.containment ?? currentLaunch?.containment ?? declaredProcessContainment(adapter);
-          const start = cleanup.start ?? currentLaunch?.start;
+          const launchPid = pid ?? currentLaunch?.pid;
+          const matchingLaunch = unsettledLaunches.get(launchPid)?.launch ?? (pid === void 0 ? currentLaunch : void 0);
+          const containment = cleanup.containment ?? matchingLaunch?.containment ?? declaredProcessContainment(adapter);
+          const start = cleanup.start ?? matchingLaunch?.start;
           const mergedCleanup = {
             ...cleanup,
             containment,
             ...start ? { start } : {}
           };
-          task2.record.processCleanup = mergedCleanup;
+          const launch = matchingLaunch ?? {
+            launchId: randomUUID19(),
+            pid: launchPid,
+            spawnedAt: mergedCleanup.spawnedAt,
+            containment,
+            ...start ? { start } : {}
+          };
+          if (mergedCleanup.verified)
+            unsettledLaunches.delete(launchPid);
+          else
+            unsettledLaunches.set(launchPid, { launch, cleanup: mergedCleanup });
+          const outstanding = unsettledLaunches.values().next().value;
+          task2.record.processCleanup = outstanding?.cleanup ?? mergedCleanup;
+          if (outstanding?.launch.pid !== void 0)
+            task2.record.pid = outstanding.launch.pid;
           if (task2.project) {
             if (mergedCleanup.verified) {
-              if (currentLaunch) {
-                removeProcessCleanupMarkerEntrySync(task2.project, currentLaunch.launchId);
+              if (matchingLaunch) {
+                removeProcessCleanupMarkerEntrySync(task2.project, matchingLaunch.launchId);
               }
             } else {
-              const launch = currentLaunch ?? {
-                launchId: randomUUID19(),
-                pid: typeof task2.record.pid === "number" ? task2.record.pid : void 0,
-                spawnedAt: mergedCleanup.spawnedAt,
-                containment,
-                ...start ? { start } : {}
-              };
-              currentLaunch = launch;
               upsertProcessCleanupMarkerEntrySync(task2.project, {
                 launchId: launch.launchId,
                 taskId: task2.record.taskId,
@@ -72088,7 +72667,7 @@ var TaskManager = class {
             fallbackSettled = true;
             cleanup();
             const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-            const launch = currentLaunch ?? {
+            const launch = unsettledLaunches.values().next().value?.launch ?? currentLaunch ?? {
               launchId: randomUUID19(),
               pid: void 0,
               spawnedAt: new Date(processStartedAtMs ?? Date.now()).toISOString(),
@@ -72379,6 +72958,23 @@ var TaskManager = class {
       status2 = task2.termination;
       code = status2 === "timeout" ? "TASK_TIMEOUT" : "TASK_CANCELLED";
       message = status2 === "timeout" ? "Task execution timed out" : "Task cancelled";
+    }
+    const execution = task2.record.execution;
+    if (execution?.provider === "opencode" && task2.record.effort !== void 0) {
+      const receipt = typeof task2.record.result === "object" && task2.record.result !== null && !Array.isArray(task2.record.result) ? task2.record.result : void 0;
+      const effort = task2.pendingOpenCodeEffort;
+      if (status2 === "completed" && effort !== void 0 && task2.record.processCleanup?.verified === true && receipt) {
+        task2.record.execution = { ...execution, observed: { ...execution.observed, effort } };
+        task2.record.result = { ...receipt, effectiveEffort: effort, effortVerification: "confirmed" };
+      } else {
+        delete execution.observed.effort;
+        if (receipt) {
+          delete receipt.effectiveEffort;
+          if (receipt.effortVerification === "confirmed")
+            delete receipt.effortVerification;
+        }
+      }
+      delete task2.pendingOpenCodeEffort;
     }
     task2.record.status = status2;
     task2.record.completedAt = (/* @__PURE__ */ new Date()).toISOString();

@@ -53,6 +53,7 @@ const executionIdentitySchema = z.object({
   observed: z.object({
     model: z.string().min(1).max(256).nullable(),
     status: z.enum(['observed', 'not-observable']),
+    effort: effortSchema.optional(),
   }).strict(),
 }).strict();
 const deniedReadsSchema = z.object({
