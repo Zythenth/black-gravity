@@ -1,58 +1,11 @@
-import { readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-
-// Approximate Windows runner seconds, taken from the per-test durations of a recent main CI run; files not listed weigh 5. Weights only balance the shards, never select which tests run.
-const TEST_WEIGHTS = {
-  bridge: 461,
-  'windows-recovery': 274,
-  'line-endings': 183,
-  'workflow-runtime': 173,
-  'agy-execution-adapter': 162,
-  'fixed-workspace-review-fixes': 160,
-  features: 152,
-  'portable-node': 139,
-  inbox: 125,
-  'persistence-redaction': 115,
-  'windows-mcp': 110,
-  'file-protection': 105,
-  'wait-profiles': 105,
-  'fixed-workspace': 90,
-  'integration-policy': 90,
-  'windows-executor': 89,
-  mcp: 66,
-  'host-git': 48,
-  'windows-permissions': 48,
-  'execution-identity': 42,
-  'agy-projects': 40,
-  'wait-command': 41,
-  'agent-policy-runtime': 40,
-  'subprocess-robustness': 40,
-  'peer-input': 38,
-  'skills-api': 35,
-  'windows-lpac-canonical': 35,
-  artifacts: 33,
-  'craft-runtime': 32,
-  'wait-command-multi': 30,
-  'project-memory-runtime': 28,
-  'tool-events': 24,
-  'windows-aliases': 24,
-  'group-runtime': 18,
-  'execution-contract': 16,
-  'specialist-runtime': 13,
-  'state-directory-degraded': 13,
-  'execution-policy': 12,
-  'linux-executor': 11,
-  'security-integration': 11,
-  'state-migration': 11,
-  'windows-runtime': 11,
-  'task-results': 10,
-  'windows-dos': 10,
-};
+import path from 'node:path';
+import { builtTestFiles, loadTestWeights, WINDOWS_PACKAGE_TASK } from './generate-test-weights.mjs';
+import { WINDOWS_EXECUTOR_TEST_FILE, WINDOWS_LPAC_GIT_FLAG, withoutWindowsLpacGitFlag } from './require-windows-lpac-git.mjs';
 
 // Work outside the test files. On Windows each task weighs like a file and runs in the shard that receives it, after that shard's tests; on other platforms there are none, and --list shows the plan of the current platform.
 const FIXED_TASKS = [
-  { name: 'test:package', weight: 399, command: 'npm run test:package', shell: true, dropEnv: ['BRIDGE_WINDOWS_NODE_RUNTIME'] },
-  { name: 'windows-executor-lpac-git', weight: 12, command: process.execPath, args: ['--test', '--test-name-pattern=Windows executor stages real Git inside LPAC', 'dist/tests/windows-executor.test.js'] },
+  { name: WINDOWS_PACKAGE_TASK, command: 'npm run test:package', dropEnv: ['BRIDGE_WINDOWS_NODE_RUNTIME'] },
 ];
 
 const [indexArg, totalArg, modeArg] = process.argv.slice(2);
@@ -67,7 +20,7 @@ if (!validArgCount || !/^[1-9]\d*$/.test(indexArg ?? '') || !/^[1-9]\d*$/.test(t
 
 let files;
 try {
-  files = readdirSync('dist/tests').filter(name => name.endsWith('.test.js')).sort();
+  files = builtTestFiles();
 } catch {
   files = [];
 }
@@ -76,17 +29,27 @@ if (!files.length) {
   process.exit(1);
 }
 
-const fileKeys = new Set(files.map(name => name.slice(0, -8)));
-const obsolete = Object.keys(TEST_WEIGHTS).filter(key => !fileKeys.has(key));
-if (obsolete.length) {
-  console.error(`Chaves obsoletas na tabela de pesos: ${obsolete.join(', ')}`);
+const childEnv = withoutWindowsLpacGitFlag(process.env);
+const requireWindowsLpacGit = process.env[WINDOWS_LPAC_GIT_FLAG] === '1';
+if (requireWindowsLpacGit && !files.includes(path.basename(WINDOWS_EXECUTOR_TEST_FILE))) {
+  console.error(`Required Windows LPAC Git test file missing from the discovered suite: ${WINDOWS_EXECUTOR_TEST_FILE}`);
   process.exit(1);
 }
 
-const activeTasks = process.platform === 'win32' ? FIXED_TASKS : [];
+const isWindows = process.platform === 'win32';
+// On other local platforms, validated Linux weights are a scheduling proxy, not local measurements.
+let testWeights;
+try {
+  testWeights = loadTestWeights(files)[isWindows ? 'win32' : 'linux'];
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+
+const activeTasks = isWindows ? FIXED_TASKS : [];
 const items = [
-  ...files.map(name => ({ name, weight: TEST_WEIGHTS[name.slice(0, -8)] ?? 5 })),
-  ...activeTasks.map(task => ({ name: task.name, weight: task.weight, task })),
+  ...files.map(name => ({ name, weight: testWeights[name.slice(0, -8)] })),
+  ...activeTasks.map(task => ({ name: task.name, weight: testWeights[task.name], task })),
 ].sort((a, b) => b.weight - a.weight || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
 const jobs = Array.from({ length: total }, () => ({ load: 0, files: [], tasks: [] }));
@@ -110,7 +73,7 @@ if (listOnly) {
     total,
     files: job.files.map(file => file.slice('dist/tests/'.length)),
     tasks: job.tasks.map(task => task.name),
-    load: job.load,
+    load: job.load / 1000,
   }));
   process.exit(0);
 }
@@ -120,7 +83,7 @@ if (!job.files.length && !job.tasks.length) {
   process.exit(0);
 }
 
-const minutes = (job.load / 60).toFixed(1);
+const minutes = (job.load / 60_000).toFixed(1);
 const taskSummary = job.tasks.length ? ` e ${job.tasks.length} tarefas fixas (${job.tasks.map(task => task.name).join(', ')})` : '';
 console.log(`Job ${index}/${total}: ${job.files.length} arquivos${taskSummary}, carga estimada ${minutes} min`);
 
@@ -129,19 +92,20 @@ function exitStatus(result) {
 }
 
 if (job.files.length) {
-  const status = exitStatus(spawnSync(process.execPath, ['scripts/run-tests.mjs', ...job.files], { stdio: 'inherit' }));
+  const env = requireWindowsLpacGit && job.files.includes(WINDOWS_EXECUTOR_TEST_FILE)
+    ? { ...childEnv, [WINDOWS_LPAC_GIT_FLAG]: '1' }
+    : childEnv;
+  const status = exitStatus(spawnSync(process.execPath, ['scripts/run-tests.mjs', ...job.files], { stdio: 'inherit', env }));
   if (status !== 0) process.exit(status);
 }
 
 for (const task of job.tasks) {
   console.log(`Tarefa fixa: ${task.name}`);
-  const env = { ...process.env };
+  const env = { ...childEnv };
   for (const key of task.dropEnv ?? []) {
     delete env[key];
   }
-  const result = task.shell
-    ? spawnSync(task.command, { stdio: 'inherit', env, shell: true })
-    : spawnSync(task.command, task.args ?? [], { stdio: 'inherit', env });
+  const result = spawnSync(task.command, { stdio: 'inherit', env, shell: true });
   const status = exitStatus(result);
   if (status !== 0) process.exit(status);
 }

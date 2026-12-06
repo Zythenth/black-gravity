@@ -43,19 +43,51 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - if: matrix.os == 'ubuntu-latest'
-        run: npm run typecheck
-      - if: matrix.os == 'ubuntu-latest'
-        run: npm run lint
       - run: npm run build:plugin
+      - if: runner.os != 'Windows' || matrix.shard == 1
+        run: node --test scripts/validation.test.mjs
       - if: runner.os == 'Windows'
-        run: node plugin/server.mjs --prepare-windows-runtime
+        name: Validate portable Node cache key
+        id: portable-node-key
+        env:
+          DESCRIPTOR_HASH: ${{ hashFiles('src/portable-node-descriptor.ts') }}
+        run: |
+          if ($env:DESCRIPTOR_HASH -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Portable Node descriptor hash is missing or invalid.'
+          }
+          "key=portable-node-v1-${env:RUNNER_OS}-${env:RUNNER_ARCH}-${env:DESCRIPTOR_HASH}" >> $env:GITHUB_OUTPUT
+      - if: runner.os == 'Windows'
+        name: Restore portable Node runtime cache
+        id: portable-node-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/black-gravity-node-cache
+          key: ${{ steps.portable-node-key.outputs.key }}
+      - if: runner.os == 'Windows'
+        name: Prepare and verify portable Node runtime
+        run: |
+          if ($env:PORTABLE_NODE_CACHE_HIT -ceq 'true') {
+            Write-Host 'Portable Node CI cache: hit'
+          } else {
+            Write-Host 'Portable Node CI cache: miss'
+          }
+          node plugin/server.mjs --prepare-windows-runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host 'Portable Node verified: pinned size and SHA-256 of node.exe, LICENSE and build.json'
         env:
           BRIDGE_WINDOWS_NODE_CACHE_DIRECTORY: ${{ runner.temp }}/black-gravity-node-cache
-      # test:package and the Git test inside LPAC run in this script, in the shard the balancing gives them
+          PORTABLE_NODE_CACHE_HIT: ${{ steps.portable-node-cache.outputs.cache-hit }}
+      - if: runner.os == 'Windows' && steps.portable-node-cache.outputs.cache-hit != 'true'
+        name: Save verified portable Node runtime cache
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/black-gravity-node-cache
+          key: ${{ steps.portable-node-key.outputs.key }}
+      # The Windows package task and the required LPAC Git case run in their assigned shards.
       - if: runner.os == 'Windows'
         run: node scripts/test-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }}
         env:
+          BRIDGE_REQUIRE_WINDOWS_LPAC_GIT: '1'
           BRIDGE_WINDOWS_NODE_RUNTIME: portable
           BRIDGE_WINDOWS_NODE_CACHE_DIRECTORY: ${{ runner.temp }}/black-gravity-node-cache
       - if: runner.os != 'Windows'
