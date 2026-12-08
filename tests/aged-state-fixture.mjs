@@ -37,8 +37,18 @@ const config = loadConfig({
 });
 const mockPath = fileURLToPath(new URL('./mock-agy.mjs', import.meta.url));
 class Adapter extends CliAdapter {
-  spawnTask(options, model, cwd) {
-    if (!options.group) return super.spawnTask(options, model, cwd);
+  groupReadOnly = false;
+
+  async probe(args, timeoutMs) {
+    const result = await super.probe(args, timeoutMs);
+    if (this.groupReadOnly && args.includes('--help') && result.code === 0) {
+      return { ...result, stdout: result.stdout + '\n--settings <json>\n' };
+    }
+    return result;
+  }
+
+  spawnTask(options, model, cwd, agyProjectLaunch) {
+    if (!options.group) return super.spawnTask(options, model, cwd, agyProjectLaunch);
     const child = new EventEmitter(), stdout = new PassThrough(), sessionId = randomUUID();
     Object.assign(child, { stdin: new PassThrough(), stdout, stderr: new PassThrough(), exitCode: null, killed: false, kill() { return true; } });
     setImmediate(() => {
@@ -383,6 +393,8 @@ if (withGroupArg === '1') {
       jobs: [{ key: 'a', owner: 'implementer', dependsOn: [], task: { prompt: 'Inspect A.', mode: 'read-only' } }],
     });
     groupId = group.groupId;
+    adapter.groupReadOnly = true;
+    await adapter.discover();
     manager.groups.start(groupId, group.definitionSha256);
     const deadline = Date.now() + 120000;
     let status = manager.groups.status(groupId);

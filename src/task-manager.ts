@@ -10,11 +10,11 @@ import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from '.
 import { validateProjectRoot, listProjectFiles } from './isolation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { lstat, readdir } from 'node:fs/promises';
+import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { AgyProjectStore, planAgyProjectLaunch, verifyAgyProjectCreation, verifyAgyProjectPostLaunch, type AgyProjectBinding } from './agy-projects.js';
-import { EXECUTION_POLICY_PATHS, readExecutionPolicyReceipt, readReceiptEditsSync, removeMcpConfigWitness, removeStagedExecutionPolicyHelpers, type ReceiptEdit } from './execution-policy.js';
+import { discardExecutionPolicy, EXECUTION_POLICY_PATHS, readExecutionPolicyReceipt, readReceiptEditsSync, removeMcpConfigWitness, removeStagedExecutionPolicyHelpers, type ReceiptEdit } from './execution-policy.js';
 import { agentPolicySelectionSchema, resolveAgentPolicy, type ResolvedAgentPolicy } from './agent-policy.js';
 import { integrationPreauthorized, type IntegrationApproval } from './integration-policy.js';
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -32,8 +32,8 @@ import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, 
 import { convertCrlfToLf, listCopyFiles, normalizeEditedLineEndings, planLineEndings, restoreByteOrderMarks, restoreCrlfLineEndings, type LineEndingStyle } from './line-endings.js';
 import { assertForbiddenDirectoriesUsable, assertSecretExclusionsUsable, assertAgyPathUsable, assertWindowsNodeCacheDirectoryUsable, assertAntiAiCraftDirectoryUsable, type Config, type ApprovalMode, type ConfigurationIssue, type ConfigurationIssueReason, type TestExecutor } from './config.js';
 import { EventStore } from './event-store.js';
-import { ancestorDirectories, assertManagedCopyPresent, assertTextIsUtf8, checkFenceMarker, createProjectCopy, handoffProjectExecutionPolicyWithProvenMcpConfig, stageProjectExecutionPolicy, verifyManagedCopy, discardProjectCopy, fingerprintProjectCopy, snapshotCopyFiles, integrateProjectCopy, previewProjectCopy, readProjectPatch, verifyReadOnlyCopy, editableCopyFiles, validRelative, writeLineEndingConversions, readLineEndingConversions, readLineEndingConversionsMarker, clearLineEndingConversions, readProcessCleanupMarkerSync, upsertProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntriesSync, inspectOpenCodeWriteIdentity, type ChangePreview, type ProcessCleanupMarker, type ProcessCleanupMarkerEntry, type ProjectCopy } from './isolation.js';
-import { assertNoLinkAncestrySync, canonicalWorkspacePaths, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
+import { ancestorDirectories, assertManagedCopyPresent, assertTextIsUtf8, checkFenceMarker, createProjectCopy, handoffProjectExecutionPolicyWithProvenMcpConfig, stageProjectExecutionPolicy, verifyManagedCopy, discardProjectCopy, fingerprintProjectCopy, snapshotCopyFiles, snapshotReadOnlyCopy, integrateProjectCopy, previewProjectCopy, readProjectPatch, verifyReadOnlyCopy, editableCopyFiles, validRelative, writeLineEndingConversions, readLineEndingConversions, readLineEndingConversionsMarker, clearLineEndingConversions, readProcessCleanupMarkerSync, upsertProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntriesSync, inspectOpenCodeWriteIdentity, type ChangePreview, type ProcessCleanupMarker, type ProcessCleanupMarkerEntry, type ProjectCopy } from './isolation.js';
+import { assertNoLinkAncestrySync, canonicalWorkspacePaths, invalidateWorkspaceOccupant, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
 import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
 import { BridgeError, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
@@ -119,8 +119,10 @@ const TAMPER_ERROR_CODES = new Set([
   OPENCODE_COPY_DAMAGED,
   'AGENT_CONFIG_IN_COPY',
   'EXECUTION_POLICY_VERIFICATION_FAILED',
+  'EXECUTION_POLICY_CLEANUP_FAILED',
   'PROVIDED_SKILL_CHANGED',
   'SKILL_VERIFICATION_FAILED',
+  'READ_ONLY_COPY_UNVERIFIED',
 ]);
 const NON_RESUMABLE_ERROR_CODES = new Set([
   ...TAMPER_ERROR_CODES,
@@ -1270,7 +1272,7 @@ export class TaskManager {
   }
 
   private checkAgentPolicySnapshot(saved: ResolvedAgentPolicy): ResolvedAgentPolicy {
-    const current = resolveAgentPolicy({ allowedTools: saved.nativeTools, mcpServers: saved.mcpServers.map(server => ({ serverId: server.serverId, tools: server.tools })) }, this.config.allowedAgyTools, this.config.mcpCatalog, saved.mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb');
+    const current = resolveAgentPolicy({ allowedTools: saved.nativeTools, mcpServers: saved.mcpServers.map(server => ({ serverId: server.serverId, tools: server.tools })) }, this.config.allowedAgyTools, this.config.mcpCatalog, saved.mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb', saved.readOnlyDefault);
     if (current.sha256 !== saved.sha256) throw new BridgeError('AGENT_POLICY_CHANGED', 'The human-configured tool catalog or ceiling changed; start a new task');
     return structuredClone(saved);
   }
@@ -1515,6 +1517,9 @@ export class TaskManager {
       const role = roleSchema.parse(options.role ?? previous?.record.role ?? 'implementer');
       const roleDefinition = previous?.record.roleDefinition ?? initialRoleDefinition ?? resolveRole(role, this.config.customRoles);
       const mode = options.mode ?? previous?.record.mode ?? (roleDefinition.baseRole === 'implementer' ? 'write' : 'read-only');
+      if (previous?.record.mode === 'read-only' && executor instanceof AgyExecutionAdapter && !previous.record.agentPolicy) {
+        throw new BridgeError('AGENT_POLICY_CHANGED', 'This legacy read-only session has no enforced policy; start a new read-only task');
+      }
       if (model && mode === 'write' && executor instanceof OpenCodeExecutionAdapter) {
         await validateStateSeparation(workingDirectory, this.config.stateDirectory);
         if (roleDefinition.baseRole !== 'implementer') throw new BridgeError('INVALID_ROLE', 'Roles based on planner and reviewer require read-only mode');
@@ -1637,6 +1642,7 @@ export class TaskManager {
       if (roleDefinition.baseRole !== 'implementer' && mode !== 'read-only') throw new BridgeError('INVALID_ROLE', 'Roles based on planner and reviewer require read-only mode');
       if (roleDefinition.baseRole !== 'implementer' && options.outputSchema !== undefined) throw new BridgeError('INVALID_ROLE', 'Structured output schema requires an implementer base role');
       if (!['write', 'read-only'].includes(mode)) throw new BridgeError('INVALID_MODE', 'mode must be write or read-only');
+      if (mode === 'read-only' && options.nativeTest) throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with a CLI conversation');
       if (!(executor instanceof AgyExecutionAdapter)) {
         delete options.allowedTools;
         delete options.mcpServers;
@@ -1646,13 +1652,13 @@ export class TaskManager {
       } else if (options.allowedTools !== undefined || options.mcpServers !== undefined) {
         const selection = agentPolicySelectionSchema.parse({ allowedTools: options.allowedTools, mcpServers: options.mcpServers });
         options.agentPolicy = resolveAgentPolicy(selection, this.config.allowedAgyTools, this.config.mcpCatalog, mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb');
-      } else if (contextSource?.record.agentPolicy) {
+      } else if (contextSource?.record.agentPolicy && !contextSource.record.agentPolicy.readOnlyDefault) {
         const source = contextSource.record.agentPolicy;
         options.agentPolicy = resolveAgentPolicy({ allowedTools: source.nativeTools.filter(tool => mode !== 'read-only' || ['finish', 'view_file'].includes(tool)),
           mcpServers: source.mcpServers.flatMap(server => { const tools = server.tools.filter(name => mode !== 'read-only' || this.config.mcpCatalog.find(entry => entry.id === server.serverId)?.tools.some(tool => tool.name === name && tool.readOnly)); return tools.length ? [{ serverId: server.serverId, tools }] : []; }) },
           this.config.allowedAgyTools, this.config.mcpCatalog, mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb');
-      } else if (this.config.enforceAgentPolicy) {
-        options.agentPolicy = resolveAgentPolicy({}, this.config.allowedAgyTools, this.config.mcpCatalog, mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb');
+      } else if (mode === 'read-only' || this.config.enforceAgentPolicy) {
+        options.agentPolicy = resolveAgentPolicy({}, this.config.allowedAgyTools, this.config.mcpCatalog, mode, '28c48913-763e-4ced-aee4-3fe6f0dd25eb', !this.config.enforceAgentPolicy);
       } else delete options.agentPolicy;
       if (previous && mode !== previous.record.mode) throw new BridgeError('INVALID_MODE', 'A resumed task must retain its original mode');
       if (this.queue.length >= this.config.maxQueuedTasks) {
@@ -3507,7 +3513,7 @@ export class TaskManager {
     code?: string,
     message?: string,
   ): { status: 'completed' | 'failed' | 'cancelled' | 'timeout'; code?: string; message?: string } {
-    if (code === OPENCODE_COPY_DAMAGED) return { status: 'failed', code, message };
+    if (this.mustFailCopyIntegrity(task, code)) return { status: 'failed', code, message };
     if (task.termination && status !== task.termination) {
       status = task.termination;
       code = status === 'timeout' ? 'TASK_TIMEOUT' : 'TASK_CANCELLED';
@@ -3603,11 +3609,28 @@ export class TaskManager {
     record.startedAt = new Date().toISOString();
     this.events.append(record.taskId, 'task.started', {});
     let native: Awaited<ReturnType<typeof prepareNativeTest>> | undefined;
-    let readOnlyBaseline: Map<string, string> | undefined;
     let policyReceiptOffset = 0;
     let preparationInfo: { preparationMs: number; scopeSha256?: string } | undefined;
+    const policyPreparation: {
+      project?: ProjectCopy;
+      rollbackHelpers?: () => Promise<void>;
+      receiptOffset?: number;
+    } = {};
+    const checkPolicyPreparationTermination = () => {
+      if (task.termination === 'timeout') throw new BridgeError('TASK_TIMEOUT', 'Task execution timed out');
+      if (task.termination === 'cancelled') throw new BridgeError('TASK_CANCELLED', 'Task cancelled');
+    };
     try {
       const executor = this.taskExecutor(record);
+      const isAgyReadOnly = record.mode === 'read-only' && executor instanceof AgyExecutionAdapter;
+      if (isAgyReadOnly) {
+        checkPolicyPreparationTermination();
+        const role = record.roleDefinition ?? resolveRole(record.role ?? 'implementer');
+        const request = this.delegatedRequest(record, task.options, record.workingDirectory, task.options.prompt);
+        const error = await executor.checkLaunchCapabilities(request, role.baseRole);
+        checkPolicyPreparationTermination();
+        if (error) throw new BridgeError(error.code, error.message);
+      }
       if (record.mode === 'write' && executor instanceof OpenCodeExecutionAdapter) {
         await validateStateSeparation(record.workingDirectory, this.config.stateDirectory);
         executor.assertWriteSource(record.workingDirectory);
@@ -3623,6 +3646,49 @@ export class TaskManager {
             stateDirectory: this.config.stateDirectory,
             executionId: record.taskId,
             readOnlyRoots: task.options.craft ? [path.join(task.options.craft.root, 'skills')] : [],
+          }
+        : undefined;
+      const verifyCopyPolicy = async (project: ProjectCopy) => {
+        await verifyManagedCopy(project);
+        if (project.executionPolicy?.policy.sha256 !== task.options.agentPolicy?.sha256) {
+          throw new BridgeError('AGENT_POLICY_CHANGED', 'Copy policy does not match the task snapshot');
+        }
+      };
+      const clearPolicyHelpers = async (project: ProjectCopy) => {
+        await removeStagedExecutionPolicyHelpers(project.copyDirectory);
+        project.executionPolicy = undefined;
+        project.executionStateDirectory = undefined;
+      };
+      const stagePolicy = async (project: ProjectCopy, replace = false) => {
+        if (!policyStageOptions) throw new BridgeError('AGENT_POLICY_CHANGED', 'Copy policy does not match the task snapshot');
+        if (replace) await clearPolicyHelpers(project);
+        await stageProjectExecutionPolicy(project, policyStageOptions, this.config);
+      };
+      const verifyPreparedReadOnlyPolicy = async (project: ProjectCopy) => {
+        await verifyCopyPolicy(project);
+        const policy = project.executionPolicy;
+        if (policy?.executionId !== record.taskId) throw new BridgeError('AGENT_POLICY_CHANGED', 'Copy policy does not match the task snapshot');
+        policyPreparation.receiptOffset = (await readExecutionPolicyReceipt(policy, project.executionStateDirectory ?? this.config.stateDirectory)).nextOffset;
+      };
+      const prepareReadOnlyPolicy = isAgyReadOnly
+        ? async (project: ProjectCopy, replace = false) => {
+            if (!replace) await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
+            checkPolicyPreparationTermination();
+            if (replace) {
+              const restoreLegacyHelpers = project.workspaceStateDirectory ? undefined : await this.preserveLegacyPolicyHelpers(project);
+              checkPolicyPreparationTermination();
+              policyPreparation.rollbackHelpers = restoreLegacyHelpers;
+              await clearPolicyHelpers(project);
+              policyPreparation.rollbackHelpers = async () => {
+                await removeStagedExecutionPolicyHelpers(project.copyDirectory);
+                await restoreLegacyHelpers?.();
+              };
+            }
+            policyPreparation.project = project;
+            checkPolicyPreparationTermination();
+            await stagePolicy(project);
+            await verifyPreparedReadOnlyPolicy(project);
+            checkPolicyPreparationTermination();
           }
         : undefined;
 
@@ -3649,6 +3715,14 @@ export class TaskManager {
             await verifyManagedCopy(task.project);
             await ensureAgentGuard(task.project, record.mode ?? 'write');
             await assertNoAgentConfigInCopy(task.project, record.mode ?? 'write');
+            if (prepareReadOnlyPolicy) {
+              // Restaging replaces the prior occupant's helpers. Only fence it once its archive can take over custody.
+              await this.loadArchiveForTask(resumeSource, true);
+              await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
+              checkPolicyPreparationTermination();
+              invalidateWorkspaceOccupant(canonical, record.workingDirectory, 'prepare');
+              await prepareReadOnlyPolicy(task.project, true);
+            }
             const preparationMs = Math.round((performance.now() - livePrepStartMs) * 1000) / 1000;
             if (meta) {
               writeWorkspaceMetadata(metaFile, {
@@ -3684,6 +3758,8 @@ export class TaskManager {
               targetTaskId: record.taskId,
               targetLineageId: task.project.lineageId ?? resumeSource?.project?.lineageId ?? randomUUID(),
               limits: this.config,
+              checkBeforeInvalidate: isAgyReadOnly ? checkPolicyPreparationTermination : undefined,
+              prepareBeforePublish: prepareReadOnlyPolicy,
             });
             restoredTreeSha256 = this.archiveManifestAllFilesEligible(restored.archive.manifest)
               ? restored.archive.manifest.treeSha256
@@ -3695,23 +3771,18 @@ export class TaskManager {
             });
           }
           // Every resumed turn gets its own immutable execution policy receipt keyed by record.taskId.
-          if (policyStageOptions && task.project.executionPolicy?.executionId !== record.taskId) {
+          if (!prepareReadOnlyPolicy && policyStageOptions && task.project.executionPolicy?.executionId !== record.taskId) {
             await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
-            await removeStagedExecutionPolicyHelpers(task.project.copyDirectory);
-            task.project.executionPolicy = undefined;
-            task.project.executionStateDirectory = undefined;
-            await stageProjectExecutionPolicy(task.project, policyStageOptions, this.config);
+            await stagePolicy(task.project, true);
           }
         } else {
           // Legacy temp copy resume path
           await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
           await verifyManagedCopy(task.project);
+          if (prepareReadOnlyPolicy) await prepareReadOnlyPolicy(task.project, true);
           task.workspacePrepared = true;
-          if (policyStageOptions && task.project.executionPolicy?.executionId !== record.taskId) {
-            await removeStagedExecutionPolicyHelpers(task.project.copyDirectory);
-            task.project.executionPolicy = undefined;
-            task.project.executionStateDirectory = undefined;
-            await stageProjectExecutionPolicy(task.project, policyStageOptions, this.config);
+          if (!prepareReadOnlyPolicy && policyStageOptions && task.project.executionPolicy?.executionId !== record.taskId) {
+            await stagePolicy(task.project, true);
           }
         }
       } else if (task.options.contextTaskId && !task.project) {
@@ -3732,6 +3803,8 @@ export class TaskManager {
           targetTaskId: record.taskId,
           targetLineageId: lineageId,
           limits: this.config,
+          checkBeforeInvalidate: isAgyReadOnly ? checkPolicyPreparationTermination : undefined,
+          prepareBeforePublish: prepareReadOnlyPolicy,
         });
         task.workspacePrepared = true;
         preparationInfo = { preparationMs: restored.preparationMs, scopeSha256: restored.scopeSha256 };
@@ -3742,8 +3815,8 @@ export class TaskManager {
           ...(inheritedFailure ? { modelProofFailure: inheritedFailure } : {}),
         });
         this.events.append(record.taskId, 'copy.created', { copyDirectory: task.project.copyDirectory });
-        if (policyStageOptions) {
-          await stageProjectExecutionPolicy(task.project, policyStageOptions, this.config);
+        if (!prepareReadOnlyPolicy && policyStageOptions) {
+          await stagePolicy(task.project);
         }
       } else if (!task.project) {
         await this.ensureRootReadyForReuse(record.workingDirectory, {
@@ -3766,6 +3839,11 @@ export class TaskManager {
               stateDirectory: this.config.stateDirectory,
               lineageId,
               taskId: record.taskId,
+              ...(isAgyReadOnly ? {
+                checkBeforeInvalidate: checkPolicyPreparationTermination,
+                prepareBeforePublish: verifyPreparedReadOnlyPolicy,
+                checkBeforePublish: checkPolicyPreparationTermination,
+              } : {}),
               onPrepared: info => { preparationInfo = info; },
             },
           );
@@ -3778,12 +3856,15 @@ export class TaskManager {
         }
       }
 
-      if (policyStageOptions && !task.project.executionPolicy) {
-        await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
-        await stageProjectExecutionPolicy(task.project, policyStageOptions, this.config);
+      policyPreparation.rollbackHelpers = undefined;
+      policyPreparation.project = undefined;
+      if (policyPreparation.receiptOffset === undefined) {
+        if (policyStageOptions && !task.project.executionPolicy) {
+          await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
+          await stagePolicy(task.project);
+        }
+        await verifyCopyPolicy(task.project);
       }
-      await verifyManagedCopy(task.project);
-      if (task.project.executionPolicy?.policy.sha256 !== task.options.agentPolicy?.sha256) throw new BridgeError('AGENT_POLICY_CHANGED', 'Copy policy does not match the task snapshot');
       record.providedSkills = task.project.providedSkills;
       task.options.providedSkills = task.project.providedSkills;
       delete task.options.skills;
@@ -3800,12 +3881,12 @@ export class TaskManager {
             }
           : {}),
       });
-      if (record.handoff && !task.options.sessionId && !task.options.resumeFromTaskId) {
+      const newHandoff = !task.options.sessionId && !task.options.resumeFromTaskId;
+      if (record.handoff && (newHandoff || record.mode === 'read-only')) {
         if (await fingerprintProjectCopy(task.project, this.config) !== record.handoff.treeSha256 ||
           (await previewProjectCopy(task.project, this.config)).sha256 !== record.handoff.patchSha256) throw new BridgeError('CONTEXT_CHANGED', 'Queued context copy changed before execution');
-        this.events.append(record.taskId, 'context.copied', { sourceTaskId: record.handoff.sourceTaskId, treeSha256: record.handoff.treeSha256 });
+        if (newHandoff) this.events.append(record.taskId, 'context.copied', { sourceTaskId: record.handoff.sourceTaskId, treeSha256: record.handoff.treeSha256 });
       }
-      if (record.mode === 'read-only' && record.handoff) readOnlyBaseline = await snapshotCopyFiles(task.project, this.config);
       if (task.termination) { await this.finalizeTask(task, task.termination); return; }
       if (task.options.nativeTest) {
         const preview = await previewProjectCopy(task.project, this.config);
@@ -3815,7 +3896,8 @@ export class TaskManager {
         task.nativeTest = { nonce: native.nonce, commandLine: native.commandLine, attempts: [], steps: new Set() };
       }
       if (task.project.executionPolicy) {
-        policyReceiptOffset = (await readExecutionPolicyReceipt(task.project.executionPolicy, task.project.executionStateDirectory ?? this.config.stateDirectory)).nextOffset;
+        policyReceiptOffset = policyPreparation.receiptOffset ??
+          (await readExecutionPolicyReceipt(task.project.executionPolicy, task.project.executionStateDirectory ?? this.config.stateDirectory)).nextOffset;
         task.editReceipts = { offset: policyReceiptOffset, pending: new Map(), ambiguous: new Set() };
       } else task.editReceipts = undefined;
       const isAgyExecutor = this.taskExecutor(record) instanceof AgyExecutionAdapter;
@@ -3901,7 +3983,6 @@ export class TaskManager {
         }
         return;
       }
-      if (record.mode === 'read-only') await verifyReadOnlyCopy(task.project, readOnlyBaseline);
       if (execResult.status !== 'completed') {
         const nonCompleteError = this.resultFailure(task, execResult);
         await this.finalizeTask(task, this.terminalStateFromResult(task, execResult), nonCompleteError.code, nonCompleteError.message);
@@ -3927,6 +4008,23 @@ export class TaskManager {
       this.recordToolErrors(task, execResult.toolErrors);
       await this.finalizeTask(task, 'completed');
     } catch (error) {
+      if (!task.workspacePrepared && (policyPreparation.project || policyPreparation.rollbackHelpers)) {
+        const policy = policyPreparation.project?.executionPolicy;
+        const executionStateDirectory = policyPreparation.project?.executionStateDirectory ?? this.config.stateDirectory;
+        const gitCleanupUnverified = error instanceof BridgeError && error.code === 'GIT_CLEANUP_UNVERIFIED';
+        const cleanup = await Promise.allSettled([
+          gitCleanupUnverified ? undefined : policyPreparation.rollbackHelpers?.(),
+          Promise.resolve().then(() => {
+            if (policy?.executionId === record.taskId) return discardExecutionPolicy(policy, executionStateDirectory);
+          }),
+        ]);
+        task.project = undefined;
+        const failures = cleanup.flatMap(result => result.status === 'rejected' ? [formatExecutorFailure(result.reason)] : []);
+        if (failures.length) {
+          error = new BridgeError('EXECUTION_POLICY_CLEANUP_FAILED',
+            `${formatExecutorFailure(error)}; failed to clean up unpublished execution policy: ${failures.join('; ')}`);
+        }
+      }
       this.clearTaskHandles(task);
       await native?.cleanup().catch(() => {});
       native = undefined;
@@ -3936,6 +4034,35 @@ export class TaskManager {
       await native?.cleanup().catch(() => {});
       this.releaseTaskExecutionSlot(task);
     }
+  }
+
+  private async preserveLegacyPolicyHelpers(project: ProjectCopy): Promise<() => Promise<void>> {
+    // A legacy copy has no checkpoint fallback; retain its verified helpers without touching its receipt.
+    const previous = { ...project };
+    const helpers: Array<{ file: string; bytes: Buffer; mode: number }> = [];
+    for (const relative of EXECUTION_POLICY_PATHS) {
+      const file = path.join(project.copyDirectory, relative);
+      assertNoLinkAncestrySync(file);
+      const stat = await lstat(file).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!stat) continue;
+      if (!stat.isFile() || stat.nlink !== 1) {
+        throw new BridgeError('EXECUTION_POLICY_VERIFICATION_FAILED', 'Legacy execution policy helper is not a regular file');
+      }
+      helpers.push({ file, bytes: await readFile(file), mode: stat.mode & 0o777 });
+    }
+    return async () => {
+      for (const { file, bytes, mode } of helpers) {
+        assertNoLinkAncestrySync(file);
+        await writeFile(file, bytes, { flag: 'wx', mode }).catch(error => {
+          // If removal stopped midway, leave any surviving prior helper in place and verify it below.
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        });
+      }
+      await verifyManagedCopy(previous);
+    };
   }
 
   private sameProvidedSkills(
@@ -4563,6 +4690,26 @@ export class TaskManager {
     }
   }
 
+  private delegatedRequest(
+    record: TaskRecord,
+    options: RunOptions,
+    workingDirectory: string,
+    prompt: string,
+    repair?: boolean,
+  ): ExecutionRequest {
+    return {
+      taskId: record.taskId,
+      prompt,
+      workingDirectory,
+      role: options.role ?? record.role ?? 'implementer',
+      model: record.model,
+      effort: options.effort,
+      session: options.sessionId ? { id: options.sessionId } : undefined,
+      mode: record.mode ?? 'write',
+      outputSchema: repair || options.nativeTest ? undefined : options.outputSchema,
+    };
+  }
+
   private async runDelegatedStep(
     task: InternalTask,
     options: RunOptions,
@@ -4577,6 +4724,9 @@ export class TaskManager {
     const mode = record.mode ?? 'write';
     const executor = this.taskExecutor(record);
     const isAgyExecutor = executor instanceof AgyExecutionAdapter;
+    if (isAgyExecutor && mode === 'read-only' && options.agentPolicy) {
+      this.checkAgentPolicySnapshot(options.agentPolicy);
+    }
     const openCodeWrite = executor instanceof OpenCodeExecutionAdapter && mode === 'write';
     if (openCodeWrite) this.assertNoOpenCodeDamage(project);
     const role = record.roleDefinition ?? resolveRole(record.role ?? 'implementer');
@@ -4622,17 +4772,7 @@ export class TaskManager {
     let stepTimer: NodeJS.Timeout | undefined;
     let stepDeadlineAt: number | undefined;
     let hookResultSeen = false;
-    const request: ExecutionRequest = {
-      taskId: record.taskId,
-      prompt,
-      workingDirectory: project.copyDirectory,
-      role: role.name,
-      model: record.model,
-      effort: options.effort,
-      session: options.sessionId ? { id: options.sessionId } : undefined,
-      mode,
-      outputSchema: config.repair || options.nativeTest ? undefined : options.outputSchema,
-    };
+    const request = this.delegatedRequest(record, options, project.copyDirectory, prompt, config.repair);
     const startStepTimer = () => {
       if (!task.timer) {
         const timeoutMs = (options.timeoutSeconds ?? this.config.defaultTimeoutSeconds) * 1000;
@@ -4651,9 +4791,55 @@ export class TaskManager {
         this.captureMessages(task, (structuredOutput as { summary: string }).summary, 'structured-final', true);
       }
     };
-    let result: ExecutionResult;
+    const retainResult = (result: ExecutionResult): boolean => {
+      const exitCode = (result as Partial<AgyExecutionResult>).exitCode;
+      if (exitCode !== undefined) record.exitCode = exitCode;
+      else if (!hookResultSeen && result.status === 'completed' && record.exitCode === undefined) record.exitCode = 0;
+      if (result.session && !record.sessionId) record.sessionId = result.session.id;
+      const delivery = result.promptDelivery;
+      const expectedTransport = isAgyExecutor ? 'agy-stream-json-stdin' : isOpenCodeDelivery ? 'opencode-run-stdin' : undefined;
+      if (delivery && delivery.transport === expectedTransport && delivery.sessionId === record.sessionId) {
+        craftLoad.delivery = delivery;
+        craftLoad.delivered = craftLoad.prepared;
+      }
+      if (result.usage !== undefined && record.usage === undefined) {
+        record.usage = result.usage;
+        record.lastObservedCliUsage = normalizeUsage(result.usage);
+      }
+      if (hookResultSeen || record.result !== undefined) return false;
+      if (result.raw !== undefined) {
+        record.result = sanitizePayload(result.raw).value;
+        if (executor instanceof OpenCodeExecutionAdapter && request.effort !== undefined &&
+            record.result && typeof record.result === 'object' && !Array.isArray(record.result)) {
+          const receipt = record.result as Record<string, unknown>;
+          const { effectiveEffort, processCleanup } = result as OpenCodeExecutionResult;
+          // Keep the evidence private until all task-level checks succeed.
+          delete receipt.effectiveEffort;
+          if (receipt.effortVerification === 'confirmed') delete receipt.effortVerification;
+          if (result.status === 'completed' && effectiveEffort === request.effort && processCleanup?.verified) {
+            task.pendingOpenCodeEffort = effectiveEffort;
+          }
+        }
+      } else if (result.status === 'completed') {
+        record.result = sanitizePayload({
+          status: 'SUCCESS',
+          response: result.response,
+          ...(result.structuredOutput !== undefined ? { structured_output: result.structuredOutput } : {}),
+          ...(result.usage !== undefined ? { usage: result.usage } : {}),
+        }).value;
+      }
+      return result.status === 'completed';
+    };
+    let result: ExecutionResult | undefined;
+    let forwardFinalText = false;
+    let readOnlyBaseline: ReadonlyMap<string, string> | undefined;
+    let readOnlySnapshot: ReadonlyMap<string, string> | undefined;
     try {
       await this.assertCopyCleanupConfirmed(project, { excludeTaskId: record.taskId, lockHeld: true });
+      if (mode === 'read-only') {
+        readOnlyBaseline = record.handoff ? await snapshotCopyFiles(project, this.config) : project.baseline;
+        readOnlySnapshot = await snapshotReadOnlyCopy(project, readOnlyBaseline, this.config);
+      }
       if (executor instanceof AgyExecutionAdapter) {
         let launchedProject: AgyProjectBinding | undefined;
         let creation: Extract<ReturnType<typeof planAgyProjectLaunch>, { mode: 'create' }> | undefined;
@@ -4661,6 +4847,7 @@ export class TaskManager {
         const hooks: AgyExecutionHooks = {
           runOptions: options,
           spawnWorkingDirectory: project.copyDirectory,
+          readOnlyPolicy: mode === 'read-only' ? project.executionPolicy : undefined,
           beforeSpawn: () => this.withAgyProjectLock(record.workingDirectory, () => {
             const check = this.agyProjectCheck(record.workingDirectory);
             const plan = planAgyProjectLaunch({
@@ -4855,6 +5042,7 @@ export class TaskManager {
         }
       }
     } catch (error) {
+      result = undefined;
       if (spawnedPid === undefined) await this.restoreLineEndings(task).catch(() => undefined);
       if (error instanceof TypeError && error.message.startsWith('Execution capability unavailable:')) {
         throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', error.message);
@@ -4867,49 +5055,24 @@ export class TaskManager {
         stepTimer = undefined;
       }
       if (task.executionAbort === controller) task.executionAbort = undefined;
+      if (readOnlySnapshot) {
+        try {
+          if (result !== undefined) forwardFinalText = retainResult(result);
+        } finally {
+          await verifyReadOnlyCopy(project, readOnlyBaseline, readOnlySnapshot, this.config);
+          // A returned pure-adapter result can stand; its cleanup marker still fences the copy.
+          if ((isAgyExecutor || result === undefined) && record.processCleanup?.verified === false) {
+            throw new BridgeError('READ_ONLY_COPY_UNVERIFIED', 'Could not verify the read-only copy after unconfirmed process cleanup');
+          }
+        }
+      }
     }
     if (spawnedPid === undefined) {
       await this.restoreLineEndings(task).catch(() => undefined);
     }
-    const exitCode = (result as Partial<AgyExecutionResult>).exitCode;
-    if (exitCode !== undefined) record.exitCode = exitCode;
-    else if (!hookResultSeen && result.status === 'completed' && record.exitCode === undefined) record.exitCode = 0;
-    if (result.session && !record.sessionId) record.sessionId = result.session.id;
-    const delivery = result.promptDelivery;
-    const expectedTransport = isAgyExecutor ? 'agy-stream-json-stdin' : isOpenCodeDelivery ? 'opencode-run-stdin' : undefined;
-    if (delivery && delivery.transport === expectedTransport && delivery.sessionId === record.sessionId) {
-      craftLoad.delivery = delivery;
-      craftLoad.delivered = craftLoad.prepared;
-    }
-    if (result.usage !== undefined && record.usage === undefined) {
-      record.usage = result.usage;
-      record.lastObservedCliUsage = normalizeUsage(result.usage);
-    }
-    if (!hookResultSeen && record.result === undefined) {
-      if (result.raw !== undefined) {
-        record.result = sanitizePayload(result.raw).value;
-        if (executor instanceof OpenCodeExecutionAdapter && request.effort !== undefined &&
-            record.result && typeof record.result === 'object' && !Array.isArray(record.result)) {
-          const receipt = record.result as Record<string, unknown>;
-          const { effectiveEffort, processCleanup } = result as OpenCodeExecutionResult;
-          // Keep the evidence private until all task-level checks succeed.
-          delete receipt.effectiveEffort;
-          if (receipt.effortVerification === 'confirmed') delete receipt.effortVerification;
-          if (result.status === 'completed' && effectiveEffort === request.effort && processCleanup?.verified) {
-            task.pendingOpenCodeEffort = effectiveEffort;
-          }
-        }
-      } else if (result.status === 'completed') {
-        record.result = sanitizePayload({
-          status: 'SUCCESS',
-          response: result.response,
-          ...(result.structuredOutput !== undefined ? { structured_output: result.structuredOutput } : {}),
-          ...(result.usage !== undefined ? { usage: result.usage } : {}),
-        }).value;
-      }
-      if (result.status === 'completed') {
-        recordFinalText(result.response, result.structuredOutput);
-      }
+    if (!readOnlySnapshot) forwardFinalText = retainResult(result);
+    if (forwardFinalText && result.status === 'completed') {
+      recordFinalText(result.response, result.structuredOutput);
     }
     return { result, styles, boms };
   }
@@ -5122,6 +5285,10 @@ export class TaskManager {
         if (settled) return;
         settled = true;
         cleanup();
+        if (request.mode === 'read-only') {
+          reject(new BridgeError('READ_ONLY_COPY_UNVERIFIED', 'Could not verify the read-only copy while execution was still pending'));
+          return;
+        }
         const reason = task.termination ?? 'cancelled';
         reject(new BridgeError(reason === 'timeout' ? 'TASK_TIMEOUT' : 'TASK_CANCELLED', `Task ${reason}`));
       };
@@ -5191,6 +5358,7 @@ export class TaskManager {
       task.project.executionStateDirectory ?? this.config.stateDirectory,
       receiptOffset,
       record.sessionId,
+      { includeUnboundNonReadDenials: true },
     );
     if (!record.sessionId) {
       throw new BridgeError('AGENT_POLICY_UNVERIFIED', unverifiedMessage);
@@ -5213,8 +5381,13 @@ export class TaskManager {
     }
   }
 
+  private mustFailCopyIntegrity(task: InternalTask, code: string | undefined): boolean {
+    return code === OPENCODE_COPY_DAMAGED || (task.record.mode === 'read-only' && code !== undefined &&
+      (code === 'READ_ONLY_VIOLATION' || TAMPER_ERROR_CODES.has(code)));
+  }
+
   private async finalizeFromError(task: InternalTask, error: unknown, fallbackCode: string): Promise<void> {
-    if (error instanceof BridgeError && error.code === OPENCODE_COPY_DAMAGED) {
+    if (error instanceof BridgeError && this.mustFailCopyIntegrity(task, error.code)) {
       await this.finalizeTask(task, 'failed', error.code, error.message);
       return;
     }
@@ -5369,11 +5542,8 @@ export class TaskManager {
     if (task.record.result && typeof (task.record.result as Record<string, unknown>).error === 'string') {
       (task.record.result as Record<string, unknown>).error = redactDiagnostic((task.record.result as { error: string }).error);
     }
-    if (code !== OPENCODE_COPY_DAMAGED && task.termination && status !== task.termination) {
-      status = task.termination;
-      code = status === 'timeout' ? 'TASK_TIMEOUT' : 'TASK_CANCELLED';
-      message = status === 'timeout' ? 'Task execution timed out' : 'Task cancelled';
-    }
+    // A termination request may arrive while the task is being archived.
+    ({ status, code, message } = this.computeTerminalOutcome(task, status, code, message));
     const execution = task.record.execution;
     if (execution?.provider === 'opencode' && task.record.effort !== undefined) {
       const receipt = typeof task.record.result === 'object' && task.record.result !== null && !Array.isArray(task.record.result)
@@ -5393,8 +5563,6 @@ export class TaskManager {
     }
     task.record.status = status;
     task.record.completedAt = new Date().toISOString();
-    if (status === 'timeout') code = 'TASK_TIMEOUT';
-    if (status === 'cancelled') code = 'TASK_CANCELLED';
     if (code) task.record.error = { code, message: redactDiagnostic(message || code) };
     if (status !== 'completed') this.failPendingInbox(task.project ? this.lineageKey(task) : undefined, task, status === 'cancelled' ? 'cancelled' : 'failed', code ?? 'TASK_NOT_COMPLETED');
     const output = task.record.result as { response?: unknown; structured_output?: { summary?: unknown } } | undefined;
@@ -5583,6 +5751,9 @@ export class TaskManager {
 
   private async recoverInterruptedCheckpointUnderLock(task: InternalTask): Promise<VerifiedTaskArchive> {
     this.assertTaskWritable(task);
+    if (task.record.mode === 'read-only') {
+      throw new BridgeError('READ_ONLY_COPY_UNVERIFIED', 'Cannot verify an interrupted read-only turn without its pre-execution snapshot');
+    }
     const project = task.project;
     if (
       task.record.status !== 'failed' ||

@@ -16,24 +16,28 @@ import type { RunOptions } from '../src/types.js';
 import { clientTask } from '../src/messages.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyChild } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
+
 const question = { kind: 'question', text: 'Which public fixture should be used?' };
 const envelope = '<black-gravity-message>' + JSON.stringify(question) + '</black-gravity-message>';
 class ControlledAdapter extends ControlledCliAdapter {
   constructor(config: Config) { super(config); }
   override async listModels() { return []; }
-  override spawnTask(_options: RunOptions, _model: string | undefined, _cwd: string): ChildProcessWithoutNullStreams {
+  override spawnTask(options: RunOptions, _model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
+    const conversationId = 'controlled-conversation';
     const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), pid: undefined,
       exitCode: null as number | null, killed: false, kill: (_signal?: string) => { clearTimeout(timer); child.exitCode = 0; child.killed = true; child.emit('close', 0); return true; } });
     const emit = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
     queueMicrotask(() => {
-      emit({ event: 'init', conversation_id: 'controlled-conversation' });
+      emit({ event: 'init', conversation_id: conversationId });
       const chunk = JSON.stringify({ event: 'step_update', step_update: { step_index: 3, step_type: 'agent_response', state: 'ACTIVE', text_delta: envelope } }) + '\n';
       child.stdout.write(chunk.slice(0, 40)); child.stdout.write(chunk.slice(40));
       emit({ event: 'step_update', step_update: { step_index: 3, step_type: 'agent_response', state: 'DONE' } });
       emit({ event: 'step_update', step_update: { step_index: 4, step_type: 'tool', state: 'DONE', tool_name: 'view_file', tool_info: { output: 'x'.repeat(8000) } } });
     });
     const timer = setTimeout(() => {
-      emit({ event: 'result', result: { conversation_id: 'controlled-conversation', status: 'SUCCESS', response: envelope + '\n' + 'Public final result '.repeat(3000), usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } } });
+      if (options.agentPolicy && !finishAgyChild(child, cwd, conversationId)) return;
+      emit({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: envelope + '\n' + 'Public final result '.repeat(3000), usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } } });
       child.exitCode = 0; child.emit('close', 0);
     }, 1000);
     return child as unknown as ChildProcessWithoutNullStreams;

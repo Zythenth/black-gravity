@@ -7,13 +7,25 @@ import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { BridgeError, type ResumeContext, type RunOptions } from './types.js';
 import { assertAgyPathUsable, type Config } from './config.js';
-import { roleContract, resolveRole } from './roles.js';
+import { roleContract, resolveRole, type BuiltinRole } from './roles.js';
 import { craftReferenceAliases, PERMANENT_SKILLS } from './craft.js';
 import { validatePrompt } from './validation.js';
 import { terminateSubprocess, processError, redactDiagnostic, registerOwnedProcessGroup } from './subprocess.js';
 import { cliEnvironment } from './cli-environment.js';
-import { buildAgyCapabilityRecord, type CliCapabilityRecord } from './capability-registry.js';
+import { advertisesAgyMode, advertisesAgyReadOnlyMode, buildAgyCapabilityRecord, missingAgyReadOnlyFlag, type CliCapabilityRecord } from './capability-registry.js';
 import { isManagedAgyProjectContract, selectableAgyProjectName, supportsManagedAgyProjects, type AgyProjectLaunch } from './agy-projects.js';
+
+const AGY_READ_ONLY_DENIED_TOOLS = [
+  'edit_file', 'replace_file_content', 'multi_replace_file_content',
+  'write_file', 'write_to_file', 'run_command',
+] as const;
+
+export function resolveAgyMode(role: BuiltinRole, mode: RunOptions['mode'], launchMode?: RunOptions['mode']): 'write' | 'read-only' {
+  if (role !== 'implementer' && (mode === 'write' || launchMode === 'write')) {
+    throw new BridgeError('INVALID_ROLE', 'Roles based on planner and reviewer require read-only mode');
+  }
+  return role !== 'implementer' || mode === 'read-only' || launchMode === 'read-only' ? 'read-only' : 'write';
+}
 
 // Guidance included with every delegated task prompt.
 // Each rule responds to a failure observed in delegated executions.
@@ -298,7 +310,7 @@ export class CliAdapter {
         installed: true, path: await resolveExecutable(this.config.agyPath), version: this.version, authenticated: null,
         capabilities: {
           structuredOutput: streaming, streaming, sandbox,
-          readOnlyMode: this.help.includes('--mode') && this.help.includes('plan'),
+          readOnlyMode: advertisesAgyReadOnlyMode(this.help),
           models: this.help.includes('models'), modelSelection: this.help.includes('--model'),
           resume: this.help.includes('--conversation'), sessionsList: false, cancel: false,
         },
@@ -391,6 +403,25 @@ export class CliAdapter {
     return /(?:^|[\s,|])--new-project(?=$|[\s,=<|])/.test(this.help);
   }
 
+  readOnlyLaunchMode(role: BuiltinRole): 'plan' {
+    const mode = 'plan';
+    if (this.installed) {
+      if (!advertisesAgyMode(this.help, mode)) {
+        throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', `Installed agy does not advertise ${mode} mode`);
+      }
+      const missingFlag = missingAgyReadOnlyFlag(this.help);
+      if (missingFlag === '--settings') {
+        throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise --settings for read-only session permissions');
+      }
+      if (missingFlag === '--json-schema') {
+        throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', role === 'implementer'
+          ? 'Installed agy does not advertise --json-schema'
+          : 'Structured roles require agy --json-schema');
+      }
+    }
+    return mode;
+  }
+
   spawnTask(options: RunOptions, model: string | undefined, cwd: string, agyProjectLaunch?: AgyProjectLaunch): CliProcess {
     assertAgyPathUsable(this.config);
     if (!this.installed) throw new BridgeError('AGY_NOT_FOUND', 'agy executable not found');
@@ -414,9 +445,11 @@ export class CliAdapter {
     } else if (isManagedAgyProjectContract(this, false, false)) {
       throw new BridgeError('AGY_PROJECT_UNVERIFIED', 'A managed agy launch requires a verified project');
     } else if (!options.sessionId && this.help.includes('--new-project')) args.push('--new-project');
-    if (options.mode === 'read-only') {
-      if (!this.help.includes('--mode') || !this.help.includes('plan')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise plan mode');
-      args.push('--mode', 'plan');
+    const roleDefinition = options.roleDefinition ?? resolveRole(options.role ?? 'implementer', this.config.customRoles);
+    const { baseRole } = roleDefinition;
+    if (resolveAgyMode(baseRole, options.mode) === 'read-only') {
+      const mode = this.readOnlyLaunchMode(baseRole);
+      args.push('--mode', mode, '--settings', JSON.stringify({ permissions: { deny: AGY_READ_ONLY_DENIED_TOOLS } }));
     } else if (this.help.includes('--mode') && this.help.includes('accept-edits')) {
       args.push('--mode', 'accept-edits');
     }
@@ -426,20 +459,20 @@ export class CliAdapter {
       args.push('--effort', options.effort);
     }
     if (options.sessionId) args.push('--conversation', options.sessionId);
-    const policySummarySchema = options.agentPolicy && !roleContract((options.roleDefinition ?? resolveRole(options.role ?? 'implementer')).baseRole)
+    const contract = roleContract(baseRole);
+    const policySummarySchema = options.agentPolicy && !contract
       ? { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } : undefined;
     const resultSchema = options.outputSchema ?? policySummarySchema;
     if (!options.nativeTest && resultSchema !== undefined) {
       if (!this.help.includes('--json-schema')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Installed agy does not advertise --json-schema');
       args.push('--json-schema', JSON.stringify(resultSchema));
     } else {
-      const contract = roleContract((options.roleDefinition ?? resolveRole(options.role ?? 'implementer')).baseRole);
       if (contract) {
         if (!this.help.includes('--json-schema')) throw new BridgeError('AGY_CAPABILITY_UNAVAILABLE', 'Structured roles require agy --json-schema');
         args.push('--json-schema', JSON.stringify(contract.schema));
       }
     }
-    const content = taskPrompt(options, this.config.maxPromptChars);
+    const content = taskPrompt({ ...options, roleDefinition }, this.config.maxPromptChars);
     const schemaIndex = args.indexOf('--json-schema');
     const staged = schemaIndex >= 0 && args[schemaIndex + 1]!.length > 8000 ? stageSchemaFile(this.config.stateDirectory, args[schemaIndex + 1]!) : undefined;
     if (staged) args[schemaIndex + 1] = staged.file;

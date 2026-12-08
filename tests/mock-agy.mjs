@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -12,6 +12,7 @@ if (args.includes('--version')) { console.log(option('version') ?? (agy15 ? '1.5
 if (args.includes('--help')) {
   console.log(['--input-format stream-json', '--output-format stream-json', '--model', '--conversation', '--sandbox', '--add-dir',
     ...(args.includes('no-new-project-flag') ? [] : ['--new-project']), ...(projectFlag ? ['--project <name>'] : []),
+    ...(args.includes('no-settings') ? [] : ['--settings']),
     '--json-schema', '--mode (accept-edits, plan)', 'models'].join('\n'));
   process.exit(0);
 }
@@ -79,9 +80,14 @@ if (args.includes('missing-conversation') && args.includes('--conversation')) {
   process.exit(1);
 }
 const schema = args.includes('--json-schema') ? JSON.parse(args[args.indexOf('--json-schema') + 1]) : undefined;
+const writtenFile = 'BLACK_GRAVITY_TEST.md';
+const writtenText = 'Antigravity MCP bridge test successful.';
+const reviewWrittenFile = schema?.properties.reviewedFiles && existsSync(writtenFile);
+const reviewPath = reviewWrittenFile ? writtenFile : 'source.txt';
 const report = schema?.properties.reviewedFiles ? {
-  summary: 'Fixture review', reviewedFiles: ['source.txt'], findings: [{ severity: 'P2', path: 'source.txt', line: 1,
-    quote: scenario === 'fabricated-review' ? 'invented source' : 'source', message: 'Fixture finding', impact: 'Fixture impact', suggestion: 'Fixture suggestion' }], unverified: [],
+  summary: 'Fixture review', reviewedFiles: [reviewPath], findings: [{ severity: 'P2', path: reviewPath, line: 1,
+    quote: scenario === 'fabricated-review' ? 'invented source' : reviewWrittenFile ? writtenText : 'source',
+    message: 'Fixture finding', impact: 'Fixture impact', suggestion: 'Fixture suggestion' }], unverified: [],
 } : schema ? { summary: 'Fixture plan', steps: [{ description: 'Inspect source', files: ['source.txt'], verification: 'Check requested behavior' }], unverified: ['Runtime not tested'] } : undefined;
 if (scenario === 'comparison' && report?.findings && args[args.indexOf('--model') + 1] === 'mock-flash') {
   report.findings[0].severity = 'P3';
@@ -92,6 +98,15 @@ const result = (status = 'SUCCESS', extra = {}) => send({ event: 'result', resul
   response: prompt, usage: { input_tokens: args.includes('--conversation') ? 2 : 1, output_tokens: args.includes('--conversation') ? 4 : 2,
     total_tokens: args.includes('--conversation') ? 6 : 3, thinking_tokens: 0, cache_read_tokens: 0 },
   ...(report ? { structured_output: report } : {}), ...(status === 'ERROR' ? { error: 'mock failure' } : {}), ...extra } });
+const finishReadOnly = () => {
+  if (!args.includes('--settings') || !existsSync('.agents/bridge-execution-hook.mjs')) return;
+  const decision = execFileSync(process.execPath, ['bridge-execution-hook.mjs'], {
+    cwd: '.agents', encoding: 'utf8', input: JSON.stringify({
+      toolCall: { name: 'finish', args: {} }, workspacePaths: [process.cwd()], conversationId,
+    }),
+  });
+  if (JSON.parse(decision).decision !== 'allow') throw Error('fixture tool denied: finish');
+};
 send({ event: 'init', conversation_id: conversationId, init: { cwd: process.cwd(), model: args[args.indexOf('--model') + 1], args, ...(scenario === 'init-skills' ? { skills: ['anti-ai-code', 'anti-ai-security'] } : {}) } });
 if (['oversized-stream', 'oversized-stream-late-key', 'oversized-stream-plain'].includes(scenario)) {
   const padding = 'x'.repeat(2_000_001);
@@ -174,12 +189,19 @@ if (scenario === 'split') {
   send({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'write_to_file' } });
   send({ event: 'step_update', step_update: { step_type: 'tool', state: 'DONE', tool_name: 'write_to_file' } });
 }
-if (scenario === 'skills-read') { result('SUCCESS', { response: JSON.stringify({ skill: readFileSync('.agents/skills/presentations/SKILL.md', 'utf8'), reference: readFileSync('.agents/skills/presentations/references/guide.md', 'utf8') }) }); process.exit(0); }
+if (scenario === 'skills-read') {
+  const response = JSON.stringify({ skill: readFileSync('.agents/skills/presentations/SKILL.md', 'utf8'),
+    reference: readFileSync('.agents/skills/presentations/references/guide.md', 'utf8') });
+  finishReadOnly();
+  result('SUCCESS', { response });
+  process.exit(0);
+}
 if (scenario === 'skills-tamper') writeFileSync('.agents/skills/presentations/SKILL.md', 'changed by fixture');
-if (scenario === 'write') writeFileSync(path.join(process.cwd(), 'BLACK_GRAVITY_TEST.md'), 'Antigravity MCP bridge test successful.');
+if (scenario === 'write') writeFileSync(path.join(process.cwd(), writtenFile), writtenText);
 if (scenario === 'write-many') {
   writeFileSync(path.join(process.cwd(), 'one.txt'), 'one');
   writeFileSync(path.join(process.cwd(), 'two.txt'), 'two');
 }
 if (scenario === 'failure') { result('ERROR'); process.exit(1); }
+finishReadOnly();
 result();

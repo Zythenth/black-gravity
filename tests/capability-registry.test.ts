@@ -24,6 +24,7 @@ const FULL_HELP = [
   '--add-dir',
   '--new-project',
   '--json-schema',
+  '--settings',
   '--mode (accept-edits, plan)',
   'models',
 ].join('\n');
@@ -91,7 +92,7 @@ test('missing help flags mark structuredOutput, effort and resume absent rather 
     .replace('--effort\n', '')
     .replace('--conversation\n', '');
   const record = buildAgyCapabilityRecord({ ...baseInput, helpText: reducedHelp });
-  for (const key of ['structuredOutput', 'effort', 'resume'] as const) {
+  for (const key of ['read', 'structuredOutput', 'effort', 'resume'] as const) {
     assert.equal(record.capabilities[key].status, 'absent', key);
     assert.equal(record.capabilities[key].source, 'help', key);
   }
@@ -110,8 +111,10 @@ test('token-aware option, subcommand and read-mode matching reject partial token
     '--output-format stream-json',
     '--model-cache',
     'Use agy to list models.',
-    '--mode (accept-edits)',
-    'plan on another line',
+    '--settings',
+    '--json-schema',
+    '--mode (auto)',
+    'plan and accept-edits on another line',
   ].join('\n');
   const record = buildAgyCapabilityRecord({ ...baseInput, helpText: trickyHelp });
   assert.equal(record.capabilities.modelSelection.status, 'absent');
@@ -120,6 +123,27 @@ test('token-aware option, subcommand and read-mode matching reject partial token
   assert.equal(record.capabilities.modelList.source, 'help');
   assert.equal(record.capabilities.read.status, 'absent');
   assert.equal(record.capabilities.read.source, 'help');
+});
+
+test('read capability requires a complete mode token before the next flag', () => {
+  for (const modeHelp of [
+    '--mode (auto, plan-preview)',
+    '--mode (auto) --sandbox plan',
+    '--mode (accept-edits, auto) Use plan for planning',
+    'To inspect, use --mode plan',
+    '--mode (auto,, plan)',
+    '--mode (auto, plan',
+    '--mode ("auto, plan)',
+    '--mode (auto, plan)-preview',
+  ]) {
+    const record = buildAgyCapabilityRecord({ ...baseInput, helpText: `--settings\n--json-schema\n${modeHelp}` });
+    assert.equal(record.capabilities.read.status, 'absent', modeHelp);
+  }
+  const record = buildAgyCapabilityRecord({
+    ...baseInput,
+    helpText: '--settings\n--json-schema\n  --mode                          Set the agent execution mode for this session (accept-edits, auto, plan)',
+  });
+  assert.equal(record.capabilities.read.status, 'observed');
 });
 
 test('not installed marks every capability and effectiveModel unknown with source none, propagates error and keeps editToolRestrictions', () => {
@@ -217,7 +241,7 @@ async function runCapabilitiesWithFakeAgy(options: {
 test('MCP black_gravity_capabilities validates against schema and invokes only --version and --help', async () => {
   const cli = await runCapabilitiesWithFakeAgy({
     versionOutput: '1.2.11',
-    helpOutput: '--input-format stream-json\n--output-format stream-json\n--model\n--conversation\n--sandbox\n--add-dir\n--new-project\n--json-schema\n--mode (accept-edits, plan)\nmodels',
+    helpOutput: FULL_HELP.replace('--effort\n', ''),
   });
   assert.equal(cli.cli, 'agy');
   assert.equal(cli.installed, true);

@@ -24,6 +24,7 @@ import type { RunOptions, TaskStatus } from '../src/types.js';
 import { WAIT_EXIT_CODES, shellCommand, waitCommandArgv, waitCommandInfo, type WaitOutcome } from '../src/wait-command.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyChild } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 interface WaitOutput {
@@ -154,7 +155,8 @@ class HoldAdapter extends ControlledCliAdapter {
     this.released = true;
     this.releaseCurrent?.();
   }
-  override spawnTask(_options: RunOptions, _model: string | undefined, _cwd: string): ChildProcessWithoutNullStreams {
+  override spawnTask(options: RunOptions, _model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
+    const conversationId = 'controlled-conversation';
     const child = Object.assign(new EventEmitter(), {
       stdout: new PassThrough(),
       stderr: new PassThrough(),
@@ -173,14 +175,15 @@ class HoldAdapter extends ControlledCliAdapter {
     });
     const emit = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
     queueMicrotask(() => {
-      emit({ event: 'init', conversation_id: 'controlled-conversation' });
+      emit({ event: 'init', conversation_id: conversationId });
     });
     this.releaseCurrent = () => {
       if (child.exitCode !== null) return;
+      if (options.agentPolicy && !finishAgyChild(child, cwd, conversationId)) return;
       emit({
         event: 'result',
         result: {
-          conversation_id: 'controlled-conversation',
+          conversation_id: conversationId,
           status: 'SUCCESS',
           response: 'PRIVATE_RESPONSE_TEXT',
           usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },

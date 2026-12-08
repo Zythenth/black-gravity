@@ -493,6 +493,7 @@ async function hookMain(displayablePath: typeof isDisplayableProjectPath) {
       nativeTools: manifest.policy.nativeTools,
       mcpServers: manifest.policy.mcpServers,
       catalogSha256: manifest.policy.catalogSha256,
+      readOnlyDefault: manifest.policy.readOnlyDefault,
     };
     const policyHash = crypto.createHash('sha256').update(JSON.stringify(publicPayload)).digest('hex');
     if (policyHash !== manifest.policy.sha256) {
@@ -1700,7 +1701,8 @@ export async function readExecutionPolicyReceipt(
   staged: StagedExecutionPolicy,
   stateDirectory: string,
   offset = 0,
-  conversationId?: string
+  conversationId?: string,
+  options?: { includeUnboundNonReadDenials?: boolean },
 ): Promise<{
   offset: number;
   nextOffset: number;
@@ -1814,19 +1816,19 @@ export async function readExecutionPolicyReceipt(
 
   for (const line of lines) {
     const parsed = validateExecutionPolicyReceiptLine(line, staged);
-
-    if (conversationId !== undefined && parsed.conversationId !== conversationId) {
+    const denied = parsed.decision === 'deny';
+    const deniedRead = denied && (parsed.toolName === 'read_file' || parsed.toolName === 'view_file');
+    // A non-read denial from this read-only execution is relevant even without a matching conversation.
+    if (conversationId !== undefined && parsed.conversationId !== conversationId &&
+        !(options?.includeUnboundNonReadDenials && staged.policy.mode === 'read-only' && denied && !deniedRead)) {
       continue;
     }
 
     decisionCount++;
-    if (parsed.decision === 'deny') {
+    if (denied) {
       deniedCount++;
-      if (parsed.toolName === 'read_file' || parsed.toolName === 'view_file') {
-        deniedReadCount++;
-      }
-    }
-    if (parsed.toolName === 'finish' && parsed.decision === 'allow') {
+      if (deniedRead) deniedReadCount++;
+    } else if (parsed.toolName === 'finish') {
       guardedFinish = true;
     }
   }

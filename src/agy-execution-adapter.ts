@@ -1,4 +1,4 @@
-import { CliAdapter, type CliProcess, type Discovery } from './cli-adapter.js';
+import { CliAdapter, resolveAgyMode, type CliProcess, type Discovery } from './cli-adapter.js';
 import type { Config } from './config.js';
 import { MAX_EVENT_PAYLOAD_CHARS } from './event-store.js';
 import {
@@ -11,6 +11,7 @@ import {
   type ExecutionResult,
   type ProcessContainment,
 } from './execution-contract.js';
+import { verifyExecutionPolicy, type StagedExecutionPolicy } from './execution-policy.js';
 import { classifySandboxDenial } from './native-tests.js';
 import {
   DEFAULT_MAX_PAYLOAD_DEPTH,
@@ -29,6 +30,7 @@ import {
   type RecordedLaunch,
 } from './process-tree.js';
 import { LineParser } from './stream-parser.js';
+import { resolveRole, type BuiltinRole } from './roles.js';
 import {
   isOwnedProcessGroup,
   redactDiagnostic,
@@ -68,6 +70,7 @@ export type AgyExecutionResult = ExecutionResult & {
 export interface AgyExecutionHooks {
   readonly runOptions?: RunOptions;
   readonly spawnWorkingDirectory?: string;
+  readonly readOnlyPolicy?: StagedExecutionPolicy;
   readonly beforeSpawn?: () => Parameters<CliAdapter['spawnTask']>[3];
   readonly onProjectRegistration?: (required: boolean) => boolean;
   readonly signal?: AbortSignal;
@@ -475,7 +478,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     };
   }
 
-  private async checkCapabilities(request: ExecutionRequest): Promise<{ code: string; message: string } | undefined> {
+  async checkLaunchCapabilities(request: ExecutionRequest, baseRole: BuiltinRole): Promise<TaskRecord['error']> {
     if (!this.explicitCapabilities) {
       const discovery = this.cli.getDiscovery() ?? await this.cli.discover();
       this.observedDiscovery = discovery;
@@ -489,13 +492,20 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     }
     try {
       assertExecutionCapabilities(request, this.capabilities);
-      return undefined;
     } catch (error) {
       return {
         code: 'AGY_CAPABILITY_UNAVAILABLE',
         message: redactDiagnostic(error instanceof Error ? error.message : String(error)),
       };
     }
+    if (request.mode === 'read-only') {
+      try {
+        this.cli.readOnlyLaunchMode(baseRole);
+      } catch (error) {
+        return toResultError(error);
+      }
+    }
+    return undefined;
   }
 
   execute(request: ExecutionRequest, hooks?: AgyExecutionHooks): Promise<AgyExecutionResult>;
@@ -506,16 +516,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     if (terminationBefore) {
       return this.terminatedResult(request.taskId, terminationBefore, undefined, undefined, undefined, 0);
     }
-    const precheckError = await this.checkCapabilities(request);
-    const terminationAfterDiscovery = this.terminationFromSignal(hooks);
-    if (terminationAfterDiscovery) {
-      return this.terminatedResult(request.taskId, terminationAfterDiscovery, undefined, undefined, undefined, 0);
-    }
-    if (precheckError) {
-      return { taskId: request.taskId, status: 'failed', error: precheckError };
-    }
-
-    const options: RunOptions = hooks?.runOptions ?? {
+    let options: RunOptions = hooks?.runOptions ?? {
       prompt: request.prompt,
       workingDirectory: request.workingDirectory,
       role: request.role,
@@ -526,7 +527,39 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       outputSchema: request.outputSchema,
       timeoutSeconds: this.config.defaultTimeoutSeconds,
     };
+    let roleDefinition: NonNullable<RunOptions['roleDefinition']>;
+    let mode: ExecutionRequest['mode'];
+    try {
+      roleDefinition = options.roleDefinition ?? resolveRole(options.role ?? request.role ?? 'implementer', this.config.customRoles);
+      mode = resolveAgyMode(roleDefinition.baseRole, request.mode, options.mode);
+    } catch (error) {
+      return { taskId: request.taskId, status: 'failed', error: toResultError(error, 'INVALID_ROLE') };
+    }
+    const precheckError = await this.checkLaunchCapabilities({ ...request, mode }, roleDefinition.baseRole);
+    const terminationAfterDiscovery = this.terminationFromSignal(hooks);
+    if (terminationAfterDiscovery) {
+      return this.terminatedResult(request.taskId, terminationAfterDiscovery, undefined, undefined, undefined, 0);
+    }
+    if (precheckError) {
+      return { taskId: request.taskId, status: 'failed', error: precheckError };
+    }
+
     const spawnCwd = hooks?.spawnWorkingDirectory ?? request.workingDirectory;
+    if (mode === 'read-only') {
+      const staged = hooks?.readOnlyPolicy;
+      if (staged?.policy.mode !== 'read-only' || staged.executionId !== request.taskId ||
+          staged.policy.sha256 !== options.agentPolicy?.sha256) {
+        return { taskId: request.taskId, status: 'failed', error: { code: 'AGENT_POLICY_UNVERIFIED', message: 'No staged read-only agy policy matches this turn' } };
+      }
+      try {
+        await verifyExecutionPolicy(spawnCwd, staged, this.config.stateDirectory);
+      } catch (error) {
+        return { taskId: request.taskId, status: 'failed', error: toResultError(error, 'EXECUTION_POLICY_VERIFICATION_FAILED') };
+      }
+      const termination = this.terminationFromSignal(hooks);
+      if (termination) return this.terminatedResult(request.taskId, termination, undefined, undefined, undefined, 0);
+      options = { ...options, mode: 'read-only' };
+    }
     const projectLaunch = hooks?.beforeSpawn?.();
     if (projectLaunch?.mode === 'create' && !hooks?.onProjectRegistration) {
       return { taskId: request.taskId, status: 'failed', error: { code: 'AGY_PROJECT_UNVERIFIED', message: 'Managed project creation requires registry verification' } };
@@ -535,7 +568,7 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
     const spawnedAt = Date.now();
     let child: CliProcess;
     try {
-      child = this.cli.spawnTask(options, request.model ?? undefined, spawnCwd, projectLaunch);
+      child = this.cli.spawnTask({ ...options, roleDefinition }, request.model ?? undefined, spawnCwd, projectLaunch);
     } catch (error) {
       return { taskId: request.taskId, status: 'failed', error: toResultError(error) };
     }

@@ -16,6 +16,8 @@ import { clientTask } from '../src/messages.js';
 import { successOutputSchemas } from '../src/output-schemas.js';
 import type { RunOptions, CallerInboxItem } from '../src/types.js';
 
+const { finishAgyChild } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
+
 class InboxAdapter extends ControlledCliAdapter {
   readonly calls: Array<{ options: RunOptions; directory: string }> = [];
   active = 0; maxActive = 0; releaseFirst?: () => void;
@@ -23,12 +25,19 @@ class InboxAdapter extends ControlledCliAdapter {
   override async listModels() { return []; }
   override spawnTask(options: RunOptions, _model: string | undefined, directory: string): ChildProcessWithoutNullStreams {
     this.calls.push({ options: structuredClone(options), directory }); this.active++; this.maxActive = Math.max(this.maxActive, this.active);
+    const conversationId = options.sessionId ?? 'inbox-conversation';
     let timer: NodeJS.Timeout | undefined; let ended = false;
     const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), pid: undefined,
       exitCode: null as number | null, killed: false, kill: (_signal?: string) => { if (ended) return false; ended = true; clearTimeout(timer); this.active--; child.exitCode = 0; child.killed = true; child.emit('close', 0); return true; } });
     const emit = (value: unknown) => child.stdout.write(JSON.stringify(value) + '\n');
-    const complete = () => { if (ended) return; ended = true; this.active--; emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: 'inbox-conversation', response: 'Reply: ' + options.prompt } }); child.exitCode = 0; child.emit('close', 0); };
-    queueMicrotask(() => { emit({ event: 'init', conversation_id: 'inbox-conversation' }); });
+    const complete = () => {
+      if (ended) return;
+      ended = true; this.active--;
+      if (options.agentPolicy && !finishAgyChild(child, directory, conversationId)) return;
+      emit({ event: 'result', result: { status: 'SUCCESS', conversation_id: conversationId, response: 'Reply: ' + options.prompt } });
+      child.exitCode = 0; child.emit('close', 0);
+    };
+    queueMicrotask(() => { emit({ event: 'init', conversation_id: conversationId }); });
     if (this.holdFirst && this.calls.length === 1) this.releaseFirst = complete; else timer = setTimeout(complete, 80);
     return child as unknown as ChildProcessWithoutNullStreams;
   }

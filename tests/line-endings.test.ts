@@ -20,6 +20,8 @@ import { TaskManager } from '../src/task-manager.js';
 import { BridgeError, type RunOptions } from '../src/types.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyTurn } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
+
 async function file(dir: string, name: string, content?: string | Uint8Array): Promise<Buffer> {
   const target = path.join(dir, name);
   if (content !== undefined) {
@@ -151,6 +153,7 @@ async function fixtureRepository(root: string, attributes?: string): Promise<str
   return repo;
 }
 
+const conversationId = 'line-endings-session';
 function mockProcess(pid?: number) {
   const child = new EventEmitter() as any;
   child.stdin = new PassThrough();
@@ -159,7 +162,7 @@ function mockProcess(pid?: number) {
   child.pid = pid;
   child.kill = () => child.emit('close', 0);
   setImmediate(() => {
-    child.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'line-endings-session' }) + '\n');
+    child.stdout.write(JSON.stringify({ event: 'init', conversation_id: conversationId }) + '\n');
     child.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS' } }) + '\n');
     child.stdout.end();
     child.emit('close', 0);
@@ -171,8 +174,11 @@ class CopyAdapter extends CliAdapter {
   onSpawn?: (cwd: string) => void;
   // The PID of a process that already ended lets the bridge verify the cleanup and run its post-run steps.
   pid?: number;
-  override spawnTask(_options: RunOptions, _model: string | undefined, cwd: string) {
+  override spawnTask(options: RunOptions, _model: string | undefined, cwd: string) {
     this.onSpawn?.(cwd);
+    if (options.mode === 'read-only' && options.agentPolicy) {
+      finishAgyTurn(cwd, conversationId);
+    }
     return mockProcess(this.pid);
   }
   override async discover(): Promise<Discovery> {

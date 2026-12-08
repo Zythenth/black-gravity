@@ -453,7 +453,7 @@ test('stderr events redact private keys without persisting body lines', async ()
   assert.ok(texts.some(t => t.includes('[private key redacted]')));
 });
 
-test('read-only task cancelled retains cancellation instead of failing copy verification', async () => {
+test('read-only copy mutation remains a violation when the task is cancelled', async () => {
   const dir = await createRepo();
   const { adapter, tasks } = setup([fixturePath, '--scenario', 'modify-copy-hang'], { DEFAULT_TIMEOUT_SECONDS: '5' });
   await adapter.discover();
@@ -476,8 +476,8 @@ test('read-only task cancelled retains cancellation instead of failing copy veri
   assert.ok(mutated, 'Expected read-only copy file mutation was not observed');
   await tasks.cancel(task.taskId);
   const final = await until(tasks, task.taskId, done);
-  assert.equal(final.status, 'cancelled');
-  assert.equal(final.error?.code, 'TASK_CANCELLED');
+  assert.equal(final.status, 'failed');
+  assert.equal(final.error?.code, 'READ_ONLY_VIOLATION');
 });
 
 test('a descendant that outlives a successful CLI exit is stopped and the cleanup is verified', async () => {

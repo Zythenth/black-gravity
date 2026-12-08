@@ -2,16 +2,18 @@ import assert from 'node:assert/strict';
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fsPromises, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { buildAgentGuardFiles, ensureAgentGuard } from '../src/agent-config.js';
 import { AgyExecutionAdapter, classifyConversationNotFound } from '../src/agy-execution-adapter.js';
 import { CliAdapter, formatResumeNotice, taskPrompt, type Model } from '../src/cli-adapter.js';
 import { loadConfig, type Config } from '../src/config.js';
-import { captureArchivePreviewAndBaseline, createProjectCopy, fingerprintProjectCopy, previewProjectCopy } from '../src/isolation.js';
+import { captureArchivePreviewAndBaseline, createProjectCopy, discardProjectCopy, fingerprintProjectCopy, previewProjectCopy, snapshotReadOnlyCopy } from '../src/isolation.js';
 import { TaskManager } from '../src/task-manager.js';
 import { BridgeError, type RunOptions } from '../src/types.js';
 import { archiveDirectoryFor, archiveTaskCheckpoint, loadVerifiedTaskArchive, restoreTaskCheckpointIntoWorkspace } from '../src/workspace-archive.js';
@@ -26,6 +28,36 @@ async function createRepo(parent: string, name: string): Promise<string> {
   await writeFile(path.join(repo, 'source.txt'), 'original-source\n', 'utf8');
   return await realpath(repo);
 }
+
+test('read-only snapshot verifies fixed guards without charging the project budget', async t => {
+  const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-read-only-budget-')));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const repo = await createRepo(root, 'repo');
+  const payload = await readFile(path.join(repo, 'source.txt'));
+  const config = loadConfig({ BRIDGE_STATE_DIRECTORY: path.join(root, 'state') });
+  const limits = { ...config, maxCopyFiles: 1, maxCopyBytes: payload.length };
+  const project = await createProjectCopy(repo, ['source.txt'], undefined, limits);
+  t.after(() => discardProjectCopy(project));
+  assert.equal(project.executionPolicy, undefined);
+  await ensureAgentGuard(project, 'read-only');
+  const guards = buildAgentGuardFiles(project.copyDirectory, await realpath(project.copyDirectory), 'read-only');
+  const [guard] = guards;
+  assert.ok(guard);
+
+  const snapshot = await snapshotReadOnlyCopy(project, project.baseline, limits);
+  assert.ok(snapshot.has('source.txt'));
+  for (const file of guards) assert.ok(snapshot.has(file.path));
+  await assert.rejects(snapshotReadOnlyCopy(project, project.baseline, { ...limits, maxCopyBytes: payload.length - 1 }), { code: 'COPY_LIMIT_EXCEEDED' });
+
+  const guardPath = path.join(project.copyDirectory, guard.path);
+  const bytes = await readFile(guardPath);
+  const sameSizeChanged = Buffer.from(bytes);
+  sameSizeChanged[0] = sameSizeChanged[0]! ^ 1;
+  await writeFile(guardPath, sameSizeChanged);
+  await assert.rejects(snapshotReadOnlyCopy(project, project.baseline, limits), { code: 'READ_ONLY_VIOLATION' });
+  await writeFile(guardPath, Buffer.concat([bytes, Buffer.from('\n')]));
+  await assert.rejects(snapshotReadOnlyCopy(project, project.baseline, limits), { code: 'READ_ONLY_VIOLATION' });
+});
 
 class ScriptedReviewAdapter extends ControlledCliAdapter {
   private readonly adapterConfig: Config;
@@ -1113,6 +1145,482 @@ test('metrics: records measured preparationMs and scopeSha256 across fresh, rest
   assert.deepEqual((await tasks.preview(fresh.taskId)).files.map(f => f.path), ['one.txt']);
   assert.deepEqual((await tasks.preview(second.taskId)).files.map(f => f.path), ['two.txt']);
 });
+
+test('missing read-only CLI capability leaves the current workspace occupant intact', async t => {
+  const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-policy-capability-')));
+  const stateDirectory = path.join(root, 'state');
+  const repo = await createRepo(root, 'repo');
+  const config = loadConfig({ AGY_PATH: process.execPath, BRIDGE_STATE_DIRECTORY: stateDirectory });
+  const adapter = new ScriptedReviewAdapter(config);
+  const tasks = new TaskManager(adapter, config);
+  t.after(async () => {
+    await tasks.shutdown();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const prior = await waitForTask(tasks, (await tasks.run({
+    prompt: 'Create a checkpoint',
+    workingDirectory: repo,
+    allowedTools: ['view_file', 'write_to_file'],
+  })).taskId);
+  assert.equal(prior.status, 'completed', JSON.stringify(prior.error));
+  const workspace = canonicalWorkspacePaths(stateDirectory, repo);
+  const before = await readFile(workspace.metadataPath);
+  assert.equal(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId, prior.taskId);
+  const discovery = await adapter.discover();
+  const incompatible = { ...discovery, capabilities: { ...discovery.capabilities, readOnlyMode: false } };
+  t.mock.method(adapter, 'getDiscovery', () => incompatible);
+  t.mock.method(adapter, 'discover', async () => incompatible);
+  const calls = adapter.calls.length;
+
+  const result = await waitForTask(tasks, (await tasks.run({
+    prompt: 'Inspect the project',
+    workingDirectory: repo,
+    role: 'reviewer',
+  })).taskId);
+  assert.equal(result.error?.code, 'AGY_CAPABILITY_UNAVAILABLE');
+  assert.equal(adapter.calls.length, calls);
+  assert.equal(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId, prior.taskId);
+  assert.deepEqual(await readFile(workspace.metadataPath), before);
+  assert.equal(existsSync(archiveDirectoryFor(stateDirectory, result.taskId)), false);
+});
+
+for (const route of ['fresh copy', 'handoff', 'archived resume'] as const) {
+  test(`read-only ${route} preserves the previous occupant when cancelled before the fence`, async t => {
+    const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-cancel-before-fence-')));
+    const stateDirectory = path.join(root, 'state');
+    const repo = await createRepo(root, 'repo');
+    const config = loadConfig({ AGY_PATH: process.execPath, BRIDGE_STATE_DIRECTORY: stateDirectory });
+    const adapter = new ScriptedReviewAdapter(config);
+    const tasks = new TaskManager(adapter, config);
+    t.after(async () => {
+      await tasks.shutdown();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const reviewOptions = { prompt: 'Review the source', workingDirectory: repo, role: 'reviewer', mode: 'read-only' } as const;
+    let resumeSourceId: string | undefined;
+    if (route === 'archived resume') {
+      adapter.nextBehavior = () => ({
+        structuredOutput: { summary: 'Reviewed the source', reviewedFiles: ['source.txt'], findings: [], unverified: ['Host build not run'] },
+      });
+      const review = await waitForTask(tasks, (await tasks.run(reviewOptions)).taskId);
+      assert.equal(review.status, 'completed', JSON.stringify(review.error));
+      resumeSourceId = review.taskId;
+    }
+
+    adapter.nextBehavior = ({ cwd }) => ({
+      onRun: () => writeFileSync(path.join(cwd, 'work.txt'), 'previous occupant\n', 'utf8'),
+    });
+    const prior = await waitForTask(tasks, (await tasks.run({
+      prompt: 'Create a checkpoint with work.txt',
+      workingDirectory: repo,
+      allowedTools: ['view_file', 'write_to_file'],
+    })).taskId);
+    assert.equal(prior.status, 'completed', JSON.stringify(prior.error));
+    const workspace = canonicalWorkspacePaths(stateDirectory, repo);
+    assert.equal(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId, prior.taskId);
+    const priorFiles = [workspace.metadataPath, path.join(workspace.copyDirectory, 'work.txt'), path.join(workspace.gitDirectory, 'HEAD')];
+    const priorBytes = await Promise.all(priorFiles.map(file => readFile(file)));
+    const priorArchive = await loadVerifiedTaskArchive(stateDirectory, prior.taskId, { verifyAllBlobs: true });
+    const sourceArchive = resumeSourceId
+      ? await loadVerifiedTaskArchive(stateDirectory, resumeSourceId, { verifyAllBlobs: true })
+      : priorArchive;
+    const context = route === 'handoff' ? await tasks.context(prior.taskId) : undefined;
+    const sourceEntry = sourceArchive.manifest.files.find(entry => entry.path === 'source.txt');
+    assert.ok(sourceEntry);
+    // The copy checks the source file; the restore verifies its archived blob before touching the workspace.
+    const probePath = route === 'fresh copy'
+      ? path.join(repo, 'source.txt')
+      : path.join(sourceArchive.archiveDirectory, 'blobs', sourceEntry.sha256);
+
+    const previousCalls = adapter.calls.length;
+    let cancelledTaskId: string | undefined;
+    let result;
+    try {
+      t.mock.method(fsPromises, 'lstat', new Proxy(fsPromises.lstat, {
+        async apply(target, receiver, args) {
+          const stat = await Reflect.apply(target, receiver, args);
+          if (args[0] === probePath && !cancelledTaskId) {
+            const starting = tasks.list().find(task => task.status === 'starting');
+            if (starting) {
+              cancelledTaskId = starting.taskId;
+              await tasks.cancel(starting.taskId);
+            }
+          }
+          return stat;
+        },
+      }));
+      syncBuiltinESMExports();
+      const started = resumeSourceId
+        ? await tasks.resume({ prompt: 'Continue the review', workingDirectory: repo }, resumeSourceId)
+        : await tasks.run({
+            ...reviewOptions,
+            ...(context ? { contextTaskId: prior.taskId, expectedContextSha256: context.treeSha256 } : {}),
+          });
+      result = await waitForTask(tasks, started.taskId);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(cancelledTaskId, result.taskId, 'cancel during the helper’s pre-fence file check');
+    assert.equal(result.status, 'cancelled');
+    assert.equal(result.error?.code, 'TASK_CANCELLED');
+    assert.equal(adapter.calls.length, previousCalls);
+    assert.equal(existsSync(archiveDirectoryFor(stateDirectory, result.taskId)), false);
+    for (const [index, file] of priorFiles.entries()) {
+      assert.deepEqual(await readFile(file), priorBytes[index], file);
+    }
+    for (const { manifest } of new Set([priorArchive, sourceArchive])) {
+      await loadVerifiedTaskArchive(stateDirectory, manifest.taskId, { expectedManifestSha256: manifest.manifestSha256, verifyAllBlobs: true });
+    }
+  });
+}
+
+for (const [fault, title] of [
+  ['unreadable', 'a fresh read-only task does not publish an occupant on an unreadable receipt'],
+  ['cleanup', 'a fresh read-only task reports unpublished receipt cleanup failure'],
+  ['cancelled', 'a fresh read-only task does not publish an occupant when cancelled during preparation'],
+  [undefined, 'a fresh read-only task launches with its published policy and archives its own receipt'],
+] as const) {
+  test(title, async t => {
+    const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-policy-fresh-receipt-')));
+    const stateDirectory = path.join(root, 'state');
+    const receiptsDirectory = path.join(stateDirectory, 'execution-receipts');
+    await mkdir(stateDirectory, { recursive: true });
+    const repo = await createRepo(root, 'repo');
+    const config = loadConfig({
+      AGY_PATH: process.execPath,
+      DEFAULT_TIMEOUT_SECONDS: '30',
+      BRIDGE_STATE_DIRECTORY: stateDirectory,
+    });
+    const adapter = new ScriptedReviewAdapter(config);
+    const tasks = new TaskManager(adapter, config);
+    t.after(async () => {
+      await tasks.shutdown();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    adapter.nextBehavior = () => ({ onRun: () => {} });
+    const prior = await waitForTask(tasks, (await tasks.run({
+      prompt: 'Create a prior checkpoint',
+      workingDirectory: repo,
+      allowedTools: ['view_file', 'write_to_file'],
+    })).taskId);
+    assert.equal(prior.status, 'completed', JSON.stringify(prior.error));
+    const { manifest: priorArchive } = await loadVerifiedTaskArchive(stateDirectory, prior.taskId, { verifyAllBlobs: true });
+    assert.ok(priorArchive.receipt);
+    const priorReceiptPath = priorArchive.receipt.receiptPath;
+    const priorReceiptBytes = await readFile(priorReceiptPath);
+    const workspace = canonicalWorkspacePaths(stateDirectory, repo);
+    assert.equal(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId, prior.taskId);
+    const before = adapter.calls.length;
+    const observations: Array<string | undefined> = [];
+    const isNewReceipt = (file: unknown): file is string =>
+      typeof file === 'string' && path.dirname(file) === receiptsDirectory && file.endsWith('.jsonl') && file !== priorReceiptPath;
+    let occupantAtLaunch: string | undefined;
+    let receiptPrefix = '';
+    let result;
+    try {
+      if (fault) {
+        t.mock.method(fsPromises, 'lstat', new Proxy(fsPromises.lstat, {
+          async apply(target, receiver, args) {
+            const stat = await Reflect.apply(target, receiver, args);
+            const file = args[0];
+            if (isNewReceipt(file) && typeof stat.size === 'number') {
+              observations.push(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId);
+              if (fault !== 'cancelled') stat.size = 1024 * 1024 + 1;
+              else if (observations.length === 1) await tasks.cancel(path.basename(file, '.jsonl'));
+            }
+            return stat;
+          },
+        }));
+        if (fault === 'cleanup') {
+          t.mock.method(fsPromises, 'unlink', new Proxy(fsPromises.unlink, {
+            apply(target, receiver, args) {
+              if (isNewReceipt(args[0])) {
+                return Promise.reject(Object.assign(new Error('EACCES: fixture blocked cleanup of the new receipt'), { code: 'EACCES' }));
+              }
+              return Reflect.apply(target, receiver, args);
+            },
+          }));
+        }
+      } else {
+        const conversationId = 'fresh-review';
+        const policyPath = path.join(workspace.copyDirectory, '.agents', 'bridge-execution-policy.json');
+        t.mock.method(fsPromises, 'writeFile', new Proxy(fsPromises.writeFile, {
+          async apply(target, receiver, args) {
+            const written = await Reflect.apply(target, receiver, args);
+            if (args[0] === policyPath) {
+              const { executionId, receiptPath, policy } = JSON.parse(args[1] as string);
+              assert.equal(receiptPath, path.join(receiptsDirectory, `${executionId}.jsonl`));
+              assert.ok(isNewReceipt(receiptPath));
+              // Only the decision appended during launch should count for this turn.
+              receiptPrefix = JSON.stringify({ executionId, policySha256: policy.sha256, conversationId, toolName: 'view_file', decision: 'allow' }) + '\n';
+              await fsPromises.appendFile(receiptPath, receiptPrefix);
+            }
+            return written;
+          },
+        }));
+        adapter.nextBehavior = () => {
+          occupantAtLaunch = readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId;
+          return {
+            conversationId,
+            structuredOutput: { summary: 'Reviewed the source', reviewedFiles: ['source.txt'], findings: [], unverified: ['Host build not run'] },
+          };
+        };
+      }
+      syncBuiltinESMExports();
+      result = await waitForTask(tasks, (await tasks.run({
+        prompt: 'Read the source',
+        workingDirectory: repo,
+        role: 'reviewer',
+        mode: 'read-only',
+      })).taskId);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    const metadata = readWorkspaceMetadata(workspace.metadataPath);
+    const receiptPath = path.join(receiptsDirectory, `${result.taskId}.jsonl`);
+    if (fault) {
+      assert.equal(result.status, fault === 'cancelled' ? 'cancelled' : 'failed');
+      if (fault === 'cleanup') {
+        assert.equal(result.error?.code, 'EXECUTION_POLICY_CLEANUP_FAILED');
+        assert.match(result.error?.message ?? '', /RECEIPT_LIMIT_EXCEEDED/);
+        assert.match(result.error?.message ?? '', /fixture blocked cleanup of the new receipt/);
+      } else {
+        assert.equal(result.error?.code, fault === 'cancelled' ? 'TASK_CANCELLED' : 'RECEIPT_LIMIT_EXCEEDED');
+      }
+      assert.equal(adapter.calls.length, before);
+      assert.ok(observations.length > 0, 'the receipt read must be exercised');
+      assert.equal(metadata?.currentTaskId, undefined, 'preparation failure must not publish a new occupant');
+      assert.ok(observations.every(occupant => occupant === undefined), 'receipt verification must happen before publication');
+      assert.equal(metadata?.currentLineageId, undefined);
+      assert.equal(metadata?.fencedReason, 'prepare');
+      assert.equal(existsSync(path.join(workspace.copyDirectory, '.agents', 'bridge-execution-hook.mjs')), false);
+      assert.equal(existsSync(archiveDirectoryFor(stateDirectory, result.taskId)), false);
+      assert.equal(existsSync(receiptPath), fault === 'cleanup');
+    } else {
+      assert.equal(result.status, 'completed', JSON.stringify(result.error));
+      assert.equal(adapter.calls.length, before + 1);
+      assert.equal(occupantAtLaunch, result.taskId);
+      assert.equal(metadata?.currentTaskId, result.taskId);
+      assert.equal(metadata?.fencedAt, undefined);
+      assert.ok(receiptPrefix);
+      assert.equal(result.agentPolicyReceipt?.decisionCount, 1);
+      const { manifest } = await loadVerifiedTaskArchive(stateDirectory, result.taskId, { verifyAllBlobs: true });
+      assert.equal(manifest.mode, 'read-only');
+      assert.equal(manifest.executionPolicy?.executionId, result.taskId);
+      assert.ok(manifest.receipt);
+      assert.equal(manifest.receipt.executionId, result.taskId);
+      assert.equal(manifest.receipt.receiptPath, receiptPath);
+      assert.ok(manifest.receipt.bytes > Buffer.byteLength(receiptPrefix));
+    }
+    await loadVerifiedTaskArchive(stateDirectory, prior.taskId, { expectedManifestSha256: priorArchive.manifestSha256, verifyAllBlobs: true });
+    assert.deepEqual(await readFile(priorReceiptPath), priorReceiptBytes);
+  });
+}
+
+for (const route of ['handoff', 'live resume', 'archived resume'] as const) {
+  for (const fault of ['preparation', 'verification', undefined] as const) {
+    const outcome = fault
+      ? `rejects policy ${fault} failure before publication`
+      : 'launches with its published policy and archives its own receipt';
+    test(`read-only ${route} ${outcome}`, async t => {
+      const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-policy-publication-')));
+      const stateDirectory = path.join(root, 'state');
+      await mkdir(stateDirectory, { recursive: true });
+      const repo = await createRepo(root, 'repo');
+      const config = loadConfig({
+        AGY_PATH: process.execPath,
+        DEFAULT_TIMEOUT_SECONDS: '30',
+        BRIDGE_TEST_EXECUTOR: 'agy',
+        BRIDGE_STATE_DIRECTORY: stateDirectory,
+      });
+      const adapter = new ScriptedReviewAdapter(config);
+      const tasks = new TaskManager(adapter, config);
+      t.after(async () => {
+        await tasks.shutdown();
+        rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      });
+
+      const workspace = canonicalWorkspacePaths(stateDirectory, repo);
+      const sourceFile = path.join(repo, 'source.txt');
+      const sourceBytes = await readFile(sourceFile);
+      const writeCheckpoint = async (file: string) => {
+        adapter.nextBehavior = ({ cwd }) => ({
+          onRun: () => writeFileSync(path.join(cwd, file), `${file} checkpoint\n`, 'utf8'),
+        });
+        const result = await waitForTask(tasks, (await tasks.run({
+          prompt: `Write ${file}`,
+          workingDirectory: repo,
+          allowedTools: ['view_file', 'write_to_file'],
+          mcpServers: [],
+        })).taskId);
+        assert.equal(result.status, 'completed', JSON.stringify(result.error));
+        return result;
+      };
+      const write = await writeCheckpoint('work.txt');
+      const context = await tasks.context(write.taskId);
+      const review = {
+        summary: 'Reviewed work.txt',
+        reviewedFiles: ['work.txt'],
+        findings: [],
+        unverified: ['Host build not run'],
+      };
+      const startHandoff = () => tasks.run({
+        prompt: 'Review the write checkpoint',
+        workingDirectory: repo,
+        contextTaskId: write.taskId,
+        expectedContextSha256: context.treeSha256,
+        role: 'reviewer',
+        mode: 'read-only',
+      });
+      const priorTasks = [write];
+      let reviewTaskId: string | undefined;
+      if (route !== 'handoff') {
+        adapter.nextBehavior = () => ({ structuredOutput: review });
+        const initialReview = await waitForTask(tasks, (await startHandoff()).taskId);
+        assert.equal(initialReview.status, 'completed', JSON.stringify(initialReview.error));
+        reviewTaskId = initialReview.taskId;
+        priorTasks.push(initialReview);
+        if (route === 'archived resume') priorTasks.push(await writeCheckpoint('displaced.txt'));
+      }
+      assert.equal(readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId, priorTasks.at(-1)!.taskId);
+      const checkpoints = await Promise.all(priorTasks.map(async ({ taskId }) => {
+        const { manifest } = await loadVerifiedTaskArchive(stateDirectory, taskId, { verifyAllBlobs: true });
+        assert.ok(manifest.receipt);
+        const receiptPath = manifest.receipt.receiptPath;
+        return { taskId, sha256: manifest.manifestSha256, receiptPath, receiptBytes: await readFile(receiptPath) };
+      }));
+      const receiptsDirectory = path.dirname(checkpoints[0]!.receiptPath);
+      assert.equal(receiptsDirectory, path.join(stateDirectory, 'execution-receipts'));
+      const hook = '.agents/bridge-execution-hook.mjs';
+      const observed: {
+        launch?: { occupant?: string; receipts: string[]; bytes: string };
+        receiptMkdir?: { occupant?: string };
+        verification?: { occupant?: string };
+      } = {};
+      adapter.nextBehavior = ({ cwd }) => {
+        if (!fault) {
+          assert.equal(cwd, workspace.copyDirectory);
+          assert.ok(readFileSync(path.join(cwd, hook)).length > 0);
+          observed.launch = {
+            occupant: readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId,
+            receipts: readdirSync(receiptsDirectory),
+            bytes: readFileSync(path.join(cwd, 'work.txt'), 'utf8'),
+          };
+        }
+        return { structuredOutput: review };
+      };
+
+      const previousCalls = adapter.calls.length;
+      try {
+        if (fault) {
+          // Keep the previous policy readable; inject the fault only in the new staging or verification.
+          t.mock.method(fsPromises, 'mkdir', new Proxy(fsPromises.mkdir, {
+            apply(target, receiver, args) {
+              if (args[0] === receiptsDirectory) {
+                observed.receiptMkdir = { occupant: readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId };
+                if (fault === 'preparation') {
+                  return Promise.reject(Object.assign(new Error('EACCES: fixture blocked mkdir of execution-receipts'), { code: 'EACCES' }));
+                }
+              }
+              return Reflect.apply(target, receiver, args);
+            },
+          }));
+          if (fault === 'verification') {
+            t.mock.method(fsPromises, 'readFile', new Proxy(fsPromises.readFile, {
+              async apply(target, receiver, args) {
+                const content = await Reflect.apply(target, receiver, args);
+                if (!observed.receiptMkdir || observed.verification || args[0] !== path.join(workspace.copyDirectory, hook)) {
+                  return content;
+                }
+                assert.ok(Buffer.isBuffer(content) && content.length > 0);
+                observed.verification = { occupant: readWorkspaceMetadata(workspace.metadataPath)?.currentTaskId };
+                const wrongBytes = Buffer.from(content);
+                wrongBytes[0] = wrongBytes[0]! ^ 1;
+                return wrongBytes;
+              },
+            }));
+          }
+          syncBuiltinESMExports();
+        }
+
+        const started = reviewTaskId
+          ? await tasks.resume({ prompt: 'Continue the review', workingDirectory: repo }, reviewTaskId)
+          : await startHandoff();
+        const result = await waitForTask(tasks, started.taskId);
+        const metadata = readWorkspaceMetadata(workspace.metadataPath);
+        if (fault) {
+          assert.equal(result.status, 'failed');
+          if (fault === 'preparation') {
+            assert.equal(result.error?.code, 'AGY_PROCESS_FAILED');
+            assert.match(result.error?.message ?? '', /fixture blocked mkdir of execution-receipts/);
+          } else {
+            assert.equal(result.error?.code, 'EXECUTION_POLICY_VERIFICATION_FAILED');
+            assert.match(result.error?.message ?? '', /File hash mismatch for \.agents\/bridge-execution-hook\.mjs/);
+          }
+          assert.equal(adapter.calls.length, previousCalls);
+          assert.equal(metadata?.currentTaskId, undefined, 'policy failure must not publish the failed task');
+          assert.ok(observed.receiptMkdir);
+          assert.equal(observed.receiptMkdir.occupant, undefined);
+          if (fault === 'verification') {
+            assert.ok(observed.verification);
+            assert.equal(observed.verification.occupant, undefined);
+          }
+          if (route === 'live resume') {
+            assert.equal(readFileSync(path.join(workspace.copyDirectory, 'work.txt'), 'utf8'), 'work.txt checkpoint\n');
+          }
+          assert.equal(metadata?.currentLineageId, undefined);
+          assert.equal(metadata?.fencedReason, route === 'live resume' ? 'prepare' : 'restore');
+          assert.equal(existsSync(path.join(workspace.copyDirectory, hook)), false);
+          assert.equal(existsSync(archiveDirectoryFor(stateDirectory, result.taskId)), false);
+          assert.equal(existsSync(path.join(receiptsDirectory, `${result.taskId}.jsonl`)), false);
+          await assert.rejects(tasks.preview(result.taskId), { code: 'TASK_NOT_READY' });
+          await assert.rejects(tasks.resume({ prompt: 'Retry the failed turn', workingDirectory: repo }, result.taskId), { code: 'INVALID_SESSION' });
+        } else {
+          assert.equal(result.status, 'completed', JSON.stringify(result.error));
+          assert.equal(adapter.calls.length, previousCalls + 1);
+          assert.equal(observed.launch?.occupant, result.taskId);
+          assert.equal(observed.launch?.bytes, 'work.txt checkpoint\n');
+          assert.equal(metadata?.currentTaskId, result.taskId);
+          assert.equal(metadata?.fencedAt, undefined);
+          assert.ok(result.agentPolicyReceipt);
+          assert.equal(result.agentPolicyReceipt.deniedCount, 0);
+          const { manifest } = await loadVerifiedTaskArchive(stateDirectory, result.taskId, { verifyAllBlobs: true });
+          assert.equal(manifest.mode, 'read-only');
+          assert.equal(manifest.executionPolicy?.executionId, result.taskId);
+          assert.equal(manifest.executionPolicy?.policy.sha256, result.agentPolicy?.sha256);
+          assert.ok(manifest.receipt);
+          const { executionId, bytes, receiptPath } = manifest.receipt;
+          assert.equal(executionId, result.taskId);
+          assert.ok(bytes > 0);
+          assert.ok(observed.launch?.receipts.includes(path.basename(receiptPath)));
+          assert.equal(checkpoints.some(checkpoint => checkpoint.receiptPath === receiptPath), false);
+          assert.equal((await tasks.preview(result.taskId)).sha256, manifest.patchSha256);
+        }
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+
+      assert.deepEqual(await readFile(sourceFile), sourceBytes);
+      for (const file of ['work.txt', 'displaced.txt']) assert.equal(existsSync(path.join(repo, file)), false);
+      for (const checkpoint of checkpoints) {
+        const { manifest } = await loadVerifiedTaskArchive(stateDirectory, checkpoint.taskId, {
+          expectedManifestSha256: checkpoint.sha256,
+          verifyAllBlobs: true,
+        });
+        assert.equal((await tasks.preview(checkpoint.taskId)).sha256, manifest.patchSha256);
+        assert.deepEqual(await readFile(checkpoint.receiptPath), checkpoint.receiptBytes);
+      }
+    });
+  }
+}
 
 test('E89: captureArchivePreviewAndBaseline matches previewProjectCopy + fingerprintProjectCopy on unchanged fast path and changed diff path, and rejects TOCTOU HEAD swap', async t => {
   const root = await realpath(mkdtempSync(path.join(os.tmpdir(), 'bg-e89-capture-')));

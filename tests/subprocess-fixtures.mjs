@@ -1,8 +1,33 @@
-import { existsSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const args = process.argv.slice(2);
-const scenario = process.env.TEST_SCENARIO || (args.includes('--scenario') ? args[args.indexOf('--scenario') + 1] : '');
+export function finishAgyTurn(cwd, conversationId) {
+  const decision = execFileSync(process.execPath, ['bridge-execution-hook.mjs'], {
+    cwd: path.join(cwd, '.agents'), encoding: 'utf8', windowsHide: true,
+    input: JSON.stringify({ toolCall: { name: 'finish', args: {} }, workspacePaths: [cwd], conversationId }),
+  });
+  assert.equal(JSON.parse(decision).decision, 'allow', decision);
+}
+
+export function finishAgyChild(child, cwd, conversationId) {
+  try {
+    finishAgyTurn(cwd, conversationId);
+    return true;
+  } catch (error) {
+    child.stderr.write(String(error));
+    child.exitCode = 1;
+    child.emit('close', 1);
+    return false;
+  }
+}
+
+// The controlled adapters import the hook driver; only the CLI fixture consumes stdin.
+const isMain = process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+const args = isMain ? process.argv.slice(2) : [];
+const scenario = isMain ? process.env.TEST_SCENARIO || (args.includes('--scenario') ? args[args.indexOf('--scenario') + 1] : '') : '';
 
 if (args.includes('--version')) {
   if (scenario === 'version-fail') {
@@ -31,7 +56,7 @@ if (args.includes('--help')) {
     console.log('unrelated-command\n--foo\n--bar');
     process.exit(0);
   }
-  console.log('--input-format stream-json\n--output-format stream-json\n--model\n--conversation\n--sandbox\n--add-dir\n--new-project\n--json-schema\n--mode (accept-edits, plan)\nmodels');
+  console.log('--input-format stream-json\n--output-format stream-json\n--model\n--conversation\n--sandbox\n--add-dir\n--new-project\n--json-schema\n--settings\n--mode (accept-edits, plan)\nmodels');
   process.exit(0);
 }
 
@@ -148,20 +173,23 @@ if (scenario === 'result-non-success-status') {
   process.exit(0);
 }
 
-// Default normal execution: consume stdin, echo user message and report SUCCESS
-let input = '';
-for await (const chunk of process.stdin) input += chunk;
-const prompt = JSON.parse(input.trim()).message.content;
-const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : 'mock-conversation';
+if (isMain) {
+  // Default normal execution: consume stdin, echo user message and report SUCCESS
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  const prompt = JSON.parse(input.trim()).message.content;
+  const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : 'mock-conversation';
 
-console.log(JSON.stringify({ event: 'init', conversation_id: conversationId, init: { cwd: process.cwd(), args } }));
-console.log(JSON.stringify({
-  event: 'result',
-  result: {
-    conversation_id: conversationId,
-    status: 'SUCCESS',
-    response: prompt,
-    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, thinking_tokens: 0, cache_read_tokens: 0 },
-  },
-}));
-process.exit(0);
+  console.log(JSON.stringify({ event: 'init', conversation_id: conversationId, init: { cwd: process.cwd(), args } }));
+  if (args.includes('--settings') && existsSync('.agents/bridge-execution-hook.mjs')) finishAgyTurn(process.cwd(), conversationId);
+  console.log(JSON.stringify({
+    event: 'result',
+    result: {
+      conversation_id: conversationId,
+      status: 'SUCCESS',
+      response: prompt,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, thinking_tokens: 0, cache_read_tokens: 0 },
+    },
+  }));
+  process.exit(0);
+}

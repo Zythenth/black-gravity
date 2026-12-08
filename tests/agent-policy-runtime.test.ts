@@ -15,18 +15,20 @@ import { discardProjectCopy, fingerprintProjectCopy } from '../src/isolation.js'
 import type { RunOptions, TaskRecord } from '../src/types.js';
 import { waitForTask } from './wait-for-task.js';
 
-function hookResult(cwd: string, conversationId: string, name: string, args: unknown): { decision: string; reason: string } {
+function hookResult(cwd: string, conversationId: string | null, name: string, args: unknown): { decision: string; reason: string } {
   const child = spawnSync(process.execPath, ['bridge-execution-hook.mjs'], { cwd: path.join(cwd, '.agents'), input: JSON.stringify({ workspacePaths: [cwd], conversationId, toolCall: { name, args } }), encoding: 'utf8', windowsHide: true, timeout: 60000 });
   assert.equal(child.status, 0, child.stderr);
   const parsed = JSON.parse(child.stdout) as { decision: string; reason: string };
   return { decision: parsed.decision, reason: parsed.reason };
 }
-function hook(cwd: string, conversationId: string, name: string, args: unknown) {
+function hook(cwd: string, conversationId: string | null, name: string, args: unknown) {
   return hookResult(cwd, conversationId, name, args).decision;
 }
 class GuardedAdapter extends ControlledCliAdapter {
   calls: Array<{ options: RunOptions; cwd: string }> = [];
-  behavior: 'guarded' | 'guarded-with-silent-denials' | 'guarded-with-denied-read' | 'guarded-with-inflated-read-steps' | 'guarded-with-silent-denied-read' | 'guarded-with-denied-write' | 'bypass' | 'tamper' = 'guarded';
+  behavior: 'guarded' | 'guarded-with-silent-denials' | 'guarded-with-unbound-denials' | 'guarded-with-foreign-finish'
+    | 'guarded-with-denied-read' | 'guarded-with-inflated-read-steps' | 'guarded-with-silent-denied-read'
+    | 'guarded-with-denied-write' | 'bypass' | 'tamper' = 'guarded';
   override spawnTask(options: RunOptions, _model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
     this.calls.push({ options, cwd });
     const child = new EventEmitter() as ChildProcessWithoutNullStreams, stdout = new PassThrough(), stderr = new PassThrough();
@@ -39,6 +41,12 @@ class GuardedAdapter extends ControlledCliAdapter {
         if (this.behavior === 'guarded-with-silent-denials') {
           assert.equal(hook(cwd, session, 'run_command', { CommandLine: 'inert fixture' }), 'deny');
           assert.equal(hook(cwd, session, 'call_mcp_tool', { ServerName: 'unselected', ToolName: 'echo', Arguments: {} }), 'deny');
+        }
+        if (this.behavior === 'guarded-with-unbound-denials') {
+          for (const conversation of [null, 'unrelated-fixture']) {
+            assert.equal(hook(cwd, conversation, 'unavailable_fixture_tool', {}), 'deny');
+            assert.equal(hook(cwd, conversation, 'view_file', { AbsolutePath: path.join(cwd, 'missing-inside.txt') }), 'deny');
+          }
         }
         if (this.behavior === 'guarded-with-denied-read') {
           let stepIndex = 10;
@@ -109,7 +117,8 @@ class GuardedAdapter extends ControlledCliAdapter {
           assert.equal(hook(cwd, session, 'write_to_file', { TargetFile: path.join(cwd, 'created.txt') }), 'allow');
           await writeFile(path.join(cwd, 'created.txt'), 'created by controlled adapter\n');
         }
-        assert.equal(hook(cwd, session, 'finish', {}), 'allow');
+        const finishConversation = this.behavior === 'guarded-with-foreign-finish' ? 'unrelated-fixture' : session;
+        assert.equal(hook(cwd, finishConversation, 'finish', {}), 'allow');
       }
       if (this.behavior === 'tamper') await writeFile(path.join(cwd, '.agents/hooks.json'), '{}');
       const result = options.roleDefinition?.baseRole === 'reviewer' ? { summary: 'Inspected fixture.', reviewedFiles: ['source.txt'], findings: [], unverified: [] } : { marker: 'guarded' };
@@ -197,11 +206,36 @@ test('omitting caller selectors cannot bypass an explicit human ceiling', async 
     assert.equal(task.status, 'completed', JSON.stringify(task.error)); assert.deepEqual(task.agentPolicy!.nativeTools, ['view_file', 'finish']); assert.ok(task.agentPolicyReceipt);
   }, { BRIDGE_ALLOWED_AGY_TOOLS: '["view_file"]' });
 });
-test('a newly configured human ceiling cannot silently reuse an unguarded legacy session', async () => {
-  await fixture(async ({ source, tasks, adapter, config }) => {
-    adapter.behavior = 'bypass'; const first = await end(tasks, await tasks.run({ prompt: 'Legacy fixture.', workingDirectory: source, mode: 'read-only' })); assert.equal(first.status, 'completed'); assert.equal(first.agentPolicy, undefined);
-    config.enforceAgentPolicy = true; config.allowedAgyTools = ['view_file'];
-    await assert.rejects(tasks.run({ prompt: 'Continue under new ceiling.', workingDirectory: source, sessionId: first.sessionId }), { code: 'AGENT_POLICY_CHANGED' }); assert.equal(adapter.calls.length, 1);
+test('an unguarded legacy read-only session cannot resume with or without a configured human ceiling', async () => {
+  await fixture(async ({ source, tasks, adapter, config, managers }) => {
+    adapter.behavior = 'bypass';
+    const first = await end(tasks, await tasks.run({ prompt: 'Legacy fixture.', workingDirectory: source, mode: 'write' }));
+    assert.equal(first.status, 'completed');
+    assert.equal(first.agentPolicy, undefined);
+    assert.ok(first.sessionId);
+    await tasks.shutdown();
+
+    // Seed the old read-only record from an unguarded copy that the fixture left untouched.
+    const store = new StateStore(config.stateDirectory);
+    const legacy = store.load().find(item => item.record.taskId === first.taskId)!;
+    legacy.record.mode = 'read-only';
+    legacy.options.mode = 'read-only';
+    store.save(legacy);
+
+    for (const enforceAgentPolicy of [false, true]) {
+      const recoveredConfig = {
+        ...config, enforceAgentPolicy,
+        ...(enforceAgentPolicy ? { allowedAgyTools: ['view_file' as const] } : {}),
+      };
+      const recovered = new TaskManager(adapter, recoveredConfig); managers.push(recovered);
+      assert.equal(recovered.status(first.taskId).mode, 'read-only');
+      assert.equal(recovered.status(first.taskId).agentPolicy, undefined);
+      await assert.rejects(recovered.run({ prompt: 'Continue the historical session.', workingDirectory: source, sessionId: first.sessionId }), {
+        code: 'AGENT_POLICY_CHANGED',
+      });
+      assert.equal(adapter.calls.length, 1);
+      await recovered.shutdown();
+    }
   });
 });
 
@@ -234,6 +268,39 @@ test('silent pre-tool hook denial receipt fails completed CLI run and preserves 
     assert.ok(task.agentPolicyReceipt);
     assert.ok(task.agentPolicyReceipt.decisionCount >= 5);
     assert.equal(task.agentPolicyReceipt.deniedCount, 2);
+  });
+});
+
+test('read-only receipt retains non-read denials with missing or foreign conversations; write remains conversation-scoped', async () => {
+  for (const mode of ['read-only', 'write'] as const) {
+    await fixture(async ({ source, tasks, adapter }) => {
+      adapter.behavior = 'guarded-with-unbound-denials';
+      const task = await end(tasks, await tasks.run({
+        prompt: 'Unbound denial fixture.', workingDirectory: source, mode,
+        allowedTools: mode === 'read-only' ? ['view_file'] : ['view_file', 'write_to_file'],
+      }));
+      if (mode === 'read-only') {
+        assert.equal(task.status, 'failed');
+        assert.equal(task.error?.code, 'AGY_PROCESS_FAILED');
+        assert.match(task.error?.message ?? '', /denied 2 tool calls/i);
+        assert.equal(task.agentPolicyReceipt?.decisionCount, 4);
+        assert.equal(task.agentPolicyReceipt?.deniedCount, 2);
+      } else {
+        assert.equal(task.status, 'completed', JSON.stringify(task.error));
+        assert.equal(task.agentPolicyReceipt?.decisionCount, 3);
+        assert.equal(task.agentPolicyReceipt?.deniedCount, 0);
+      }
+      assert.equal(task.agentPolicyReceipt?.deniedReadCount, undefined);
+    });
+  }
+});
+
+test('a permitted finish in another conversation cannot complete a read-only turn', async () => {
+  await fixture(async ({ source, tasks, adapter }) => {
+    adapter.behavior = 'guarded-with-foreign-finish';
+    const task = await end(tasks, await tasks.run({ prompt: 'Foreign finish fixture.', workingDirectory: source, mode: 'read-only' }));
+    assert.equal(task.status, 'failed');
+    assert.equal(task.error?.code, 'AGENT_POLICY_UNVERIFIED');
   });
 });
 

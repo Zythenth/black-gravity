@@ -59,7 +59,15 @@ class ControlledIdentityCliAdapter extends ControlledCliAdapter {
   override spawnTask(options: RunOptions, model: string | undefined, cwd: string): CliProcess {
     this.spawnCalls += 1;
     const sessionId = options.sessionId ?? `session-${this.spawnCalls}`;
+    const hookEvents = this.onSpawn?.(options, model, cwd, sessionId);
+    const events = hookEvents ?? this.nextEvents ?? [
+      { event: 'init', conversation_id: sessionId },
+      { event: 'result', result: { status: 'SUCCESS', conversation_id: sessionId, response: 'ok' } },
+    ];
     if (options.agentPolicy) {
+      const init = events.find((event): event is { event: 'init'; conversation_id?: unknown } =>
+        !!event && typeof event === 'object' && 'event' in event && event.event === 'init');
+      assert.ok(typeof init?.conversation_id === 'string' && init.conversation_id, 'Expected a conversation ID in init');
       const hook = spawnSync(process.execPath, ['bridge-execution-hook.mjs'], {
         cwd: path.join(cwd, '.agents'),
         windowsHide: true,
@@ -67,17 +75,12 @@ class ControlledIdentityCliAdapter extends ControlledCliAdapter {
         input: JSON.stringify({
           toolCall: { name: 'finish', args: {} },
           workspacePaths: [cwd],
-          conversationId: sessionId,
+          conversationId: init.conversation_id,
         }),
       });
       assert.equal(hook.status, 0, hook.stderr);
       assert.equal(JSON.parse(hook.stdout).decision, 'allow');
     }
-    const hookEvents = this.onSpawn?.(options, model, cwd, sessionId);
-    const events = hookEvents ?? this.nextEvents ?? [
-      { event: 'init', conversation_id: sessionId },
-      { event: 'result', result: { status: 'SUCCESS', conversation_id: sessionId, response: 'ok' } },
-    ];
     if (!hookEvents) this.nextEvents = undefined;
     return createMockProcess(events);
   }

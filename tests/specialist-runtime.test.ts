@@ -18,11 +18,17 @@ import { successOutputSchemas } from '../src/output-schemas.js';
 import type { RunOptions, TaskRecord } from '../src/types.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyTurn } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
+
 class RecordingAdapter extends ControlledCliAdapter {
   calls: Array<{ options: RunOptions; model: string | undefined; cwd: string }> = [];
   override async listModels(): Promise<Model[]> { return ['model-a', 'model-b'].map(id => ({ id, name: id })); }
   override spawnTask(options: RunOptions, model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
     this.calls.push({ options: structuredClone(options), model, cwd });
+    const conversationId = options.sessionId ?? randomUUID();
+    if (options.agentPolicy) {
+      finishAgyTurn(cwd, conversationId);
+    }
     const child = new EventEmitter() as ChildProcessWithoutNullStreams;
     const stdout = new PassThrough();
     Object.assign(child, { stdin: new PassThrough(), stdout, stderr: new PassThrough(), pid: undefined, exitCode: null, killed: false,
@@ -31,7 +37,7 @@ class RecordingAdapter extends ControlledCliAdapter {
       const output = options.roleDefinition?.baseRole === 'planner'
         ? { summary: 'Inspected fixture.', steps: [{ description: 'Check selected source.', files: ['chosen.txt'], verification: 'Read chosen.txt.' }], unverified: [] }
         : { marker: 'profile-result' };
-      stdout.write(JSON.stringify({ event: 'init', conversation_id: options.sessionId ?? randomUUID() }) + '\n');
+      stdout.write(JSON.stringify({ event: 'init', conversation_id: conversationId }) + '\n');
       stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', structured_output: output } }) + '\n');
       stdout.end(); Object.assign(child, { exitCode: 0 }); child.emit('close', 0);
     });

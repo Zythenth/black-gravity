@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { git, type HostGitOptions } from './host-git.js';
 import { isUtf8 } from 'node:buffer';
-import { createReadStream, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, lstatSync, readFileSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { link, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
@@ -82,6 +82,9 @@ export interface FixedWorkspaceOptions {
   stateDirectory: string;
   lineageId: string;
   taskId: string;
+  checkBeforeInvalidate?: () => void;
+  prepareBeforePublish?: (project: ProjectCopy) => Promise<void>;
+  checkBeforePublish?: () => void;
   onPrepared?: (metrics: { preparationMs: number; scopeSha256: string }) => void;
 }
 
@@ -821,10 +824,13 @@ export async function createProjectCopy(
     includedFiles: selected,
     blockedFiles: preflight.blocked,
   };
+  let workspaceInvalidated = false;
+  if (fixedWorkspace) workspace?.checkBeforeInvalidate?.();
   try {
     if (fixedWorkspace) {
       // Atomically fence the previous occupant before the first destructive filesystem mutation.
       invalidateWorkspaceOccupant(fixedWorkspace, sourceDirectory, 'prepare');
+      workspaceInvalidated = true;
       await emptyDirectoryContents(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory);
       await emptyDirectoryContents(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory);
       if (!existingCopy) {
@@ -865,7 +871,10 @@ export async function createProjectCopy(
     ]);
     const preparationMs = Math.round((performance.now() - prepareStartMs) * 1000) / 1000;
     if (fixedWorkspace && workspace) {
+      if (workspace.prepareBeforePublish) await workspace.prepareBeforePublish(project);
       const existingMeta = readWorkspaceMetadata(fixedWorkspace.metadataPath);
+      // Check for termination after the last await and before publishing.
+      workspace.checkBeforePublish?.();
       writeWorkspaceMetadata(fixedWorkspace.metadataPath, {
         version: 1,
         sourceDirectory,
@@ -884,12 +893,27 @@ export async function createProjectCopy(
       throw error;
     }
     if (fixedWorkspace) {
-      await emptyDirectoryContents(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory).catch(() => {});
-      await emptyDirectoryContents(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory).catch(() => {});
+      const strictCleanup = workspace?.prepareBeforePublish !== undefined;
+      if (strictCleanup && !workspaceInvalidated) throw error;
+      const cleanupFailures: unknown[] = [];
+      const recordCleanupFailure = (failure: unknown) => { cleanupFailures.push(failure); };
+      await emptyDirectoryContents(fixedWorkspace.copyDirectory, fixedWorkspace.stateDirectory).catch(recordCleanupFailure);
+      await emptyDirectoryContents(fixedWorkspace.gitDirectory, fixedWorkspace.stateDirectory).catch(recordCleanupFailure);
       if (project.executionPolicy && project.executionStateDirectory) {
-        await discardExecutionPolicy(project.executionPolicy, project.executionStateDirectory).catch(() => {});
+        await discardExecutionPolicy(project.executionPolicy, project.executionStateDirectory).catch(recordCleanupFailure);
       }
-      invalidateWorkspaceOccupant(fixedWorkspace, sourceDirectory, 'prepare');
+      try {
+        invalidateWorkspaceOccupant(fixedWorkspace, sourceDirectory, 'prepare');
+      } catch (failure) {
+        if (!strictCleanup) throw failure;
+        recordCleanupFailure(failure);
+      }
+      if (strictCleanup && cleanupFailures.length) {
+        const details = [error, ...cleanupFailures].map(failure => failure instanceof BridgeError
+          ? `${failure.code}: ${failure.message}`
+          : failure instanceof Error ? failure.message : String(failure));
+        throw new BridgeError('EXECUTION_POLICY_CLEANUP_FAILED', `Could not clean up the unpublished preparation: ${details.join('; ')}`);
+      }
     } else {
       await discardProjectCopy(project);
     }
@@ -1601,43 +1625,86 @@ export async function captureArchivePreviewAndBaseline(
   return { preview, treeSha256, baselineBlobs };
 }
 
-export async function verifyReadOnlyCopy(project: ProjectCopy, baseline: ReadonlyMap<string, string> = project.baseline): Promise<void> {
-  await verifyManagedCopy(project);
-  const expected = new Map([...baseline, ...(project.providedSkills ?? []).flatMap(skill => skill.files.map(file => [file.path, file.sha256] as [string, string])), ...(project.executionPolicy?.files ?? []).map(file => [file.path, file.sha256] as [string, string])]);
-  const guardExpected = project.executionPolicy
-    ? undefined
-    : new Map(buildAgentGuardFiles(project.copyDirectory, await realpath(project.copyDirectory), 'read-only').map(file => [
-        file.path as string,
-        createHash('sha256').update(file.content, 'utf8').digest('hex'),
-      ]));
-  const seen = new Set<string>();
-  const seenGuard = new Set<string>();
-  async function visit(directory: string, prefix = ''): Promise<void> {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const relative = prefix + entry.name;
-      if (entry.isDirectory()) await visit(path.join(directory, entry.name), relative + '/');
-      else if (guardExpected?.has(relative)) {
-        seenGuard.add(relative);
-        if (!entry.isFile() || guardExpected.get(relative) !== await sha256File(path.join(directory, entry.name))) {
-          throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task changed the copy: ' + relative);
-        }
-      } else {
-        seen.add(relative);
-        if (!entry.isFile() || expected.get(relative) !== await sha256File(path.join(directory, entry.name))) {
-          throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task changed the copy: ' + relative);
-        }
+function readOnlyEntryIdentity(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.nlink}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+export async function snapshotReadOnlyCopy(
+  project: ProjectCopy, baseline: ReadonlyMap<string, string>, limits: ProjectLimits, before?: ReadonlyMap<string, string>,
+): Promise<Map<string, string>> {
+  try {
+    await verifyManagedCopy(project);
+    const expected = new Map(baseline);
+    for (const skill of project.providedSkills ?? []) {
+      for (const file of skill.files) expected.set(file.path, file.sha256);
+    }
+    // Only the fixed guard is installed outside the copy's payload budget.
+    const fixedGuardBytes = new Map<string, bigint>();
+    if (project.executionPolicy) {
+      for (const file of project.executionPolicy.files) expected.set(file.path, file.sha256);
+    } else {
+      for (const file of buildAgentGuardFiles(project.copyDirectory, await realpath(project.copyDirectory), 'read-only')) {
+        expected.set(file.path, createHash('sha256').update(file.content, 'utf8').digest('hex'));
+        fixedGuardBytes.set(file.path, BigInt(Buffer.byteLength(file.content, 'utf8')));
       }
     }
-  }
-  await visit(project.copyDirectory);
-  if (guardExpected && seenGuard.size !== guardExpected.size) {
-    for (const relative of guardExpected.keys()) if (!seenGuard.has(relative)) {
-      throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task deleted: ' + relative);
+    const expectedDirs = ancestorDirectories(expected.keys());
+    const snapshot = new Map<string, string>();
+    let remainingBytes = BigInt(limits.maxCopyBytes);
+    if (expected.size - fixedGuardBytes.size > limits.maxCopyFiles) throw new BridgeError('COPY_LIMIT_EXCEEDED', 'Read-only copy exceeds configured file limit');
+    const changed = (relative: string) => new BridgeError('READ_ONLY_VIOLATION', 'Read-only task changed the copy: ' + (relative || '.'));
+    async function visit(full: string, relative: string): Promise<void> {
+      const stat = await lstat(full, { bigint: true });
+      const identity = readOnlyEntryIdentity(stat);
+      const matchesBefore = !before || identity === before.get(relative);
+      if (stat.isDirectory() && (!relative || expectedDirs.has(relative))) {
+        for await (const { name } of await opendir(full)) {
+          await visit(path.join(full, name), relative ? `${relative}/${name}` : name);
+        }
+      } else {
+        const expectedSha = expected.get(relative);
+        if (!stat.isFile() || stat.nlink !== 1n || !expectedSha || !matchesBefore) throw changed(relative);
+        const guardSize = fixedGuardBytes.get(relative);
+        if (guardSize !== undefined) {
+          if (stat.size !== guardSize) throw changed(relative);
+        } else {
+          remainingBytes -= stat.size;
+          if (remainingBytes < 0n) throw new BridgeError('COPY_LIMIT_EXCEEDED', 'Read-only copy exceeds configured byte limit');
+        }
+        await checkedPath(project.copyDirectory, relative, true);
+        const handle = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+        try {
+          if (readOnlyEntryIdentity(await handle.stat({ bigint: true })) !== identity) throw changed(relative);
+          const hash = createHash('sha256');
+          if (stat.size > 0n) {
+            for await (const chunk of handle.createReadStream({ autoClose: false, start: 0, end: Number(stat.size) - 1 })) hash.update(chunk);
+          }
+          if (hash.digest('hex') !== expectedSha) throw changed(relative);
+        } finally { await handle.close(); }
+      }
+      if (!matchesBefore || readOnlyEntryIdentity(await lstat(full, { bigint: true })) !== identity) throw changed(relative);
+      snapshot.set(relative, identity);
     }
+    await visit(project.copyDirectory, '');
+    for (const relative of expected.keys()) {
+      if (!snapshot.has(relative)) throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task deleted: ' + relative);
+    }
+    return snapshot;
+  } catch (error) {
+    const code = error instanceof BridgeError ? error.code : (error as NodeJS.ErrnoException)?.code;
+    if (before && (code === 'ENOENT' || code === 'COPY_MISSING' || code === 'UNSAFE_PROJECT_PATH')) {
+      throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task removed or replaced part of the copy');
+    }
+    if (error instanceof BridgeError) throw error;
+    throw new BridgeError('READ_ONLY_COPY_UNVERIFIED', 'Could not verify the read-only copy' + (code ? ` (${code})` : ''));
   }
-  for (const relative of expected.keys()) if (!seen.has(relative)) {
-    throw new BridgeError('READ_ONLY_VIOLATION', 'Read-only task deleted: ' + relative);
-  }
+}
+
+export async function verifyReadOnlyCopy(
+  project: ProjectCopy, baseline: ReadonlyMap<string, string> = project.baseline,
+  before?: ReadonlyMap<string, string>, limits: ProjectLimits = DEFAULT_PROJECT_LIMITS,
+): Promise<void> {
+  await snapshotReadOnlyCopy(project, baseline, limits, before);
 }
 
 export function extractFilePatch(preview: ChangePreview, file: string): string {

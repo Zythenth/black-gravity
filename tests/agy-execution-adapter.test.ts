@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { type ChildProcessWithoutNullStreams, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -9,6 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { AGY_ADAPTER_VERSION, AgyExecutionAdapter, type AgyExecutionHooks } from '../src/agy-execution-adapter.js';
+import { resolveAgentPolicy } from '../src/agent-policy.js';
 import { CliAdapter, taskPrompt } from '../src/cli-adapter.js';
 import { loadConfig } from '../src/config.js';
 import {
@@ -17,6 +19,7 @@ import {
   type ExecutionRequest,
   type ExecutionResult,
 } from '../src/execution-contract.js';
+import { createProjectCopy, discardProjectCopy, type ProjectCopy } from '../src/isolation.js';
 import { TaskManager } from '../src/task-manager.js';
 import type { RunOptions } from '../src/types.js';
 import { AgyExecutionFixture } from './agy-fixture.js';
@@ -24,6 +27,7 @@ import { ControlledCliAdapter, fixtureDiscovery } from './controlled-cli-adapter
 import { OtherProviderExecutionFixture } from './other-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyTurn } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_AGY = path.resolve(HERE, '../../tests/mock-agy.mjs');
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'timeout']);
@@ -288,6 +292,10 @@ test('AgyExecutionAdapter exposes neutral identity, discovery capabilities, and 
       assert.equal(failed.error.code, 'AGY_CAPABILITY_UNAVAILABLE');
       assert.match(failed.error.message, /read/);
     }
+    const writeRequest = makeRequest({ workingDirectory: env.repoDir });
+    assert.deepEqual(await readDenied.execute(writeRequest, {
+      runOptions: { prompt: writeRequest.prompt, workingDirectory: env.repoDir, mode: 'read-only' },
+    }), failed);
 
     const missingConfig = loadConfig({
       BRIDGE_STATE_DIRECTORY: env.stateDir,
@@ -341,6 +349,113 @@ process.exit(1);`,
       assert.equal(lazyResult.response, 'discovered ok');
     }
     assert.equal(lazyAdapter.capabilities.write, 'supported');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('agy rejects incompatible read-only launch capabilities before preparing the project', async () => {
+  for (const { role, modeHelp, missingFlag } of [
+    { role: 'reviewer', modeHelp: '--mode (accept-edits, plan-preview) --example plan', missingFlag: undefined },
+    { role: 'planner', modeHelp: '--mode (accept-edits, auto)', missingFlag: undefined },
+    { role: 'reviewer', modeHelp: '--mode (accept-edits, plan)', missingFlag: '--json-schema' },
+    { role: 'reviewer', modeHelp: '--mode (accept-edits, plan)', missingFlag: '--settings' },
+  ] as const) {
+    const env = createWorkspace();
+    let project: ProjectCopy | undefined;
+    try {
+      const config = loadConfig({ BRIDGE_STATE_DIRECTORY: env.stateDir, AGY_PATH: process.execPath });
+      const help = ['--output-format stream-json', '--sandbox', '--settings', '--json-schema', modeHelp]
+        .filter(line => line !== missingFlag).join('\n');
+      const cli = new CliAdapter(config, ['-e', `
+        if (process.argv.includes('--help')) console.log(${JSON.stringify(help)});
+        else if (process.argv.includes('--version')) console.log('1.2.11');
+        else throw new Error('Fixture must not launch a turn');
+      `, '--']);
+      const taskId = randomUUID();
+      const policy = resolveAgentPolicy({}, config.allowedAgyTools, config.mcpCatalog, 'read-only', taskId);
+      project = await createProjectCopy(env.repoDir, undefined, undefined, config, [], {
+        policy, catalog: config.mcpCatalog, stateDirectory: env.stateDir, executionId: taskId,
+      });
+      assert.ok(project.executionPolicy);
+      const request = makeRequest({ taskId, workingDirectory: env.repoDir, role, mode: 'read-only' });
+      let preparations = 0;
+      const result = await new AgyExecutionAdapter(cli, config).execute(request, {
+        readOnlyPolicy: project.executionPolicy,
+        spawnWorkingDirectory: project.copyDirectory,
+        runOptions: { prompt: request.prompt, workingDirectory: env.repoDir, role, mode: 'read-only', agentPolicy: policy },
+        beforeSpawn: () => { preparations++; return undefined; },
+      });
+      assert.ok(result.status === 'failed', JSON.stringify(result));
+      assert.equal(result.error.code, 'AGY_CAPABILITY_UNAVAILABLE');
+      assert.equal(preparations, 0, `${role}: ${help}`);
+    } finally {
+      if (project) await discardProjectCopy(project);
+      env.cleanup();
+    }
+  }
+});
+
+test('standalone agy rejects a reviewer write request before launch preparation', async () => {
+  const env = createWorkspace();
+  try {
+    const config = loadConfig({ BRIDGE_STATE_DIRECTORY: env.stateDir, AGY_PATH: process.execPath });
+    const cli = new ControlledCliAdapter(config);
+    let preparations = 0;
+    const result = await new AgyExecutionAdapter(cli, config).execute(
+      makeRequest({ workingDirectory: env.repoDir, role: 'reviewer', mode: 'write' }),
+      { beforeSpawn: () => { preparations++; return undefined; } },
+    );
+    assert.ok(result.status === 'failed', JSON.stringify(result));
+    assert.equal(result.error.code, 'INVALID_ROLE');
+    assert.equal(preparations, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('standalone agy resolves configured roles and returns typed errors before spawning', async () => {
+  const env = createWorkspace();
+  try {
+    const instruction = 'Check the public fixture wording.';
+    const config = loadConfig({
+      BRIDGE_STATE_DIRECTORY: env.stateDir,
+      AGY_PATH: process.execPath,
+      BRIDGE_CUSTOM_ROLES: JSON.stringify([
+        { name: 'fixture-reviewer', baseRole: 'reviewer', instruction },
+        { name: 'fixture-writer', baseRole: 'implementer', instruction },
+      ]),
+    });
+    class CountingCli extends CliAdapter {
+      launches = 0;
+      override spawnTask(...args: Parameters<CliAdapter['spawnTask']>): ReturnType<CliAdapter['spawnTask']> {
+        this.launches++;
+        return super.spawnTask(...args);
+      }
+    }
+    const cli = new CountingCli(config, [MOCK_AGY]);
+    const adapter = new AgyExecutionAdapter(cli, config);
+    for (const [role, code] of [
+      ['fixture-reviewer', 'AGENT_POLICY_UNVERIFIED'],
+      ['unknown-fixture-role', 'INVALID_ROLE'],
+    ] as const) {
+      const result = await adapter.execute(makeRequest({ workingDirectory: env.repoDir, role, mode: 'read-only' }));
+      assert.ok(result.status === 'failed', JSON.stringify(result));
+      assert.equal(result.error.code, code);
+      assert.equal(cli.launches, 0);
+    }
+
+    const child = cli.spawnTask({
+      workingDirectory: env.repoDir, role: 'fixture-writer', mode: 'write', prompt: 'Public fixture.',
+    }, undefined, env.repoDir);
+    let output = '';
+    child.stdout.on('data', chunk => { output += String(chunk); });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(exitCode, 0);
+    assert.ok(output.includes(instruction));
   } finally {
     env.cleanup();
   }
@@ -1636,10 +1751,14 @@ test('ControlledCliAdapter skips real agy probe with nonexistent AGY_PATH while 
 
   class SimulatedProbeGuardAdapter extends ControlledCliAdapter {
     override spawnTask(
-      _options: RunOptions,
+      options: RunOptions,
       _model: string | undefined,
-      _cwd: string,
+      cwd: string,
     ): ChildProcessWithoutNullStreams {
+      const conversationId = 'sim-conv-1';
+      if (options.mode === 'read-only' && options.agentPolicy) {
+        finishAgyTurn(cwd, conversationId);
+      }
       const child = Object.assign(new EventEmitter(), {
         stdout: new PassThrough(),
         stderr: new PassThrough(),
@@ -1655,13 +1774,13 @@ test('ControlledCliAdapter skips real agy probe with nonexistent AGY_PATH while 
         },
       });
       setImmediate(() => {
-        child.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'sim-conv-1' }) + '\n');
+        child.stdout.write(JSON.stringify({ event: 'init', conversation_id: conversationId }) + '\n');
         child.stdout.write(
           JSON.stringify({
             event: 'result',
             result: {
               status: 'SUCCESS',
-              conversation_id: 'sim-conv-1',
+              conversation_id: conversationId,
               response: 'simulated without real agy probe',
             },
           }) + '\n',

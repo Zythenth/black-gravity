@@ -216,17 +216,18 @@ export interface ResolvedAgentPolicy {
   nativeTools: NativeTool[];
   mcpServers: ResolvedMcpServer[];
   catalogSha256: string;
+  readOnlyDefault?: true;
   sha256: string;
 }
 
 export const resolvedAgentPolicySchema = z.object({
   mode: z.enum(['write', 'read-only']), nativeTools: nativeToolsSchema,
   mcpServers: z.array(z.object({ serverId: z.string().regex(serverIdRegex), serverName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/), tools: z.array(z.string().regex(toolNameRegex)).min(1).max(100) }).strict()).max(20),
-  catalogSha256: z.string().regex(/^[a-f0-9]{64}$/), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  catalogSha256: z.string().regex(/^[a-f0-9]{64}$/), readOnlyDefault: z.literal(true).optional(), sha256: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict().superRefine((policy, ctx) => {
-  const { mode, nativeTools, mcpServers, catalogSha256 } = policy;
-  const expected = crypto.createHash('sha256').update(JSON.stringify({ mode, nativeTools, mcpServers, catalogSha256 })).digest('hex');
-  if (policy.sha256 !== expected || !nativeTools.includes('finish') || new Set(mcpServers.map(s => s.serverId)).size !== mcpServers.length || new Set(mcpServers.map(s => s.serverName)).size !== mcpServers.length || mcpServers.some(s => new Set(s.tools).size !== s.tools.length) || (mode === 'read-only' && nativeTools.some(tool => !['finish', 'view_file'].includes(tool)))) {
+  const { mode, nativeTools, mcpServers, catalogSha256, readOnlyDefault } = policy;
+  const expected = crypto.createHash('sha256').update(JSON.stringify({ mode, nativeTools, mcpServers, catalogSha256, readOnlyDefault })).digest('hex');
+  if (policy.sha256 !== expected || !nativeTools.includes('finish') || new Set(mcpServers.map(s => s.serverId)).size !== mcpServers.length || new Set(mcpServers.map(s => s.serverName)).size !== mcpServers.length || mcpServers.some(s => new Set(s.tools).size !== s.tools.length) || (mode === 'read-only' && nativeTools.some(tool => !['finish', 'view_file'].includes(tool))) || (readOnlyDefault && (mode !== 'read-only' || mcpServers.length > 0))) {
     ctx.addIssue({ code: 'custom', message: 'Invalid resolved policy identity or tool selection' });
   }
 });
@@ -251,7 +252,8 @@ export function resolveAgentPolicy(
   ceilingTools: NativeTool[],
   catalog: McpCatalogEntry[],
   mode: 'write' | 'read-only',
-  namespace: string
+  namespace: string,
+  readOnlyDefault = false,
 ): ResolvedAgentPolicy {
   // Validate mode
   if (mode !== 'write' && mode !== 'read-only') {
@@ -279,6 +281,9 @@ export function resolveAgentPolicy(
   const parsedSelection = agentPolicySelectionSchema.safeParse(selection);
   if (!parsedSelection.success) {
     throw new BridgeError('POLICY_NOT_ALLOWED', `Invalid agent policy selection: ${parsedSelection.error.message}`);
+  }
+  if (readOnlyDefault && (mode !== 'read-only' || parsedSelection.data.mcpServers?.length)) {
+    throw new BridgeError('POLICY_NOT_ALLOWED', 'Default read-only policy cannot grant MCP tools or be used for write tasks');
   }
 
   // Native tools resolution
@@ -402,6 +407,7 @@ export function resolveAgentPolicy(
     nativeTools: resolvedNative,
     mcpServers: resolvedMcpServers,
     catalogSha256,
+    ...(readOnlyDefault ? { readOnlyDefault: true as const } : {}),
   };
 
   const sha256 = crypto
@@ -410,14 +416,13 @@ export function resolveAgentPolicy(
     .digest('hex');
 
   return {
-    mode,
+    ...publicPayload,
     nativeTools: [...resolvedNative],
     mcpServers: resolvedMcpServers.map((s) => ({
       serverId: s.serverId,
       serverName: s.serverName,
       tools: [...s.tools],
     })),
-    catalogSha256,
     sha256,
   };
 }

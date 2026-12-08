@@ -23,15 +23,21 @@ import { successOutputSchemas } from '../src/output-schemas.js';
 import type { RunOptions, TaskRecord } from '../src/types.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyTurn } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
+
 class MemoryAdapter extends ControlledCliAdapter {
   calls: Array<{ options: RunOptions; content: string }> = [];
-  override spawnTask(options: RunOptions): ChildProcessWithoutNullStreams {
+  override spawnTask(options: RunOptions, _model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
     this.calls.push({ options: structuredClone(options), content: taskPrompt(options, 50000) });
+    const conversationId = options.sessionId ?? randomUUID();
+    if (options.agentPolicy) {
+      finishAgyTurn(cwd, conversationId);
+    }
     const child = new EventEmitter() as ChildProcessWithoutNullStreams, stdout = new PassThrough();
     Object.assign(child, { stdin: new PassThrough(), stdout, stderr: new PassThrough(), exitCode: null, killed: false,
       kill: () => { Object.assign(child, { exitCode: 1, killed: true }); child.emit('close', 1); return true; } });
     setImmediate(() => {
-      stdout.write(JSON.stringify({ event: 'init', conversation_id: options.sessionId ?? randomUUID() }) + '\n');
+      stdout.write(JSON.stringify({ event: 'init', conversation_id: conversationId }) + '\n');
       stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Inspected selected context.' } }) + '\n');
       stdout.end(); Object.assign(child, { exitCode: 0 }); child.emit('close', 0);
     });

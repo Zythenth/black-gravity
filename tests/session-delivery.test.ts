@@ -158,8 +158,10 @@ for (const provider of ['agy', 'opencode'] as const) {
         assert.ok(turn.prompt.includes('These situational skills are available read-only outside the copy'));
         assert.equal(done.craftLoad?.initListing, 'listed');
         assert.deepEqual(done.craftLoad?.listed, permanent);
+        assert.ok(done.agentPolicyReceipt);
         if (role === 'reviewer') {
           assert.equal(turn.args[turn.args.indexOf('--mode') + 1], 'plan');
+          assert.equal(turn.args.includes('--settings'), true);
           assert.equal(turn.args.includes('--json-schema'), true);
         }
       } else {
@@ -320,7 +322,10 @@ test('init listing, successful model claims and cross-session steps cannot manuf
       assert.deepEqual(done.craftLoad?.delivered, []);
       assert.equal(loadEvidence(done)?.delivery, undefined);
       assert.equal(loadEvidence(done)?.observedLoad, 'not-observed');
-      if (provider === 'agy') assert.deepEqual(done.craftLoad?.listed, permanent);
+      if (provider === 'agy') {
+        assert.deepEqual(done.craftLoad?.listed, permanent);
+        assert.equal(done.agentPolicyReceipt, undefined);
+      }
     });
   }
 });

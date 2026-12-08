@@ -31,6 +31,7 @@ import {
 } from '../src/wait-profiles.js';
 import { waitForTask } from './wait-for-task.js';
 
+const { finishAgyChild } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
 let cachedWaitCliBundle: Promise<string> | undefined;
@@ -252,8 +253,8 @@ class HoldAdapter extends ControlledCliAdapter {
       if (finishChild) setImmediate(finishChild);
     }
   }
-  override spawnTask(_options: RunOptions, _model: string | undefined, _cwd: string): ChildProcessWithoutNullStreams {
-    const conversationId = _options.mode === 'write' ? 'controlled-write-conversation' : 'controlled-conversation';
+  override spawnTask(options: RunOptions, _model: string | undefined, cwd: string): ChildProcessWithoutNullStreams {
+    const conversationId = options.mode === 'write' ? 'controlled-write-conversation' : 'controlled-conversation';
     const child = Object.assign(new EventEmitter(), {
       stdout: new PassThrough(),
       stderr: new PassThrough(),
@@ -276,6 +277,7 @@ class HoldAdapter extends ControlledCliAdapter {
     });
     const finishChild = () => {
       if (child.exitCode !== null) return;
+      if (options.agentPolicy && !finishAgyChild(child, cwd, conversationId)) return;
       emit({
         event: 'result',
         result: {

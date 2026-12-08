@@ -10,7 +10,8 @@ const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefi
 if (args.includes('--version')) {
   console.log(agy ? '1.2.11' : 'opencode v2.4.3');
 } else if (args.includes('--help')) {
-  console.log('--input-format stream-json --output-format stream-json --sandbox --conversation --json-schema --mode accept-edits plan models' +
+  console.log('--input-format stream-json --output-format stream-json --sandbox --conversation --json-schema' +
+    (agy ? '\n--mode (accept-edits, auto, plan) models --settings' : ' --mode accept-edits plan models') +
     (args.includes('no-add-dir') ? '' : ' --add-dir'));
 } else if (args.includes('models')) {
   console.log(agy ? 'fixture Fixture' : 'fixture/model');
@@ -46,6 +47,9 @@ if (args.includes('--version')) {
     return data.toString('utf8');
   };
   const abandoned = agy && resume && prompt.startsWith('FALLBACK');
+  if (agy && !abandoned) {
+    send({ event: 'init', conversation_id: sessionId, init: { skills: ['anti-ai-code', 'anti-ai-security'] } });
+  }
   if (!abandoned && !prompt.startsWith('INIT_ONLY')) {
     // Operate on the paths in the actual stdin prompt, not on a test-owned list of installed paths.
     const definitions = JSON.parse(prompt.match(/Read these paths inside the current copy: (\[[^\n]*?\])\./)?.[1] ?? '[]');
@@ -76,7 +80,6 @@ if (args.includes('--version')) {
       unverified: ['No tests were run'],
     } : { summary: 'Fixture output' };
     if (agy) {
-      send({ event: 'init', conversation_id: sessionId, init: { skills: ['anti-ai-code', 'anti-ai-security'] } });
       if (!prompt.startsWith('INIT_ONLY')) send({ event: 'result', result: {
         status: 'SUCCESS', conversation_id: sessionId, ...(schema ? { structured_output: report } : {}),
         response: 'I loaded the complete definitions.',

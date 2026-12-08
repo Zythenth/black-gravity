@@ -749,6 +749,8 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
   limits?: ProjectLimits;
   providedSkillsSource?: readonly { name: string; content: string; resources?: readonly { path: string; content: string }[] }[];
   onStage?: (stage: 'after-invalidate' | 'after-empty' | 'before-publish') => void | Promise<void>;
+  checkBeforeInvalidate?: () => void;
+  prepareBeforePublish?: (project: ProjectCopy) => Promise<void>;
 }): Promise<{ project: ProjectCopy; archive: VerifiedTaskArchive; preparationMs: number; scopeSha256: string }> {
   const startMs = performance.now();
   const limits = params.limits ?? DEFAULT_PROJECT_LIMITS;
@@ -798,6 +800,7 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
   readWorkspaceMetadata(workspace.metadataPath);
 
   // Atomically fence the previous occupant before the first destructive filesystem mutation.
+  params.checkBeforeInvalidate?.();
   invalidateWorkspaceOccupant(workspace, manifest.sourceDirectory, 'restore');
   await params.onStage?.('after-invalidate');
 
@@ -815,6 +818,7 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
     ...(manifest.modelProofFailure ? { modelProofFailure: manifest.modelProofFailure } : {}),
   };
 
+  let policyPreparationStarted = false;
   try {
     await emptyDirectoryContents(workspace.copyDirectory, workspace.stateDirectory);
     await emptyDirectoryContents(workspace.gitDirectory, workspace.stateDirectory);
@@ -901,6 +905,10 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
     }
 
     await params.onStage?.('before-publish');
+    if (params.prepareBeforePublish) {
+      policyPreparationStarted = true;
+      await params.prepareBeforePublish(restoredProject);
+    }
     const preparationMs = Math.round((performance.now() - startMs) * 1000) / 1000;
     const scopeSha256 = computeScopeDigest(new Map(manifest.files.map(entry => [entry.path, entry.sha256])));
     const existingMeta = readWorkspaceMetadata(workspace.metadataPath);
@@ -918,8 +926,16 @@ export async function restoreTaskCheckpointIntoWorkspace(params: {
     return { project: restoredProject, archive, preparationMs, scopeSha256 };
   } catch (error) {
     if (!(error instanceof BridgeError && error.code === 'GIT_CLEANUP_UNVERIFIED')) {
-      await emptyDirectoryContents(workspace.copyDirectory, workspace.stateDirectory).catch(() => {});
-      await emptyDirectoryContents(workspace.gitDirectory, workspace.stateDirectory).catch(() => {});
+      const cleanupFailures: unknown[] = [];
+      const recordCleanupFailure = (failure: unknown) => { cleanupFailures.push(failure); };
+      await emptyDirectoryContents(workspace.copyDirectory, workspace.stateDirectory).catch(recordCleanupFailure);
+      await emptyDirectoryContents(workspace.gitDirectory, workspace.stateDirectory).catch(recordCleanupFailure);
+      if (policyPreparationStarted && cleanupFailures.length) {
+        const details = [error, ...cleanupFailures].map(failure => failure instanceof BridgeError
+          ? `${failure.code}: ${failure.message}`
+          : failure instanceof Error ? failure.message : String(failure));
+        throw new BridgeError('EXECUTION_POLICY_CLEANUP_FAILED', `Could not clean up the unpublished restore: ${details.join('; ')}`);
+      }
     }
     throw error;
   }

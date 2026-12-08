@@ -53,8 +53,39 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function hasOption(help: string, flag: string): boolean {
+export function hasOption(help: string, flag: string): boolean {
   return new RegExp('(^|[\\s,\\[(|])' + escapeRegExp(flag) + '(?=$|[\\s,=\\])|])', 'm').test(help);
+}
+
+export function advertisesAgyPlanMode(help: string): boolean {
+  return advertisesAgyMode(help, 'plan');
+}
+
+export function advertisesAgyMode(help: string, mode: 'plan' | 'accept-edits' | 'auto'): boolean {
+  return help.split(/\r?\n/).some(line => {
+    const declaration = line.match(/^\s*(?:-\w,\s*)?--mode(?:[ \t]*=[ \t]*|[ \t]+)(.*)/)?.[1];
+    if (declaration === undefined) return false;
+    const argument = declaration.split(/[ \t](?=-)/, 1)[0]!.trim();
+    const choices = argument.match(/^(?:<[\w-]+>\s+)?\(([^()]*)\)(?=\s|$)/)?.[1] ??
+      argument.match(/^<([^<>]*[,|][^<>]*)>(?=\s|$)/)?.[1] ??
+      argument.match(/^(?:<[\w-]+>\s+)?[^()<>]*[ \t]\((choices:\s*[^()]*)\)(?=\s|$)/)?.[1] ??
+      argument.match(/^(?:<[\w-]+>\s+)?[^()<>]*[ \t]\(([^()]*,[^()]*)\)$/)?.[1];
+    if (choices === undefined) return false;
+    const list = choices.replace(/^choices:\s*/, '');
+    const values = list.split(list.includes(',') ? ',' : '|').map(choice => choice.trim());
+    return values.every(choice => /^(["'`]?)[a-z][a-z0-9-]*\1$/.test(choice)) &&
+      values.some(choice => choice.replace(/^["'`]|["'`]$/g, '') === mode);
+  });
+}
+
+export function missingAgyReadOnlyFlag(help: string): '--settings' | '--json-schema' | undefined {
+  if (!hasOption(help, '--settings')) return '--settings';
+  if (!hasOption(help, '--json-schema')) return '--json-schema';
+  return undefined;
+}
+
+export function advertisesAgyReadOnlyMode(help: string): boolean {
+  return missingAgyReadOnlyFlag(help) === undefined && advertisesAgyPlanMode(help);
 }
 
 function hasSubcommand(help: string, name: string): boolean {
@@ -84,11 +115,10 @@ function installedCapabilities(help: string, version: string | null): Record<Reg
   const hasStreamJson = help.includes('stream-json');
   const hasOutputFormat = hasOption(help, '--output-format');
   const hasSandbox = hasOption(help, '--sandbox');
-  const hasReadMode = help.split(/\r?\n/).some(line => hasOption(line, '--mode') && /\bplan\b/.test(line));
   const hasObservableUsage = hasStreamJson && version !== null && USAGE_OBSERVED_VERSIONS.includes(version);
 
   return {
-    read: entry(hasReadMode ? 'observed' : 'absent', 'help', '--mode and plan'),
+    read: entry(advertisesAgyReadOnlyMode(help) ? 'observed' : 'absent', 'help', '--mode plan, --settings and --json-schema'),
     write: entry(
       hasSandbox && hasStreamJson && hasOutputFormat ? 'observed' : 'absent',
       'adapter',
