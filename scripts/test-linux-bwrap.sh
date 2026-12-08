@@ -23,7 +23,7 @@ trap 'rm -f -- "$summary"' EXIT
 selection='^(f2|n|o|p|q|s|v|x|L1|L2|L4|M2|M8|M9|M15|T3|T4|B4)\)|^OpenCode write (matrix|with a model)|^Linux OpenCode write|^a valid fixed write policy|^opencode implementer receives|^OpenCode resume and local-test repair|^OpenCode (reports only group/other|overlay paths refuse|overlay never treats)'
 selection+="|^${cleanup_name}$|${sqlite_selection}"
 result=0
-node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern="$selection" \
+node --test --test-isolation=process --test-concurrency=1 --test-reporter=tap --test-name-pattern="$selection" \
   dist/tests/opencode-execution-adapter.test.js \
   dist/tests/opencode-lifecycle.test.js \
   dist/tests/opencode-write-containment.test.js \
@@ -56,4 +56,5 @@ awk -v required="$required" -v sqlite_required="$sqlite_required" -v rollback_re
       cleanup == 1 && passed == total && skipped == 0)
   }
 ' "$summary"
-exit "$result"
+if (( result != 0 )); then exit "$result"; fi
+node scripts/require-linux-bwrap-tmp.mjs

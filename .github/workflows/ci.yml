@@ -6,6 +6,43 @@ on:
       - main
       - 'teste/**'
   pull_request:
+  workflow_dispatch:
+    inputs:
+      ubuntu_workers:
+        description: Worker ceiling for test (ubuntu-latest, 1/1)
+        type: choice
+        default: '3'
+        options: ['1', '2', '3', '4']
+      windows_1_workers:
+        description: Worker ceiling for test (windows-latest, 1/6)
+        type: choice
+        default: '1'
+        options: ['1', '2', '3', '4']
+      windows_2_workers:
+        description: Worker ceiling for test (windows-latest, 2/6)
+        type: choice
+        default: '2'
+        options: ['1', '2', '3', '4']
+      windows_3_workers:
+        description: Worker ceiling for test (windows-latest, 3/6)
+        type: choice
+        default: '2'
+        options: ['1', '2', '3', '4']
+      windows_4_workers:
+        description: Worker ceiling for test (windows-latest, 4/6)
+        type: choice
+        default: '2'
+        options: ['1', '2', '3', '4']
+      windows_5_workers:
+        description: Worker ceiling for test (windows-latest, 5/6)
+        type: choice
+        default: '1'
+        options: ['1', '2', '3', '4']
+      windows_6_workers:
+        description: Worker ceiling for test (windows-latest, 6/6)
+        type: choice
+        default: '4'
+        options: ['1', '2', '3', '4']
 
 jobs:
   test:
@@ -17,26 +54,56 @@ jobs:
           - os: ubuntu-latest
             shard: 1
             shards: 1
+            worker_ceiling: '3'
+            worker_input: ubuntu_workers
           - os: windows-latest
             shard: 1
             shards: 6
+            worker_ceiling: '1'
+            worker_input: windows_1_workers
           - os: windows-latest
             shard: 2
             shards: 6
+            worker_ceiling: '2'
+            worker_input: windows_2_workers
           - os: windows-latest
             shard: 3
             shards: 6
+            worker_ceiling: '2'
+            worker_input: windows_3_workers
           - os: windows-latest
             shard: 4
             shards: 6
+            worker_ceiling: '2'
+            worker_input: windows_4_workers
           - os: windows-latest
             shard: 5
             shards: 6
+            worker_ceiling: '1'
+            worker_input: windows_5_workers
           - os: windows-latest
             shard: 6
             shards: 6
+            worker_ceiling: '4'
+            worker_input: windows_6_workers
     runs-on: ${{ matrix.os }}
+    env:
+      BRIDGE_TEST_JOB_NAME: test (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.shards }})
+      BRIDGE_TEST_WORKER_MODE: fixed
+      BRIDGE_TEST_WORKERS: ${{ matrix.worker_ceiling }}
+      REQUESTED_TEST_WORKERS: ${{ inputs[matrix.worker_input] }}
     steps:
+      - name: Apply temporary-branch worker ceiling
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          prefix=refs/heads/teste/
+          if [ "${GITHUB_REF:0:${#prefix}}" = "$prefix" ]; then
+            case "$REQUESTED_TEST_WORKERS" in
+              1|2|3|4) printf 'BRIDGE_TEST_WORKERS=%s\n' "$REQUESTED_TEST_WORKERS" >> "$GITHUB_ENV" ;;
+              *) echo 'Worker ceiling must be exactly 1, 2, 3, or 4' >&2; exit 1 ;;
+            esac
+          fi
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -45,7 +112,7 @@ jobs:
       - run: npm ci
       - run: npm run build:plugin
       - if: runner.os != 'Windows' || matrix.shard == 1
-        run: node --test scripts/validation.test.mjs
+        run: node --test --test-isolation=process --test-concurrency=1 scripts/validation.test.mjs scripts/test-ci-shard.test.mjs
       - if: runner.os == 'Windows'
         name: Validate portable Node cache key
         id: portable-node-key
@@ -85,21 +152,22 @@ jobs:
           key: ${{ steps.portable-node-key.outputs.key }}
       # The Windows package task and the required LPAC Git case run in their assigned shards.
       - if: runner.os == 'Windows'
-        run: node scripts/test-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }}
+        run: node scripts/test-ci-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }}
         env:
           BRIDGE_REQUIRE_WINDOWS_LPAC_GIT: '1'
           BRIDGE_WINDOWS_NODE_RUNTIME: portable
           BRIDGE_WINDOWS_NODE_CACHE_DIRECTORY: ${{ runner.temp }}/black-gravity-node-cache
       - if: runner.os != 'Windows'
-        run: node scripts/test-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }}
-      - if: matrix.os == 'ubuntu-latest'
-        run: npm run test:package
+        run: node scripts/test-ci-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }}
         env:
           BRIDGE_WINDOWS_NODE_CACHE_DIRECTORY: ${{ runner.temp }}/black-gravity-node-cache
 
   linux-bwrap:
     name: linux-bwrap
     runs-on: ubuntu-26.04
+    env:
+      BRIDGE_TEST_JOB_NAME: linux-bwrap
+      BRIDGE_TEST_WORKERS: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -116,11 +184,22 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Required contained-write fixtures (no skips)
-        run: bash scripts/test-linux-bwrap.sh
+        run: |
+          case "$BRIDGE_TEST_WORKERS" in
+            1|2|3|4) ;;
+            *) echo 'Worker ceiling must be exactly 1, 2, 3, or 4' >&2; exit 1 ;;
+          esac
+          if [[ ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'GITHUB_RUN_ATTEMPT must be a positive decimal integer' >&2
+            exit 1
+          fi
+          printf 'CI Bubblewrap: configured ceiling=%s, effective ceiling=1, attempt=%s\n' \
+            "$BRIDGE_TEST_WORKERS" "$GITHUB_RUN_ATTEMPT"
+          bash scripts/test-linux-bwrap.sh
         env:
           BLACK_GRAVITY_REQUIRE_BWRAP: '1'
       - run: >-
-          node --test dist/tests/linux-executor.test.js dist/tests/opencode-execution-adapter.test.js
+          node --test --test-isolation=process --test-concurrency=1 dist/tests/linux-executor.test.js dist/tests/opencode-execution-adapter.test.js
           dist/tests/opencode-lifecycle.test.js dist/tests/opencode-write-containment.test.js
           dist/tests/private-opencode.test.js dist/tests/session-delivery.test.js
         env:

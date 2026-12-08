@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WINDOWS_LPAC_GIT_FLAG, WINDOWS_LPAC_GIT_REPORTERS, withoutWindowsLpacGitFlag } from './require-windows-lpac-git.mjs';
+import { testRunnerArgs, testTempEnv, WINDOWS_LPAC_GIT_FLAG, withoutWindowsLpacGitFlag } from './require-windows-lpac-git.mjs';
 
 // Bridge copies that tests never discard stay in the temp directory, so each run works in one of its own and removes it whole.
 // The prefix is short because it lengthens every path the tests create.
@@ -50,18 +50,15 @@ function removeAbandonedRuns(root) {
   }
 }
 
+const args = testRunnerArgs(process.argv.slice(2), process.env[WINDOWS_LPAC_GIT_FLAG] === '1');
 const root = os.tmpdir();
 removeAbandonedRuns(root);
-const directory = mkdtempSync(path.join(root, PREFIX));
+const directory = realpathSync.native(mkdtempSync(path.join(root, PREFIX)));
 writeFileSync(path.join(directory, OWNER_FILE), String(process.pid));
 
-const selection = process.argv.slice(2);
-const options = ['--test', '--test-concurrency=1'];
-const env = { ...withoutWindowsLpacGitFlag(process.env), TEMP: directory, TMP: directory, TMPDIR: directory };
-if (process.env[WINDOWS_LPAC_GIT_FLAG] === '1') options.push(...WINDOWS_LPAC_GIT_REPORTERS);
-const child = spawn(process.execPath, [...options, ...selection], {
+const child = spawn(process.execPath, args, {
   stdio: 'inherit',
-  env,
+  env: testTempEnv(withoutWindowsLpacGitFlag(process.env), directory),
 });
 // Staying alive until the tests stop is what lets the directory be removed after Ctrl+C.
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));

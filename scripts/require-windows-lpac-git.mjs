@@ -16,6 +16,31 @@ export function withoutWindowsLpacGitFlag(env) {
   return childEnv;
 }
 
+export function testRunnerArgs(selection, requireWindowsLpacGit) {
+  for (const [index, arg] of selection.entries()) {
+    if (arg === '--') break;
+    const option = /^--(?:experimental[-_])?test[-_]isolation(?:=(.*))?$/s.exec(arg);
+    if (option && (option[1] ?? selection[index + 1]) !== 'process') {
+      throw new Error('The test runner requires --test-isolation=process');
+    }
+  }
+  return [
+    '--test', '--test-isolation=process', '--test-concurrency=1',
+    ...(requireWindowsLpacGit ? WINDOWS_LPAC_GIT_REPORTERS : []),
+    ...selection,
+  ];
+}
+
+export function testTempEnv(env, directory) {
+  const childEnv = { ...env };
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(childEnv)) {
+      if (['TEMP', 'TMP', 'TMPDIR'].includes(key.toUpperCase())) delete childEnv[key];
+    }
+  }
+  return { ...childEnv, TEMP: directory, TMP: directory, TMPDIR: directory };
+}
+
 function canonicalFile(file) {
   try {
     return realpathSync.native(file);
