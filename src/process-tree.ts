@@ -226,6 +226,22 @@ export interface TaskOwner {
   ownerId?: string;
 }
 
+export function sameTaskOwner(a: TaskOwner, b: TaskOwner): boolean {
+  return a.ownerPid === b.ownerPid && a.ownerId === b.ownerId &&
+    a.ownerStart === b.ownerStart && a.ownerPidNamespace === b.ownerPidNamespace;
+}
+
+export function taskOwnerDiagnostic(owner: TaskOwner | undefined) {
+  if (!owner) return null;
+  const { ownerPid, ownerId, ownerStart, ownerPidNamespace } = owner;
+  return {
+    ownerPid,
+    ownerId,
+    ownerStart: ownerStart && ownerStart.length <= 57 && (LINUX_START_RE.test(ownerStart) || ownerStart === BOOT_UNAVAILABLE_START) ? ownerStart : undefined,
+    ownerPidNamespace: ownerPidNamespace && /^pid:\[\d{1,20}\]$/.test(ownerPidNamespace) ? ownerPidNamespace : undefined,
+  };
+}
+
 function linuxPidNamespace(): string | undefined {
   try {
     // /proc can be mounted for an ancestor namespace; its numeric PIDs then

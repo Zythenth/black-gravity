@@ -23,7 +23,7 @@ import { validateStateDirectory, type ConfigurationIssue } from './config.js';
 import { readMigrationMarker, samePath } from './state-migration.js';
 import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
-import { currentTaskOwner, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
+import { BOOT_UNAVAILABLE_START, currentTaskOwner, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
 
 export { copyIdentity };
 
@@ -244,6 +244,20 @@ export function replaceStateFile(temporary: string, target: string): void {
 // The sanitized cache never blocks loading or removal: only regular files are removed, and failures are ignored.
 function removeCachedFile(file: string): void {
   try { if (lstatSync(file).isFile()) rmSync(file, { force: true }); } catch { /* nothing to remove */ }
+}
+
+const STATE_LOCK_BUSY_MESSAGE = 'Another operation owns this task or copy, or its lock cannot be verified';
+
+export class StateLockContention extends BridgeError {
+  constructor() {
+    super('STATE_BUSY', STATE_LOCK_BUSY_MESSAGE);
+  }
+}
+
+export class StateLockUnverified extends BridgeError {
+  constructor() {
+    super('STATE_BUSY', STATE_LOCK_BUSY_MESSAGE);
+  }
 }
 
 function compactEvent(event: BridgeEvent): Record<string, unknown> {
@@ -486,7 +500,10 @@ export class StateStore {
     }
     if (!stat.isFile() || stat.size > 70_000_000) throw new BridgeError('STATE_BUSY', 'Task snapshot identity could not be confirmed');
     try { return taskOwnerSchema.parse(JSON.parse(readFileSync(file, 'utf8'))); }
-    catch { throw new BridgeError('STATE_BUSY', 'Task snapshot identity could not be confirmed'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new BridgeError('STATE_BUSY', 'Task snapshot identity could not be confirmed');
+    }
   }
 
   private formatSnapshot(task: StoredTask, preserveRedacted: boolean): string {
@@ -505,8 +522,7 @@ export class StateStore {
   // entries published, and callers must order entries so that the next startup can finish the rest.
   saveBatch(
     entries: ReadonlyArray<{ taskId: string; content: string }>,
-    beforePublish: (taskId: string) => void,
-    onPublished: (taskId: string) => void,
+    publish: (taskId: string, replace: () => void) => void,
   ): void {
     const targets = entries.map(entry => {
       const target = this.file(entry.taskId);
@@ -524,9 +540,7 @@ export class StateStore {
         staged.push({ temporary, target, taskId: entries[i]!.taskId });
       }
       for (const { temporary, target, taskId } of staged) {
-        beforePublish(taskId);
-        replaceStateFile(temporary, target);
-        onPublished(taskId);
+        publish(taskId, () => replaceStateFile(temporary, target));
       }
     } finally {
       for (const temporary of temporaries) {
@@ -853,26 +867,39 @@ export class StateStore {
     if (!/^[a-zA-Z0-9-]+$/.test(name)) throw new BridgeError('INVALID_STATE', 'Invalid lock name');
     const file = path.join(this.directory, name + '.lock'), token = randomUUID();
     const { ownerPid: pid, ownerStart, ownerPidNamespace } = currentTaskOwner(token);
-    const lockIdentity = { pid, ownerStart, ownerPidNamespace };
+    const lockIdentity = { version: 1, pid, ownerStart, ownerPidNamespace };
     const root = lstatSync(this.directory, { bigint: true });
-    const busy = () => new BridgeError('STATE_BUSY', 'Another operation owns this task or copy, or its lock cannot be verified');
+    const busy = () => new BridgeError('STATE_BUSY', STATE_LOCK_BUSY_MESSAGE);
     const checkRoot = () => {
       const current = lstatSync(this.directory, { bigint: true });
       if (current.isSymbolicLink() || !current.isDirectory() || current.dev !== root.dev || current.ino !== root.ino) {
         throw new BridgeError('INVALID_STATE', 'Private state storage identity changed');
       }
     };
-    const inspect = (target: string) => {
+    const retryInspection = busy();
+    const inspect = (target: string, competing = false) => {
+      const unverified = () => competing ? new StateLockUnverified() : busy();
+      let stat;
+      let text;
       try {
-        const stat = lstatSync(target, { bigint: true });
-        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n || stat.size < 1n || stat.size > 1024n) throw busy();
-        const data = JSON.parse(readFileSync(target, 'utf8')) as { pid?: unknown; token?: unknown; ownerStart?: unknown; ownerPidNamespace?: unknown } | null;
-        if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.pid !== 'number' ||
-            !Number.isSafeInteger(data.pid) || data.pid < 1 ||
-            (data.token !== undefined && (typeof data.token !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(data.token)))) throw busy();
-        const owner = taskOwnerSchema.parse({ ...data, ownerPid: data.pid });
-        return { stat, pid: data.pid, owner, token: data.token as string | undefined };
-      } catch { throw busy(); }
+        stat = lstatSync(target, { bigint: true });
+        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n || stat.size > 1024n) throw unverified();
+        if (stat.size === 0n) throw competing ? retryInspection : busy();
+        text = readFileSync(target, 'utf8');
+      } catch (error) {
+        if (!competing) throw busy();
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw retryInspection;
+        throw error;
+      }
+      let data: { version?: unknown; pid?: unknown; token?: unknown; ownerStart?: unknown; ownerPidNamespace?: unknown } | null;
+      try { data = JSON.parse(text); }
+      catch { throw unverified(); }
+      if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.pid !== 'number' ||
+          !Number.isSafeInteger(data.pid) || data.pid < 1 ||
+          (data.token !== undefined && (typeof data.token !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(data.token)))) throw unverified();
+      const owner = taskOwnerSchema.safeParse({ ...data, ownerPid: data.pid });
+      if (!owner.success) throw unverified();
+      return { stat, pid: data.pid, owner: owner.data, token: data.token as string | undefined, version: data.version };
     };
     const removeOwned = (target: string, owned: ReturnType<typeof inspect>) => {
       checkRoot();
@@ -882,7 +909,8 @@ export class StateStore {
           current.owner.ownerStart !== owned.owner.ownerStart || current.owner.ownerPidNamespace !== owned.owner.ownerPidNamespace) throw busy();
       rmSync(target);
     };
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const attempts = 3;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       checkRoot();
       let created = false;
       try {
@@ -899,8 +927,31 @@ export class StateStore {
         let released = false;
         return () => { if (released) return; removeOwned(file, owned); released = true; };
       }
-      const observed = inspect(file);
-      if (!taskOwnerExitProven(observed.owner)) throw busy();
+      let observed: ReturnType<typeof inspect>;
+      try {
+        observed = inspect(file, true);
+      } catch (error) {
+        if (error !== retryInspection) throw error;
+        // The holder may have released or may still be publishing the lock record.
+        if (attempt + 1 === attempts) throw new StateLockUnverified();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        continue;
+      }
+      if (!taskOwnerExitProven(observed.owner)) {
+        // A matching Linux process identity also verifies tokenized locks issued before versioning.
+        if (observed.token) {
+          if (process.platform === 'linux') {
+            if (ownerPidNamespace && observed.owner.ownerPidNamespace === ownerPidNamespace &&
+                observed.owner.ownerStart && observed.owner.ownerStart !== BOOT_UNAVAILABLE_START &&
+                recordedProcessStart(observed.pid) === observed.owner.ownerStart) throw new StateLockContention();
+          } else if (observed.version === 1) {
+            let alive = false;
+            try { alive = process.kill(observed.pid, 0); } catch { /* unverified lock */ }
+            if (alive) throw new StateLockContention();
+          }
+        }
+        throw new StateLockUnverified();
+      }
       // Serialize stale recovery. A leftover recovery gate fails closed for inspection.
       const gate = file + '.recovery', gateToken = randomUUID();
       try { writeFileSync(gate, JSON.stringify({ ...lockIdentity, token: gateToken }), { flag: 'wx', mode: 0o600, flush: true }); }

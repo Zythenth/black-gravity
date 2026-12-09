@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fixed task retention in shared state: admission uses the task reloaded after discard and skips copies held by another operation. Integration rechecks ownership after approval, inbox dispatch requires a durable claim, and restart recovery defers interrupted transitions when a required sibling write conflicts. Stale background writes leave the current owner's state intact; explicit ownership refusals log only the compared owner identities.
+
 - `black_gravity_test` reports the failing Windows LPAC controller phase when the selected backend is unavailable, without switching executors. A launch refusal is attributed to App Control or Smart App Control only when a matching Windows enforcement event is available. Post-execution recovery failures retain a separate diagnostic.
 
 - Delegated OpenCode 2.4.3 writes require Linux, Bubblewrap with a working overlay mount, and compatible kernel/filesystems and unprivileged user namespaces. The bridge denies editing the worktree root because the upstream tool can remove worktrees through `edit`. Windows/macOS and Linux without usable containment refuse writes; `agy` remains available. `OPENCODE_WRITE_UNCONTAINED` covers unsupported containment and unsafe paths, `OPENCODE_WRITE_RUNTIME_UNAVAILABLE` covers overlay/native-data setup, and `OPENCODE_NATIVE_DATA_UNSAFE_MODE` identifies group or other writability. The native data directory and its regular, singly linked SQLite files must be owned by the current user and separate from the project and bridge state.

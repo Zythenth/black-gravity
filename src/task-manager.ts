@@ -25,7 +25,7 @@ import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeE
 import { OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
-import { currentTaskOwner, reconcileLaunchIdentity, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
+import { currentTaskOwner, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
 import { sanitizePayload } from './payload-safety.js';
 import { providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
 import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
@@ -38,7 +38,7 @@ import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadVerifie
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
 import { BridgeError, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
 import { validatePrompt, validateRuntimeCacheSeparation, validateWorkingDirectory, validateStateSeparation } from './validation.js';
-import { copyIdentity, copyLockName, processAlive, StateStore, StateStoreLinkError, stateDirectoryProblem, taskOwnerSchema, type QuarantineReason, type QuarantinedSnapshot } from './state-store.js';
+import { copyIdentity, copyLockName, processAlive, StateLockContention, StateLockUnverified, StateStore, StateStoreLinkError, stateDirectoryProblem, taskOwnerSchema, type QuarantineReason, type QuarantinedSnapshot } from './state-store.js';
 import { criteriaSchema, verifyCriteria, type AcceptanceCriterion, type ReviewEvidence } from './verification.js';
 import { prepareNativeTest, readNativeReceipt, readNativeSandboxError, testCommandSchema, type LocalNativeTestRequest, type LocalTestBackend, type NativeTestReceipt, type TestCommand } from './native-tests.js';
 import { textChunk } from './chunks.js';
@@ -110,6 +110,7 @@ function maintenanceErrorCode(error: unknown): string {
 
 interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; options: RunOptions; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError };
   pendingOpenCodeEffort?: Effort;
+  unpublished?: true;
 }
 // Only an orderly shutdown in this process can attest to a closed manager without a process exit.
 const closedTaskOwners = new Set<string>();
@@ -179,7 +180,7 @@ export class TaskManager {
   private readonly tasks = new Map<string, InternalTask>();
   private readonly queue: string[] = [];
   private active = 0;
-  private readonly activeTasks = new Map<string, { projectKey: string; kind: string }>();
+  private readonly activeTasks = new Map<string, { projectKey: string; kind: string; copyLock?: string }>();
   private waiting = 0;
   private batching = 0;
   private stopped = false;
@@ -188,6 +189,7 @@ export class TaskManager {
   private readonly flushingInboxes = new Set<string>();
   private readonly claimingMessages = new Set<string>();
   private readonly busyProjects = new Set<string>();
+  private readonly lockedTaskSnapshots = new Set<string>();
   private stateStore?: StateStore;
   private quarantined = new Map<string, QuarantinedSnapshot>();
   private degraded = false;
@@ -507,38 +509,116 @@ export class TaskManager {
     }
   }
 
-  private pendingSnapshots?: Map<string, string>;
+  private pendingSnapshots?: { entries: Map<string, string>; conflicted: boolean };
 
   private canWriteOwner(owner: TaskOwner): boolean {
     return (owner.ownerPid === process.pid && owner.ownerId !== undefined &&
       (owner.ownerId === this.inboxOwnerId || closedTaskOwners.has(owner.ownerId))) || taskOwnerExitProven(owner);
   }
 
-  private assertTaskWritable(task: InternalTask): void {
+  private releaseTaskReference(task: InternalTask): void {
+    const taskId = task.record.taskId;
+    if (this.tasks.get(taskId) !== task) return;
+    this.tasks.delete(taskId);
+    this.events.drop(taskId);
+  }
+
+  private ownershipRefusal(code: 'STATE_BUSY' | 'TASK_OWNED_BY_OTHER_SERVER', message: string, expected: TaskOwner, observed?: TaskOwner): BridgeError {
+    process.stderr.write(JSON.stringify({ type: 'task.ownership-refused', code, expected: taskOwnerDiagnostic(expected), observed: taskOwnerDiagnostic(observed) }) + '\n');
+    return new BridgeError(code, message);
+  }
+
+  private checkTaskWritable(task: InternalTask, explicit = false): boolean {
     const current = this.state.readTaskOwner(task.record.taskId);
+    const changed = current ? !sameTaskOwner(current, task) : !task.unpublished;
+    if (changed) this.releaseTaskReference(task);
     if (!this.canWriteOwner(current ?? task) || (!current && task.ownerId !== this.inboxOwnerId)) {
-      throw new BridgeError('TASK_OWNED_BY_OTHER_SERVER', 'The task owner is still active or its exit could not be confirmed');
+      if (explicit) throw this.ownershipRefusal('TASK_OWNED_BY_OTHER_SERVER', 'The task owner is still active or its exit could not be confirmed', this.taskOwner, current);
+      return false;
     }
-    if (current && (
-      current.ownerPid !== task.ownerPid || current.ownerId !== task.ownerId ||
-      current.ownerStart !== task.ownerStart || current.ownerPidNamespace !== task.ownerPidNamespace
-    )) {
-      throw new BridgeError('STATE_BUSY', 'Task ownership changed; read the current task and retry');
+    if (changed && explicit) {
+      throw this.ownershipRefusal('STATE_BUSY', 'Task ownership changed; read the current task and retry', task, current);
     }
+    return !changed;
+  }
+
+  private assertTaskWritable(task: InternalTask): void {
+    this.checkTaskWritable(task, true);
+  }
+
+  private canRecoverTask(task: InternalTask): boolean {
+    try {
+      return this.checkTaskWritable(task);
+    } catch (error) {
+      if (error instanceof BridgeError && error.code === 'STATE_BUSY') return false;
+      throw error;
+    }
+  }
+
+  private lockTaskSnapshot(taskId: string, automatic: boolean): (() => void) | undefined {
+    let release: () => void;
+    try {
+      release = this.state.acquire(`task-${taskId}`);
+    } catch (error) {
+      if (automatic && error instanceof StateLockContention) return undefined;
+      throw error;
+    }
+    this.lockedTaskSnapshots.add(taskId);
+    return () => {
+      this.lockedTaskSnapshots.delete(taskId);
+      release();
+    };
+  }
+
+  private writeTaskRecord<T>(task: InternalTask, write: (current: InternalTask) => T): T {
+    const taskId = task.record.taskId;
+    const release = this.lockTaskSnapshot(taskId, false)!;
+    try {
+      this.assertTaskWritable(task);
+      return write(this.requireTask(taskId));
+    } finally { release(); }
+  }
+
+  private publishTaskSnapshot(task: InternalTask, write: () => void, recovering = false): boolean {
+    const taskId = task.record.taskId;
+    // Only an ownership change can race a different server's write. Reserve the CAS
+    // through publication, including recovery batches that run without the registry lock.
+    let release: (() => void) | undefined;
+    const reserved = this.lockedTaskSnapshots.has(taskId);
+    if (recovering && reserved) return false;
+    const required = reserved || task.unpublished === true;
+    if (task.ownerId !== this.inboxOwnerId && !required) {
+      if (!recovering && !this.checkTaskWritable(task)) return false;
+      try {
+        release = this.lockTaskSnapshot(taskId, recovering);
+      } catch (error) {
+        if (recovering && error instanceof StateLockUnverified) return false;
+        throw error;
+      }
+      if (!release) return false;
+    }
+    try {
+      if (!(recovering ? this.canRecoverTask(task) : this.checkTaskWritable(task, required))) return false;
+      write();
+      Object.assign(task, this.taskOwner);
+      delete task.unpublished;
+      return true;
+    } finally { release?.(); }
   }
 
   private persist(taskId: string): void {
     if (this.degraded) return;
     const task = this.tasks.get(taskId);
-    if (task) {
-      this.assertTaskWritable(task);
-      const snapshot = { record: task.record, options: task.options, project: task.project, ...this.taskOwner, ...this.events.snapshot(taskId) };
-      if (this.pendingSnapshots) this.pendingSnapshots.set(taskId, this.state.serializeSnapshot(snapshot));
-      else {
-        this.state.save(snapshot);
-        Object.assign(task, this.taskOwner);
-      }
+    const pending = this.pendingSnapshots;
+    if (!task) {
+      if (pending) pending.conflicted = true;
+      else if (this.lockedTaskSnapshots.has(taskId)) throw new BridgeError('STATE_BUSY', 'Task ownership changed; read the current task and retry');
+      return;
     }
+    const snapshot = { record: task.record, options: task.options, project: task.project, ...this.taskOwner, ...this.events.snapshot(taskId) };
+    if (!pending) this.publishTaskSnapshot(task, () => this.state.save(snapshot));
+    else if (this.canRecoverTask(task)) pending.entries.set(taskId, this.state.serializeSnapshot(snapshot));
+    else pending.conflicted = true;
   }
 
   private projectLock(project: Pick<ProjectCopy, 'copyDirectory'>): string {
@@ -740,7 +820,7 @@ export class TaskManager {
         throw new BridgeError('INVALID_STATE', 'Copy, baseline, or managed policy changed');
       }
     } catch (error) {
-      if (this.canWriteOwner(task)) {
+      if (this.checkTaskWritable(task)) {
         const marker = this.openCodeDamagePath(project);
         assertNoLinkAncestrySync(marker, project.workspaceStateDirectory);
         try {
@@ -969,6 +1049,7 @@ export class TaskManager {
       const archive = await this.loadArchiveForTask(task);
       return operation(archive);
     }
+    if (this.hasLocalCopyLock(this.projectLock(project))) throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
     return this.withProject(project, async () => {
       if (!this.isCurrentOccupant(task)) {
         const archive = await this.loadArchiveForTask(task);
@@ -1035,7 +1116,7 @@ export class TaskManager {
     return false;
   }
 
-  private refresh(): void {
+  private refresh(recover = true): void {
     this.assertStateDirectoryUsable();
     const { tasks: stored, quarantined } = this.state.loadWithQuarantine();
     const ownedIds = new Set([...this.tasks.values()].filter(task => task.owned).map(task => task.record.taskId));
@@ -1058,14 +1139,19 @@ export class TaskManager {
     const interrupted = new Set<string>();
     const landed = new Set<string>();
     const missingCopyProofTasks: InternalTask[] = [];
-    this.pendingSnapshots = new Map();
+    const pending = { entries: new Map<string, string>(), conflicted: false };
+    this.pendingSnapshots = pending;
     this.events.holdLogs();
-    let published = false;
     try {
       for (const item of stored) {
+        if (pending.conflicted) break;
         item.record.usageIsResume ??= Boolean(item.options.sessionId);
         const existing = this.tasks.get(item.record.taskId);
-        if (existing?.owned || (existing?.project && this.isProjectBusy(existing.project))) continue;
+        if (existing && (existing.owned || this.lockedTaskSnapshots.has(item.record.taskId) ||
+            (existing.project && this.isProjectBusy(existing.project)))) {
+          if (sameTaskOwner(existing, item)) continue;
+          this.releaseTaskReference(existing);
+        }
         // A legacy snapshot is sanitized once per file version and redaction context; the key covers the source bytes and the environment secrets.
         // The cached copy is a complete snapshot validated by StateStore.load() like any other, so it replaces the source as a whole. Anyone able to
         // write the state directory could already mark a snapshot as redacted, so the cache only has to stay consistent and current.
@@ -1116,13 +1202,16 @@ export class TaskManager {
         // The cache keeps the full sanitized event list, before the in-memory buffer limit.
         // Restoration keeps some record fields, event metadata, the options and the project verbatim, so a copy is cached only when all of them are a fixed point of the sanitizer.
         const verbatim = cacheKey && !cached ? sanitizePayload({ record: item.record, events: events.map(({ taskId, sequence, type, timestamp }) => ({ taskId, sequence, type, timestamp })), options: { ...item.options, prompt: '' }, project: ownProject && { ...ownProject, baseline: [...ownProject.baseline] } }, RESTORE_LIMITS) : undefined;
-        if (cacheKey && verbatim && !verbatim.redacted && !verbatim.truncated) {
-          try {
-            this.assertTaskWritable(task);
-            this.state.saveSanitized({ ...item, project: ownProject, events, redacted: true }, cacheKey);
-          } catch { /* rebuilt on the next load */ }
+        if (recover && cacheKey && verbatim && !verbatim.redacted && !verbatim.truncated) {
+          if (!this.canRecoverTask(task)) {
+            pending.conflicted = true;
+            break;
+          }
+          try { this.state.saveSanitized({ ...item, project: ownProject, events, redacted: true }, cacheKey); }
+          catch { /* rebuilt on the next load */ }
         }
-        if (!terminal.has(item.record.status) && this.canWriteOwner(item) && item.ownerId !== this.inboxOwnerId) {
+        if (this.tasks.get(item.record.taskId) !== task) continue;
+        if (recover && !terminal.has(item.record.status) && this.canWriteOwner(item) && item.ownerId !== this.inboxOwnerId) {
           if (item.record.pid && processAlive(item.record.pid)) {
             item.record.error = { code: 'ORPHAN_PROCESS_RUNNING', message: 'The previous bridge stopped but its recorded process is still alive; no automatic replay or PID-based termination' };
           } else {
@@ -1132,32 +1221,35 @@ export class TaskManager {
         }
       }
       for (const task of missingCopyProofTasks) {
+        if (pending.conflicted) break;
         if (task.project) {
           const failure = lineageProofFailures.get(this.lineageKey(task));
           if (failure) task.project.modelProofFailure ??= failure;
         }
-        if (task.project?.modelProofFailure && this.canWriteOwner(task) && !this.pendingSnapshots.has(task.record.taskId)) {
+        if (recover && task.project?.modelProofFailure && this.canWriteOwner(task) && !pending.entries.has(task.record.taskId)) {
           this.persist(task.record.taskId);
         }
       }
       // A transitioned task is never transitioned again, so its snapshot must land after the sibling updates its transition produced, or a failed rename would lose them.
-      const entries = [...this.pendingSnapshots.entries()]
+      const entries = [...pending.entries]
         .map(([taskId, content]) => ({ taskId, content }))
         .sort((a, b) => (interrupted.has(a.taskId) ? 1 : 0) - (interrupted.has(b.taskId) ? 1 : 0));
-      if (entries.length > 0) this.state.saveBatch(
-        entries,
-        taskId => this.assertTaskWritable(this.tasks.get(taskId)!),
-        taskId => {
-          landed.add(taskId);
-          Object.assign(this.tasks.get(taskId)!, this.taskOwner);
-        },
-      );
-      published = true;
+      if (!pending.conflicted) pending.conflicted = entries.some(({ taskId }) => {
+        const task = this.tasks.get(taskId);
+        return !task || !this.canRecoverTask(task);
+      });
+      if (!pending.conflicted && entries.length > 0) this.state.saveBatch(entries, (taskId, replace) => {
+        if (pending.conflicted) return;
+        const task = this.tasks.get(taskId);
+        if (task && this.publishTaskSnapshot(task, replace, true)) landed.add(taskId);
+        else pending.conflicted = true;
+      });
     } finally {
       this.pendingSnapshots = undefined;
       // A snapshot that landed is terminal on the next startup, so its log would never be emitted again.
-      this.events.releaseLogs(taskId => published || landed.has(taskId));
+      this.events.releaseLogs(taskId => landed.has(taskId));
     }
+    if (pending.conflicted) this.refresh(false);
   }
 
   getModel(provider?: string): string | undefined {
@@ -1415,6 +1507,7 @@ export class TaskManager {
     if (options.sessionId && !preLockSessionPattern.test(options.sessionId)) throw new BridgeError('INVALID_SESSION', `Invalid conversation ID. ${RESUME_GUIDANCE}`);
     const releaseRegistry = this.state.acquire('registry');
     let transientProjectRelease: (() => void) | undefined;
+    let transientProjectLock: string | undefined;
     try {
       this.refresh();
       if (options.groupAdmission) {
@@ -1701,19 +1794,22 @@ export class TaskManager {
           const treeSha256 = archive ? archive.manifest.treeSha256 : await fingerprintProjectCopy(contextSource.project!, this.config);
           if (treeSha256 !== options.expectedContextSha256) throw new BridgeError('CONTEXT_CHANGED', 'Context files changed; inspect the context again');
           if (contextSource.project!.workspaceStateDirectory && !contextSource.project!.archiveSha256) {
-            this.assertTaskWritable(contextSource);
-            const manifest = await archiveTaskCheckpoint({
-              stateDirectory: this.config.stateDirectory,
-              taskId: contextSource.record.taskId,
-              lineageId: contextSource.project!.lineageId ?? randomUUID(),
-              mode: contextSource.record.mode ?? 'write',
-              project: contextSource.project!,
-              limits: this.config,
-              artifacts: contextSource.record.artifacts,
-            });
-            contextSource.project!.archivedAt = manifest.archivedAt;
-            contextSource.project!.archiveSha256 = manifest.manifestSha256;
-            this.persist(contextSource.record.taskId);
+            const releaseSnapshot = this.lockTaskSnapshot(contextSource.record.taskId, false)!;
+            try {
+              this.assertTaskWritable(contextSource);
+              const manifest = await archiveTaskCheckpoint({
+                stateDirectory: this.config.stateDirectory,
+                taskId: contextSource.record.taskId,
+                lineageId: contextSource.project!.lineageId ?? randomUUID(),
+                mode: contextSource.record.mode ?? 'write',
+                project: contextSource.project!,
+                limits: this.config,
+                artifacts: contextSource.record.artifacts,
+              });
+              contextSource.project!.archivedAt = manifest.archivedAt;
+              contextSource.project!.archiveSha256 = manifest.manifestSha256;
+              this.persist(contextSource.record.taskId);
+            } finally { releaseSnapshot(); }
           }
           options.handoffArchiveSha256 = contextSource.project!.archiveSha256;
           return handoffSchema.parse({
@@ -1737,7 +1833,8 @@ export class TaskManager {
         !terminal.has(t.record.status) && copyIdentity(t.record.workingDirectory) === copyIdentity(workingDirectory));
       if (previous) {
         if (!hasActiveOnRoot) {
-          transientProjectRelease = this.state.acquire(this.projectLock(previous.project!));
+          transientProjectLock = this.projectLock(previous.project!);
+          transientProjectRelease = this.state.acquire(transientProjectLock);
         }
         // Integration and discard do not hold the registry lock and may have ended during the awaits above.
         this.refresh();
@@ -1775,34 +1872,24 @@ export class TaskManager {
       }
       const agyProject = await this.admitAgyProject(executor, workingDirectory, !!previous, previous?.record.agyProject);
       if (this.tasks.size >= this.config.maxRetainedTasks) {
-        const candidates = [...this.tasks.values()].filter(task => terminal.has(task.record.status) && task !== contextSource && !this.hasPendingInbox(task.record) && !(options.sourceMessage && task === previous));
-        let evicted: InternalTask | undefined;
-        let firstBlocked: InternalTask | undefined;
-        for (const candidate of candidates) {
-          if (!this.canWriteOwner(candidate) || this.hasUnverifiedCleanup(candidate) ||
-              (candidate.project && this.hasOpenCodeDamage(candidate.project))) {
-            firstBlocked ??= candidate;
-            continue;
-          }
-          if (candidate !== previous && candidate.project && ![...this.tasks.values()].some(other => other !== candidate && this.sameLineage(other, candidate))) {
-            const releaseForEvict = transientProjectRelease && this.sameCanonicalCopy(candidate.project, previous!.project!);
-            if (releaseForEvict) { transientProjectRelease?.(); transientProjectRelease = undefined; }
-            const discarded = await this.discardTask(candidate.record.taskId, true);
-            if (!discarded) {
-              firstBlocked ??= candidate;
-              continue;
-            }
-          }
-          const copyLockHeld = Boolean(transientProjectRelease && candidate.project &&
-            previous?.project && this.projectLock(candidate.project) === this.projectLock(previous.project));
-          if (!await this.evictRetainedTask(candidate, copyLockHeld)) {
-            firstBlocked ??= candidate;
-            continue;
-          }
-          evicted = candidate;
-          break;
+        const previousId = previous?.record.taskId;
+        const candidates = [...this.tasks.values()].filter(task => terminal.has(task.record.status) &&
+          task.record.taskId !== contextSource?.record.taskId && !this.hasPendingInbox(task.record) &&
+          !(options.sourceMessage && task.record.taskId === previousId));
+        const evictedId = await this.makeRetentionSlot(candidates, previousId, transientProjectLock);
+        if (previousId && previousId !== evictedId) {
+          previous = this.tasks.get(previousId);
+          if (!previous?.project || !this.isTaskResumableStatus(previous.record)) throw new BridgeError('INVALID_SESSION', RESUME_REFUSED);
+          validateResumeLineage(previous);
         }
-        if (!evicted) throw this.retentionLimitError(firstBlocked ?? candidates[0]);
+      }
+      if (options.sourceMessage && previous) {
+        const source = this.requireTask(options.sourceMessage.taskId);
+        this.assertTaskWritable(source);
+        if (source.record.dispatching?.ownerId !== this.inboxOwnerId || source.record.dispatching.messageId !== options.sourceMessage.messageId) {
+          throw new BridgeError('STATE_BUSY', 'Caller message is no longer claimed by this bridge');
+        }
+        this.assertTaskWritable(previous);
       }
       if (!previous && !hasActiveOnRoot) {
         transientProjectRelease ??= this.state.acquire(copyLockName(canonical.copyDirectory));
@@ -1827,25 +1914,28 @@ export class TaskManager {
       const initialProject = previous?.project
         ? this.cloneProject(previous.project, { archivedAt: undefined, archiveSha256: undefined })
         : undefined;
-      this.tasks.set(record.taskId, { record, ...this.taskOwner, owned: true, options: { ...options, provider: executor.identity.provider, model: model ?? null, role, acceptanceCriteria, workingDirectory, timeoutSeconds, mode }, project: initialProject });
       transientProjectRelease?.();
       transientProjectRelease = undefined;
-      this.queue.push(record.taskId);
-      try { this.events.append(record.taskId, 'task.queued', { workingDirectory, model }); }
-      catch (error) {
-        // No provider was started: roll back this rejected queue entry before any later pump can execute it.
-        const index = this.queue.indexOf(record.taskId);
-        if (index >= 0) this.queue.splice(index, 1);
-        const rejected = this.tasks.get(record.taskId)!;
-        rejected.record.status = 'failed'; rejected.record.completedAt = new Date().toISOString();
-        rejected.record.error = { code: 'STATE_PERSISTENCE_FAILED', message: 'The task could not be durably accepted; no provider was started' };
-        rejected.releaseProject?.(); rejected.releaseProject = undefined;
-        try { this.persist(record.taskId); } catch { /* retain in memory and never pump this failed entry */ }
-        throw error;
-      }
-      if (!this.batching) this.pump();
-      return { ...record };
+      return this.enqueueTask({ record, ...this.taskOwner, owned: true, unpublished: true, options: { ...options, provider: executor.identity.provider, model: model ?? null, role, acceptanceCriteria, workingDirectory, timeoutSeconds, mode }, project: initialProject });
     } finally { transientProjectRelease?.(); releaseRegistry(); }
+  }
+
+  private enqueueTask(task: InternalTask, backend?: LocalTestBackend): TaskRecord {
+    const { record } = task;
+    this.tasks.set(record.taskId, task);
+    try {
+      this.events.append(record.taskId, 'task.queued', { workingDirectory: record.workingDirectory, model: record.model, ...(backend ? { backend } : {}) });
+    } catch (error) {
+      if (this.tasks.get(record.taskId) === task) {
+        record.status = 'failed'; record.completedAt = new Date().toISOString();
+        record.error = { code: 'STATE_PERSISTENCE_FAILED', message: 'The task could not be durably accepted; no provider was started' };
+        try { this.persist(record.taskId); } catch { /* retain in memory and never pump this failed entry */ }
+      }
+      throw error;
+    }
+    this.queue.push(record.taskId);
+    if (!this.batching) this.pump();
+    return { ...record };
   }
 
   status(taskId: string): TaskRecord {
@@ -2140,9 +2230,12 @@ export class TaskManager {
         });
         verification.status = 'failed';
       }
-      task.record.verification = verification;
-      this.events.append(taskId, 'review.verified', { sha256: preview.sha256, status: verification.status });
-      return verification;
+      return this.writeTaskRecord(task, current => {
+        if (!current.project || current.record.discardedAt) throw new BridgeError('TASK_NOT_READY', 'Wait for the task before verification');
+        current.record.verification = verification;
+        this.events.append(taskId, 'review.verified', { sha256: preview.sha256, status: verification.status });
+        return verification;
+      });
     });
   }
 
@@ -2475,7 +2568,9 @@ export class TaskManager {
       this.assertResumeProvider(link.record, sourceExecutor);
     }
     this.assertLatestForPrePrepRetry(current, checkpointTask, chain);
-    if (this.isProjectBusy(checkpointProject)) throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
+    if (this.isProjectBusy(checkpointProject) || this.hasLocalCopyLock(this.projectLock(checkpointProject))) {
+      throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
+    }
     if (this.hasQuarantinedCopySibling(checkpointProject)) throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     await this.withProject(
       checkpointProject,
@@ -2496,41 +2591,19 @@ export class TaskManager {
   ): Promise<TaskRecord> {
     await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
     await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
-    const { current, checkpointTask, chain, sourceExecutor } = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
+    let target = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
     const agyProject = nativeTest.maxAttempts > 1
-      ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject)
-      : current.record.agyProject;
-    const checkpointProject = checkpointTask.project!;
-    const chainIds = new Set(chain.map(item => item.record.taskId));
+      ? await this.admitAgyProject(target.sourceExecutor, target.current.record.workingDirectory, true, target.current.record.agyProject)
+      : target.current.record.agyProject;
+    const chainIds = new Set(target.chain.map(item => item.record.taskId));
     if (this.tasks.size >= this.config.maxRetainedTasks) {
       const otherCandidates = [...this.tasks.values()].filter(candidate =>
         terminal.has(candidate.record.status) && !chainIds.has(candidate.record.taskId) && !this.hasPendingInbox(candidate.record));
-      let evicted: InternalTask | undefined;
-      let firstBlocked: InternalTask | undefined;
-      for (const candidate of otherCandidates) {
-        if (!this.canWriteOwner(candidate) || this.hasUnverifiedCleanup(candidate) ||
-            (candidate.project && this.hasOpenCodeDamage(candidate.project))) {
-          firstBlocked ??= candidate;
-          continue;
-        }
-        if (candidate.project && ![...this.tasks.values()].some(other => other !== candidate && this.sameLineage(other, candidate))) {
-          const discarded = await this.discardTask(candidate.record.taskId, true);
-          if (!discarded) {
-            firstBlocked ??= candidate;
-            continue;
-          }
-        }
-        if (!await this.evictRetainedTask(candidate)) {
-          firstBlocked ??= candidate;
-          continue;
-        }
-        evicted = candidate;
-        break;
-      }
-      if (!evicted) {
-        throw this.retentionLimitError(firstBlocked ?? otherCandidates[0]);
-      }
+      await this.makeRetentionSlot(otherCandidates);
+      target = await this.validateWindowsPrePrepRetryUnderLock(sourceTaskId, nativeTest.expectedSha256);
     }
+    const { current, checkpointTask, sourceExecutor } = target;
+    const checkpointProject = checkpointTask.project!;
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: checkpointProject.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
       execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
@@ -2545,11 +2618,40 @@ export class TaskManager {
     const options: RunOptions = { parentTaskId: current.record.taskId, parentCheckpointTaskId: checkpointTask.record.taskId, parentArchiveSha256: checkpointProject.archiveSha256!, group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
       agentPolicy: record.agentPolicy, model: record.model, effort: record.effort, timeoutSeconds, mode: 'write', role: record.role, roleDefinition: record.roleDefinition,
       acceptanceCriteria: record.acceptanceCriteria, nativeTest };
-    this.tasks.set(record.taskId, { record, options, ...this.taskOwner, owned: true, project: this.cloneProject(checkpointProject, { archivedAt: undefined, archiveSha256: undefined }) });
-    this.queue.push(record.taskId);
-    this.events.append(record.taskId, 'task.queued', { workingDirectory: record.workingDirectory, model: record.model, backend });
-    if (!this.batching) this.pump();
-    return { ...record };
+    return this.enqueueTask({ record, options, ...this.taskOwner, owned: true, unpublished: true, project: this.cloneProject(checkpointProject, { archivedAt: undefined, archiveSha256: undefined }) }, backend);
+  }
+
+  private localTestSource(sourceTaskId: string) {
+    this.refresh();
+    const current = this.tasks.get(sourceTaskId);
+    if (!current) this.assertNotQuarantined(sourceTaskId);
+    const isCompleted = current?.record.status === 'completed';
+    const isTestFailed = current?.record.status === 'failed' && current.record.error?.code === 'TEST_FAILED';
+    const isLocalExecutorFailure = current?.record.status === 'failed' && current.record.error?.code !== 'TEST_FAILED' && current.record.usageProvenance === 'local-executor';
+    if (!current?.project || !current.record.sessionId || current.record.mode === 'read-only' ||
+        (!isCompleted && !isTestFailed && !isLocalExecutorFailure) || current.record.integratedAt || current.record.discardedAt) {
+      throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with an isolated copy and CLI conversation');
+    }
+    if ([...this.tasks.values()].filter(other => this.sameLineage(other, current)).at(-1) !== current) {
+      throw new BridgeError('TASK_NOT_READY', 'Run tests from the latest retained task for this isolated copy');
+    }
+    if (this.isProjectBusy(current.project)) throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
+    if (this.hasQuarantinedCopySibling(current.project)) throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
+    const sourceExecutor = this.resumeExecutorFor(current.record);
+    this.assertResumeProvider(current.record, sourceExecutor);
+    return { current, project: current.project, sourceExecutor, isLocalExecutorFailure };
+  }
+
+  private async revalidateLocalTestSource(sourceTaskId: string, expectedSha256: string) {
+    const before = this.localTestSource(sourceTaskId);
+    const preview = await this.preview(sourceTaskId, false);
+    const current = this.localTestSource(sourceTaskId);
+    if (preview.sha256 !== expectedSha256 || !this.sameLineage(before.current, current.current) ||
+        before.project.archiveSha256 !== current.project.archiveSha256) {
+      throw new BridgeError('REVIEW_CHANGED', 'Copy changed while tests were queued');
+    }
+    if (this.queue.length >= this.config.maxQueuedTasks) throw new BridgeError('QUEUE_FULL', 'Task queue is full');
+    return current;
   }
 
   private async queueLocalTest(backend: LocalTestBackend, sourceTaskId: string, source: TaskRecord, expectedSha256: string, command: TestCommand, retries: number, timeoutSeconds: number, sandbox: unknown): Promise<TaskRecord> {
@@ -2567,83 +2669,43 @@ export class TaskManager {
     const releaseRegistry = this.state.acquire('registry');
     try {
       this.refresh();
-      const current = this.tasks.get(sourceTaskId);
-      if (!current) this.assertNotQuarantined(sourceTaskId);
-      if (backend === 'windows-lpac' && this.isPrePrepWindowsLocalFailure(current)) {
+      const sourceBeforeValidation = this.tasks.get(sourceTaskId);
+      if (!sourceBeforeValidation) this.assertNotQuarantined(sourceTaskId);
+      if (backend === 'windows-lpac' && this.isPrePrepWindowsLocalFailure(sourceBeforeValidation)) {
         return await this.queueWindowsPrePrepRetryUnderLock(sourceTaskId, backend, nativeTest, timeoutSeconds);
       }
-      const isCompleted = current?.record.status === 'completed';
-      const isTestFailed = current?.record.status === 'failed' && current?.record.error?.code === 'TEST_FAILED';
-      const isLocalExecutorFailure = current?.record.status === 'failed' && current?.record.error?.code !== 'TEST_FAILED' && current?.record.usageProvenance === 'local-executor';
-      if (!current?.project || !current.record.sessionId || current.record.mode === 'read-only' ||
-        !terminal.has(current.record.status) || (!isCompleted && !isTestFailed && !isLocalExecutorFailure) || current.record.integratedAt) {
-        throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with an isolated copy and CLI conversation');
-      }
-      const sourceExecutor = this.resumeExecutorFor(current.record);
-      this.assertResumeProvider(current.record, sourceExecutor);
+      let target = this.localTestSource(sourceTaskId);
       const agyProject = retries > 0
-        ? await this.admitAgyProject(sourceExecutor, current.record.workingDirectory, true, current.record.agyProject)
-        : current.record.agyProject;
-      if ([...this.tasks.values()].filter(other => this.sameLineage(other, current)).at(-1) !== current) {
-        throw new BridgeError('TASK_NOT_READY', 'Run tests from the latest retained task for this isolated copy');
-      }
-      if (this.isProjectBusy(current.project)) throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
-      if (this.hasQuarantinedCopySibling(current.project)) throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
-      const currentPreview = await this.preview(sourceTaskId, false);
-      if (currentPreview.sha256 !== nativeTest.expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Copy changed while tests were queued');
-      if (this.queue.length >= this.config.maxQueuedTasks) throw new BridgeError('QUEUE_FULL', 'Task queue is full');
-      if (isLocalExecutorFailure && backend === 'windows-lpac') {
+        ? await this.admitAgyProject(target.sourceExecutor, target.current.record.workingDirectory, true, target.current.record.agyProject)
+        : target.current.record.agyProject;
+      target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
+      if (target.isLocalExecutorFailure && backend === 'windows-lpac') {
         await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
+        target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
       }
       if (this.tasks.size >= this.config.maxRetainedTasks) {
         const otherCandidates = [...this.tasks.values()].filter(candidate =>
-          terminal.has(candidate.record.status) && candidate !== current && !this.hasPendingInbox(candidate.record));
-        const allCandidates = [...otherCandidates, ...(!this.hasPendingInbox(current.record) ? [current] : [])];
-        let evicted: InternalTask | undefined;
-        let firstBlocked: InternalTask | undefined;
-        for (const candidate of allCandidates) {
-          if (!this.canWriteOwner(candidate) || this.hasUnverifiedCleanup(candidate) ||
-              (candidate.project && this.hasOpenCodeDamage(candidate.project))) {
-            firstBlocked ??= candidate;
-            continue;
-          }
-          if (candidate !== current && candidate.project && ![...this.tasks.values()].some(other => other !== candidate && this.sameLineage(other, candidate))) {
-            const discarded = await this.discardTask(candidate.record.taskId, true);
-            if (!discarded) {
-              firstBlocked ??= candidate;
-              continue;
-            }
-          }
-          if (!await this.evictRetainedTask(candidate)) {
-            firstBlocked ??= candidate;
-            continue;
-          }
-          evicted = candidate;
-          break;
-        }
-        if (!evicted) {
-          throw this.retentionLimitError(firstBlocked ?? allCandidates[0]);
-        }
+          terminal.has(candidate.record.status) && candidate.record.taskId !== sourceTaskId && !this.hasPendingInbox(candidate.record));
+        const allCandidates = [...otherCandidates, ...(!this.hasPendingInbox(target.current.record) ? [target.current] : [])];
+        const evicted = await this.makeRetentionSlot(allCandidates, sourceTaskId, undefined, expectedSha256);
+        if (evicted !== sourceTaskId) target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
       }
+      const { current, project, sourceExecutor } = target;
       const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
-      const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: current.project.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
+      const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: project.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
         execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
         agyProject,
         mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: backend === 'windows-lpac' ? 'Run the requested tests in the Windows sandbox.' : 'Run the requested tests in the Linux sandbox.',
         acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: current.record.tests,
         usageIsResume: isAgyExecutor,
         usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : undefined,
-        workingDirectory: current.record.workingDirectory, copyDirectory: current.project.copyDirectory, includedFiles: current.project.includedFiles,
+        workingDirectory: current.record.workingDirectory, copyDirectory: project.copyDirectory, includedFiles: project.includedFiles,
         status: 'queued', createdAt: new Date().toISOString(),
         outputSchema: current.record.outputSchema, artifactPaths: current.record.artifactPaths, agentPolicy: current.record.agentPolicy };
-      const options: RunOptions = { parentTaskId: current.record.taskId, ...(current.project.archiveSha256 ? { parentArchiveSha256: current.project.archiveSha256 } : {}), group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
+      const options: RunOptions = { parentTaskId: current.record.taskId, ...(project.archiveSha256 ? { parentArchiveSha256: project.archiveSha256 } : {}), group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
         agentPolicy: record.agentPolicy, model: record.model, effort: record.effort, timeoutSeconds, mode: 'write', role: record.role, roleDefinition: record.roleDefinition,
         acceptanceCriteria: record.acceptanceCriteria, nativeTest };
-      this.tasks.set(record.taskId, { record, options, ...this.taskOwner, owned: true, project: this.cloneProject(current.project, { archivedAt: undefined, archiveSha256: undefined }) });
-      this.queue.push(record.taskId);
-      this.events.append(record.taskId, 'task.queued', { workingDirectory: record.workingDirectory, model: record.model, backend });
-      if (!this.batching) this.pump();
-      return { ...record };
+      return this.enqueueTask({ record, options, ...this.taskOwner, owned: true, unpublished: true, project: this.cloneProject(project, { archivedAt: undefined, archiveSha256: undefined }) }, backend);
     } finally { releaseRegistry(); }
   }
 
@@ -2659,18 +2721,20 @@ export class TaskManager {
     return this.withTaskRead(task, async archive => {
       const preview = archive ? previewFromArchive(archive) : await previewProjectCopy(task.project!, this.config);
       if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Preview again before recording test evidence');
-      this.assertTaskWritable(task);
-      const evidence = { command: redactDiagnostic(command), exitCode, output: redactDiagnostic(output), sha256: expectedSha256, recordedAt: new Date().toISOString(), source: 'client-reported' as const };
-      task.record.tests = [...(task.record.tests || []).slice(-19), evidence];
-      this.events.append(taskId, 'review.test-recorded', { command: evidence.command, exitCode, sha256: expectedSha256 });
-      return evidence;
+      return this.writeTaskRecord(task, current => {
+        if (!current.project || current.record.discardedAt) throw new BridgeError('TASK_NOT_READY', 'Wait for the task before recording tests');
+        const evidence = { command: redactDiagnostic(command), exitCode, output: redactDiagnostic(output), sha256: expectedSha256, recordedAt: new Date().toISOString(), source: 'client-reported' as const };
+        current.record.tests = [...(current.record.tests || []).slice(-19), evidence];
+        this.events.append(taskId, 'review.test-recorded', { command: evidence.command, exitCode, sha256: expectedSha256 });
+        return evidence;
+      });
     });
   }
 
   private async withProject<T>(
     project: ProjectCopy,
     operation: () => Promise<T>,
-    options?: { cleanupGuard?: boolean; allowMissingCopyIf?: () => Promise<boolean> },
+    options?: { cleanupGuard?: boolean; allowMissingCopyIf?: () => Promise<boolean>; lockHeld?: boolean },
   ): Promise<T> {
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
@@ -2682,7 +2746,7 @@ export class TaskManager {
     this.busyProjects.add(key);
     let release: (() => void) | undefined;
     try {
-      release = this.state.acquire(this.projectLock(project));
+      if (!options?.lockHeld) release = this.state.acquire(this.projectLock(project));
       // The marker is read from disk under the copy lock, so a marker written by another bridge instance is always seen, whatever this instance's task map says.
       if (options?.cleanupGuard !== false) {
         this.assertNoOpenCodeDamage(project);
@@ -2721,32 +2785,120 @@ export class TaskManager {
     for (const state of this.copyExecutionStates(copyDirectory, extraStateDirectory)) await assertNoPendingMcpCustodyForCopy(state, copyDirectory);
   }
 
-  private async evictRetainedTask(task: InternalTask, copyLockHeld = false): Promise<boolean> {
+  private async makeRetentionSlot(candidates: InternalTask[], keepCopyOf?: string, heldCopyLock?: string, expectedSha256?: string): Promise<string> {
+    for (const candidate of candidates) {
+      const taskId = candidate.record.taskId;
+      const current = this.tasks.get(taskId);
+      if (!current || !sameTaskOwner(candidate, current) || !terminal.has(current.record.status) ||
+          this.hasPendingInbox(current.record) || !this.checkTaskWritable(current) || this.hasUnverifiedCleanup(current) ||
+          (current.project && this.hasOpenCodeDamage(current.project))) continue;
+      if (keepCopyOf === taskId && (!current.project || current.record.discardedAt || current.record.integratedAt ||
+          current.project.archiveSha256 !== candidate.project?.archiveSha256)) continue;
+      if (current.project && this.hasLocalCopyLock(this.projectLock(current.project))) continue;
+      if (taskId !== keepCopyOf && current.project && ![...this.tasks.values()].some(other => other !== current && this.sameLineage(other, current))) {
+        const copyLockHeld = this.projectLock(current.project) === heldCopyLock;
+        if (await this.discardTask(taskId, true, copyLockHeld) !== true) continue;
+      }
+      // Discard reloads the task, and may have published this manager as its owner.
+      const retained = this.tasks.get(taskId);
+      if (retained && await this.evictRetainedTask(retained, heldCopyLock, taskId === keepCopyOf ? expectedSha256 : undefined)) return taskId;
+    }
+    throw this.retentionLimitError(candidates[0]);
+  }
+
+  private async evictRetainedTask(task: InternalTask, heldCopyLock?: string, expectedSha256?: string): Promise<boolean> {
+    const taskId = task.record.taskId;
     let release: (() => void) | undefined;
     try {
-      if (process.platform === 'win32' && task.project) {
+      if (task.project) {
+        const copyLock = this.projectLock(task.project);
+        if (this.hasLocalCopyLock(copyLock) || this.isProjectBusy(task.project)) return false;
         try {
-          if (!copyLockHeld) release = this.state.acquire(this.projectLock(task.project));
-          await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
+          if (copyLock !== heldCopyLock) release = this.state.acquire(copyLock);
         } catch (error) {
-          if (error instanceof BridgeError && (error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED' || error.code === 'STATE_BUSY')) return false;
+          if (error instanceof StateLockContention || error instanceof StateLockUnverified) return false;
           throw error;
         }
+        try {
+          if (process.platform === 'win32') await this.assertNoPendingMcpCustody(task.project.copyDirectory, task.project.executionStateDirectory);
+        } catch (error) {
+          if (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') return false;
+          throw error;
+        }
+        if (this.hasUnverifiedCleanup(task) || this.hasOpenCodeDamage(task.project)) return false;
+        if (expectedSha256) {
+          const { preview } = await this.previewTaskUnderLock(task);
+          if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Copy changed while tests were queued');
+        }
       }
-      this.assertTaskWritable(task);
-      this.tasks.delete(task.record.taskId);
-      this.events.drop(task.record.taskId);
-      this.state.drop(task.record.taskId);
+      let releaseTask: (() => void) | undefined;
+      try {
+        releaseTask = this.lockTaskSnapshot(taskId, true);
+      } catch (error) {
+        if (error instanceof StateLockUnverified) return false;
+        throw error;
+      }
+      if (!releaseTask) return false;
+      try {
+        if (!this.checkTaskWritable(task)) return false;
+        const current = this.tasks.get(taskId);
+        if (!current || !sameTaskOwner(task, current) || !terminal.has(current.record.status) || this.hasPendingInbox(current.record)) return false;
+        this.state.drop(taskId);
+        this.releaseTaskReference(current);
+      } finally { releaseTask(); }
     } finally {
       release?.();
     }
     return true;
   }
 
-  private async discardTask(taskId: string, automatic: boolean): Promise<boolean> {
+  private lockTaskSnapshots(taskIds: Iterable<string>, automatic: boolean): (() => void) | undefined {
+    const releases: Array<() => void> = [];
+    const releaseAll = () => { while (releases.length) releases.pop()!(); };
+    let locked = false;
+    try {
+      for (const taskId of new Set(taskIds)) {
+        const release = this.lockTaskSnapshot(taskId, automatic);
+        if (!release) return undefined;
+        releases.push(release);
+      }
+      locked = true;
+      return releaseAll;
+    } finally {
+      if (!locked) releaseAll();
+    }
+  }
+
+  private async withTaskSnapshots(tasks: InternalTask[], automatic: boolean, operation: () => Promise<boolean>): Promise<boolean | StateLockUnverified> {
+    let release: (() => void) | undefined;
+    try {
+      release = this.lockTaskSnapshots(tasks.map(task => task.record.taskId), automatic);
+    } catch (error) {
+      if (automatic && error instanceof StateLockUnverified) return error;
+      throw error;
+    }
+    if (!release) return false;
+    try { return await operation(); } finally { release(); }
+  }
+
+  private async removeDiscardedCheckpoint(task: InternalTask): Promise<void> {
+    await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
+    if (task.project?.executionPolicy?.receiptPath) {
+      rmSync(task.project.executionPolicy.receiptPath, { force: true });
+      await removeMcpConfigWitness(
+        task.project.executionStateDirectory ?? this.config.stateDirectory,
+        task.project.executionPolicy.executionId,
+      );
+    }
+  }
+
+  private async discardTask(taskId: string, automatic: boolean, copyLockHeld = false): Promise<boolean | StateLockUnverified> {
     this.assertStateDirectoryUsable();
+    const expected = automatic ? this.tasks.get(taskId) : undefined;
+    if (automatic && (!expected || !this.checkTaskWritable(expected))) return false;
     this.refresh();
     const task = this.tasks.get(taskId);
+    if (automatic && (!task || !expected || !sameTaskOwner(task, expected) || !terminal.has(task.record.status))) return false;
     if (!task) {
       const quarantined = this.quarantined.get(taskId);
       if (!quarantined) throw new BridgeError('TASK_NOT_FOUND', `Unknown task: ${taskId}`);
@@ -2761,88 +2913,96 @@ export class TaskManager {
       }
       const release = this.state.acquire('registry');
       try {
-        this.state.discardQuarantinedProject(taskId, quarantined.fingerprint, owner => this.canWriteOwner(owner));
+        this.state.discardQuarantinedProject(taskId, quarantined.fingerprint, owner => {
+          if (this.canWriteOwner(owner)) return true;
+          throw this.ownershipRefusal('TASK_OWNED_BY_OTHER_SERVER', 'Discard the task in the bridge that owns it', this.taskOwner, owner);
+        });
         this.refresh();
         const reloaded = this.tasks.get(taskId);
         if (!reloaded) throw new BridgeError('TASK_NOT_FOUND', `Unknown task: ${taskId}`);
         const hadPendingInbox = Boolean(reloaded.record.inbox?.length || reloaded.record.dispatching);
-        this.failPendingInbox(undefined, reloaded, 'cancelled', 'COPY_DISCARDED');
+        if (hadPendingInbox) this.writeTaskRecord(reloaded, current => {
+          this.failPendingInbox(undefined, current, 'cancelled', 'COPY_DISCARDED');
+          this.persist(taskId);
+        });
         this.recoverInboxClaims(true);
-        if (hadPendingInbox) this.persist(taskId);
         return true;
       } finally {
         release();
       }
     }
     if (!terminal.has(task.record.status)) throw new BridgeError('TASK_NOT_READY', 'Cancel and wait for the task before discarding');
-    if (!this.canWriteOwner(task) && automatic) return false;
+    if (automatic && task.project && this.hasLocalCopyLock(this.projectLock(task.project))) return false;
     if (task.project) {
       const project = task.project;
       const targetLineage = this.lineageKey(task);
-      return await this.withProject(project, async () => {
-        if (automatic) {
+      const lineageTasks = [...this.tasks.values()].filter(related => related.project && this.sameLineage(related, task));
+      let entered = false;
+      try {
+        return await this.withProject(project, async () => {
+          entered = true;
+          if (automatic && lineageTasks.some(related => !this.checkTaskWritable(related))) return false;
+          if (automatic) {
+            try {
+              await this.verifyRetainedOpenCodeWrite(project);
+            } catch (error) {
+              if (error instanceof BridgeError && error.code === OPENCODE_COPY_DAMAGED) return false;
+              throw error;
+            }
+          }
+          // Under the copy lock, prove previous processes ended (including tracked) before any deletion or release.
+          const cleanup = await this.confirmRootCleanupForRelease(project);
+          if (!cleanup.confirmed) {
+            if (automatic) return false;
+            throw this.unverifiedCleanupError(cleanup.blockingTaskIds);
+          }
           try {
-            await this.verifyRetainedOpenCodeWrite(project);
+            await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
           } catch (error) {
-            if (error instanceof BridgeError && error.code === OPENCODE_COPY_DAMAGED) return false;
+            if (automatic && error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') return false;
             throw error;
           }
-        }
-        const lineageTasks = [...this.tasks.values()].filter(related => related.project && this.sameLineage(related, task));
-        if (automatic && lineageTasks.some(related => !this.canWriteOwner(related))) return false;
-        // Under the copy lock, prove previous processes ended (including tracked) before any deletion or release.
-        const cleanup = await this.confirmRootCleanupForRelease(project);
-        if (!cleanup.confirmed) {
-          if (automatic) return false;
-          throw this.unverifiedCleanupError(cleanup.blockingTaskIds);
-        }
-        for (const related of lineageTasks) this.assertTaskWritable(related);
-        try {
-          await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
-        } catch (error) {
-          if (automatic && error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') return false;
-          throw error;
-        }
-        const discardedIds = new Set(lineageTasks.map(related => related.record.taskId));
-        const hasOtherInMemory = [...this.tasks.values()].some(other =>
-          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
-        const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some(other =>
-          !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
-        const keepCanonicalWorkspace = Boolean(project.workspaceStateDirectory) && (hasOtherInMemory || hasOtherOnDisk);
+          return this.withTaskSnapshots(lineageTasks, automatic, async () => {
+            for (const related of lineageTasks) if (!this.checkTaskWritable(related, !automatic)) return false;
+            const discardedIds = new Set(lineageTasks.map(related => related.record.taskId));
+            const hasOtherInMemory = [...this.tasks.values()].some(other =>
+              !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
+            const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some(other =>
+              !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
+            const keepCanonicalWorkspace = Boolean(project.workspaceStateDirectory) && (hasOtherInMemory || hasOtherOnDisk);
 
-        this.discardOpenCodeWriteRuntime(lineageTasks);
-        this.failPendingInbox(targetLineage, task, 'cancelled', 'COPY_DISCARDED');
-        for (const related of lineageTasks) {
-          await removeTaskArchive(this.config.stateDirectory, related.record.taskId);
-          if (related.project?.executionPolicy?.receiptPath) {
-            rmSync(related.project.executionPolicy.receiptPath, { force: true });
-            await removeMcpConfigWitness(
-              related.project.executionStateDirectory ?? this.config.stateDirectory,
-              related.project.executionPolicy.executionId,
-            );
-          }
+            this.discardOpenCodeWriteRuntime(lineageTasks);
+            this.failPendingInbox(targetLineage, task, 'cancelled', 'COPY_DISCARDED');
+            for (const related of lineageTasks) await this.removeDiscardedCheckpoint(related);
+            if (!keepCanonicalWorkspace) {
+              await discardProjectCopy(project);
+              if (project.workspaceStateDirectory && isOwnedWorkspacePath(project.copyDirectory, 'copy', [this.config.stateDirectory])) {
+                rmSync(path.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+              }
+            } else {
+              const metaFile = path.join(path.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+              const meta = readWorkspaceMetadata(metaFile);
+              if (meta && meta.currentTaskId && discardedIds.has(meta.currentTaskId)) {
+                writeWorkspaceMetadata(metaFile, { ...meta, currentTaskId: undefined, currentLineageId: undefined, updatedAt: new Date().toISOString() });
+              }
+            }
+            for (const related of lineageTasks) {
+              related.project = undefined;
+              related.record.discardedAt = new Date().toISOString();
+              this.events.append(related.record.taskId, 'copy.discarded', {});
+            }
+            return true;
+          });
+        }, { cleanupGuard: false, lockHeld: copyLockHeld });
+      } catch (error) {
+        if (automatic && !entered) {
+          if (error instanceof StateLockUnverified) return error;
+          if (error instanceof StateLockContention || (error instanceof BridgeError && error.code === 'TASK_NOT_READY')) return false;
         }
-        if (!keepCanonicalWorkspace) {
-          await discardProjectCopy(project);
-          if (project.workspaceStateDirectory && isOwnedWorkspacePath(project.copyDirectory, 'copy', [this.config.stateDirectory])) {
-            rmSync(path.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-          }
-        } else {
-          const metaFile = path.join(path.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
-          const meta = readWorkspaceMetadata(metaFile);
-          if (meta && meta.currentTaskId && discardedIds.has(meta.currentTaskId)) {
-            writeWorkspaceMetadata(metaFile, { ...meta, currentTaskId: undefined, currentLineageId: undefined, updatedAt: new Date().toISOString() });
-          }
-        }
-        for (const related of lineageTasks) {
-          related.project = undefined;
-          related.record.discardedAt = new Date().toISOString();
-          this.events.append(related.record.taskId, 'copy.discarded', {});
-        }
-        return true;
-      }, { cleanupGuard: false });
-    } else this.assertTaskWritable(task);
-    return true;
+        throw error;
+      }
+    }
+    return this.checkTaskWritable(task, !automatic);
   }
 
   private expiredCopyLineage(lineageId: string, now: number) {
@@ -2863,6 +3023,7 @@ export class TaskManager {
     if (this.degraded) return { discardedTaskIds: [] };
     this.refresh();
     const discardedTaskIds: string[] = [];
+    let unverifiedLock: StateLockUnverified | undefined;
     const lineageIds = new Set<string>();
     for (const task of this.tasks.values()) {
       if (task.project && !task.record.discardedAt) lineageIds.add(this.lineageKey(task));
@@ -2892,29 +3053,31 @@ export class TaskManager {
               this.busyProjects.add(this.projectKey(project));
               await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
             } catch (error) {
-              if (error instanceof BridgeError && (error.code === 'STATE_BUSY' || error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED')) continue;
+              if (error instanceof StateLockContention ||
+                  (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED')) continue;
               throw error;
             }
           }
-          const { related } = lineage;
-          for (const task of related) this.assertTaskWritable(task);
-          if (related.some(task => task.record.processCleanup?.verified === false)) continue;
-          this.discardOpenCodeWriteRuntime(related);
-          this.failPendingInbox(lineageId, related[0]!, 'cancelled', 'COPY_DISCARDED');
-          for (const task of related) {
-            await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
-            if (task.project?.executionPolicy?.receiptPath) {
-              rmSync(task.project.executionPolicy.receiptPath, { force: true });
-              await removeMcpConfigWitness(
-                task.project.executionStateDirectory ?? this.config.stateDirectory,
-                task.project.executionPolicy.executionId,
-              );
-            }
-            task.project = undefined;
-            task.record.discardedAt = new Date().toISOString();
-            this.events.append(task.record.taskId, 'copy.discarded', {});
+          const { related, project } = lineage;
+          if (!busyProject) {
+            if (this.isProjectBusy(project)) continue;
+            busyProject = project;
+            this.busyProjects.add(this.projectKey(project));
           }
-          discardedTaskIds.push(...related.map(task => task.record.taskId));
+          const discarded = await this.withTaskSnapshots(related, true, async () => {
+            if (related.some(task => !this.checkTaskWritable(task) || task.record.processCleanup?.verified === false)) return false;
+            this.discardOpenCodeWriteRuntime(related);
+            this.failPendingInbox(lineageId, related[0]!, 'cancelled', 'COPY_DISCARDED');
+            for (const task of related) {
+              await this.removeDiscardedCheckpoint(task);
+              task.project = undefined;
+              task.record.discardedAt = new Date().toISOString();
+              this.events.append(task.record.taskId, 'copy.discarded', {});
+            }
+            return true;
+          });
+          if (discarded === true) discardedTaskIds.push(...related.map(task => task.record.taskId));
+          else if (discarded instanceof StateLockUnverified) unverifiedLock ??= discarded;
         } finally {
           releaseRegistry?.();
           if (busyProject) {
@@ -2925,10 +3088,13 @@ export class TaskManager {
         continue;
       }
       const { related } = lineage;
-      if (related.some(task => this.isProjectBusy(task.project!))) continue;
-      if (!await this.discardTask(related[0]!.record.taskId, true)) continue;
-      discardedTaskIds.push(...related.map(task => task.record.taskId));
+      if (related.some(task => this.isProjectBusy(task.project!) || this.hasLocalCopyLock(this.projectLock(task.project!)))) continue;
+      const discarded = await this.discardTask(related[0]!.record.taskId, true);
+      if (discarded === true) discardedTaskIds.push(...related.map(task => task.record.taskId));
+      else if (discarded instanceof StateLockUnverified) unverifiedLock ??= discarded;
     }
+    // Keep the cleanup diagnostic when an unverifiable lock prevented all progress.
+    if (!discardedTaskIds.length && unverifiedLock) throw unverifiedLock;
     return { discardedTaskIds };
   }
 
@@ -2983,22 +3149,31 @@ export class TaskManager {
         throw new BridgeError('APPROVAL_DENIED', 'Integration was not confirmed');
       }
       const releaseSource = this.state.acquire('source-' + createHash('sha256').update(task.record.workingDirectory).digest('hex'));
+      let releaseSnapshots: (() => void) | undefined;
       try {
-        const lineage = [...this.tasks.values()].filter(related => this.sameLineage(related, task));
-        for (const related of lineage) this.assertTaskWritable(related);
+        this.assertTaskWritable(task);
         const { preview: current, archive: recheckedArchive } = await this.previewTaskUnderLock(task);
         if (current.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'The copy changed after confirmation');
         await this.requireVerification(task, expectedSha256, recheckedArchive);
-        if (!this.isCurrentOccupant(task)) {
+        const restoreCheckpoint = !this.isCurrentOccupant(task);
+        if (restoreCheckpoint) {
           if (!task.project!.archiveSha256) {
             throw new BridgeError('CHECKPOINT_UNAVAILABLE', `No verified checkpoint digest is pinned for task ${task.record.taskId}`);
           }
           await this.ensureRootReadyForReuse(task.record.workingDirectory, { excludeTaskId: task.record.taskId, lockHeld: true });
           await this.moveLegacyWorkspace(task.record.workingDirectory, task);
+        }
+        // Approval and cleanup can await work that needs these locks. Reserve
+        // ownership only for the final recheck, source mutation and publication.
+        const lineage = [...this.tasks.values()].filter(related => this.sameLineage(related, task));
+        releaseSnapshots = this.lockTaskSnapshots([task, ...lineage].map(related => related.record.taskId), false);
+        this.assertTaskWritable(task);
+        for (const related of lineage) if (related !== task) this.assertTaskWritable(related);
+        if (restoreCheckpoint) {
           const restored = await restoreTaskCheckpointIntoWorkspace({
             stateDirectory: this.config.stateDirectory,
             sourceTaskId: task.record.taskId,
-            expectedManifestSha256: task.project!.archiveSha256,
+            expectedManifestSha256: task.project!.archiveSha256!,
             targetTaskId: task.record.taskId,
             targetLineageId: task.project!.lineageId ?? randomUUID(),
             limits: this.config,
@@ -3027,7 +3202,9 @@ export class TaskManager {
           catch { throw new BridgeError('INTEGRATION_PREFERENCE_FAILED', 'The patch was applied, but project authorization could not be saved; future integrations still require confirmation unless already preauthorized'); }
         }
         return preview;
-      } finally { releaseSource(); }
+      } finally {
+        try { releaseSnapshots?.(); } finally { releaseSource(); }
+      }
     }, { allowMissingCopyIf: () => this.hasVerifiedFencedFailedPrepArchive(task) });
   }
 
@@ -3064,12 +3241,20 @@ export class TaskManager {
     return false;
   }
 
-  private retentionLimitError(unverifiedCandidate: InternalTask | undefined): BridgeError {
-    if (unverifiedCandidate) {
+  private retentionLimitError(candidate: InternalTask | undefined): BridgeError {
+    if (candidate && this.hasUnverifiedCleanup(candidate)) {
       return new BridgeError(
         'QUEUE_FULL',
-        `Task retention limit reached; task ${unverifiedCandidate.record.taskId} has unconfirmed process cleanup and is retained until it is discarded (black_gravity_discard frees its slot)`,
+        `Task retention limit reached; task ${candidate.record.taskId} has unconfirmed process cleanup and is retained until it is discarded (black_gravity_discard frees its slot)`,
       );
+    }
+    if (candidate) {
+      const taskId = candidate.record.taskId;
+      const owner = this.state.readTaskOwner(taskId);
+      const reason = owner && !this.canWriteOwner(owner)
+        ? 'has another owner whose exit has not been confirmed'
+        : 'is not available for automatic eviction';
+      return new BridgeError('QUEUE_FULL', `Task retention limit reached; task ${taskId} ${reason}`);
     }
     return new BridgeError('QUEUE_FULL', 'Task retention limit reached with active tasks');
   }
@@ -3116,24 +3301,28 @@ export class TaskManager {
       if (existing && (existing.text !== text || JSON.stringify(existing.peerOrigin) !== JSON.stringify(peerOrigin))) throw new BridgeError('MESSAGE_ID_CONFLICT', 'This message ID already identifies different text or origin');
       if (peerOrigin && (!existing || existing.receipt.state === 'queued')) this.assertPeerInput(task.record, text, peerOrigin);
       if (existing && existing.receipt.state !== 'queued') return { receipt: this.inboxReceipt(existing) };
-      this.assertTaskWritable(task);
-      if (task.record.integratedAt || task.record.discardedAt || (!task.project && terminal.has(task.record.status))) {
-        throw new BridgeError('INVALID_MESSAGE_TARGET', 'This task no longer retains a conversation copy');
-      }
-      if (!existing) {
-        if (task.record.group) {
-          const group = new GroupStore(this.config.stateDirectory).read(task.record.group.groupId);
-          if (group.definition.workflow && group.nodes[task.record.group.nodeKey]?.checkpoint) throw new BridgeError('WORKFLOW_NODE_CLOSED', 'Checkpointed workflow outputs cannot accept another input');
+      this.writeTaskRecord(task, current => {
+        if (current.record.integratedAt || current.record.discardedAt || (!current.project && terminal.has(current.record.status))) {
+          throw new BridgeError('INVALID_MESSAGE_TARGET', 'This task no longer retains a conversation copy');
         }
-        if ((task.record.inbox?.length ?? 0) >= 20) throw new BridgeError('INBOX_FULL', 'At most 20 caller messages can be retained on one task');
-        const item: CallerInboxItem = { messageId, taskId, text, ...(peerOrigin ? { peerOrigin } : {}), receivedAt: new Date().toISOString(), receipt: { messageId, taskId, state: 'queued' } };
-        task.record.inbox = [...(task.record.inbox ?? []), item];
-        this.events.append(taskId, 'caller.message-queued', { messageId });
-      }
-      lineage = task.project ? this.lineageKey(task) : undefined;
-      if (terminal.has(task.record.status) && task.record.status !== 'completed') {
-        this.failPendingInbox(lineage, task, task.record.status === 'cancelled' ? 'cancelled' : 'failed', 'TASK_NOT_COMPLETED');
-      }
+        if (!existing) {
+          if (current.record.group) {
+            const group = new GroupStore(this.config.stateDirectory).read(current.record.group.groupId);
+            if (group.definition.workflow && group.nodes[current.record.group.nodeKey]?.checkpoint) throw new BridgeError('WORKFLOW_NODE_CLOSED', 'Checkpointed workflow outputs cannot accept another input');
+          }
+          if ((current.record.inbox?.length ?? 0) >= 20) throw new BridgeError('INBOX_FULL', 'At most 20 caller messages can be retained on one task');
+          const item: CallerInboxItem = { messageId, taskId, text, ...(peerOrigin ? { peerOrigin } : {}), receivedAt: new Date().toISOString(), receipt: { messageId, taskId, state: 'queued' } };
+          current.record.inbox = [...(current.record.inbox ?? []), item];
+          this.events.append(taskId, 'caller.message-queued', { messageId });
+        } else {
+          // A failed save can leave a queued item in the live record.
+          this.persist(taskId);
+        }
+        lineage = current.project ? this.lineageKey(current) : undefined;
+        if (terminal.has(current.record.status) && current.record.status !== 'completed') {
+          this.failPendingInbox(lineage, current, current.record.status === 'cancelled' ? 'cancelled' : 'failed', 'TASK_NOT_COMPLETED');
+        }
+      });
     } finally { release(); }
     if (lineage) await this.flushInbox(lineage);
     this.refresh();
@@ -3173,12 +3362,22 @@ export class TaskManager {
     const related = lineage ? [...this.tasks.values()].filter(task => task.project && this.lineageKey(task) === lineage) : [current];
     for (const task of related) {
       if (!this.canWriteOwner(task)) continue;
-      let changed = false;
-      for (const item of task.record.inbox ?? []) if (item.receipt.state === 'queued' && task.record.dispatching?.messageId !== item.messageId) {
-        item.receipt = { messageId: item.messageId, taskId: task.record.taskId, state, error: { code, message: 'The conversation ended before this input was dispatched' } };
-        changed = true;
+      const taskId = task.record.taskId;
+      const queued = task.record.inbox?.filter(item => item.receipt.state === 'queued' && task.record.dispatching?.messageId !== item.messageId);
+      if (!queued?.length) continue;
+      let release: (() => void) | undefined;
+      // Recovery must stage sibling updates and let the batch decide whether to publish the transition.
+      if (!this.pendingSnapshots && task !== current && task.ownerId !== this.inboxOwnerId && !this.lockedTaskSnapshots.has(taskId)) {
+        release = this.lockTaskSnapshot(taskId, true);
+        if (!release) continue;
       }
-      if (changed) this.events.append(task.record.taskId, 'caller.messages-stopped', { state, code });
+      try {
+        if (release && !this.checkTaskWritable(task)) continue;
+        for (const item of queued) {
+          item.receipt = { messageId: item.messageId, taskId, state, error: { code, message: 'The conversation ended before this input was dispatched' } };
+        }
+        this.events.append(taskId, 'caller.messages-stopped', { state, code });
+      } finally { release?.(); }
     }
   }
 
@@ -3193,19 +3392,40 @@ export class TaskManager {
     for (const task of this.tasks.values()) {
       const claim = task.record.dispatching;
       if (!claim || this.claimingMessages.has(task.record.taskId) || !this.canWriteOwner(task)) continue;
-      const item = task.record.inbox?.find(entry => entry.messageId === claim.messageId);
-      const continuation = [...this.tasks.values()].find(candidate => candidate.record.sourceMessage?.taskId === task.record.taskId && candidate.record.sourceMessage.messageId === claim.messageId);
-      if (item) {
-        item.receipt = continuation && continuation.record.error?.code !== 'STATE_PERSISTENCE_FAILED' ? { messageId: item.messageId, taskId: task.record.taskId, state: 'sent', continuationTaskId: continuation.record.taskId }
-          : { messageId: item.messageId, taskId: task.record.taskId, state: 'failed', error: { code: 'DISPATCH_INTERRUPTED', message: 'Dispatch was interrupted without a retained continuation; it will not be replayed' } };
-        if (continuation?.record.parentTaskId) {
-          const parent = this.tasks.get(continuation.record.parentTaskId);
-          if (parent && this.canWriteOwner(parent)) { parent.record.continuationTaskId = continuation.record.taskId; this.persist(parent.record.taskId); }
+      const release = this.lockTaskSnapshot(task.record.taskId, true);
+      if (!release) continue;
+      try {
+        if (!this.checkTaskWritable(task)) continue;
+        const item = task.record.inbox?.find(entry => entry.messageId === claim.messageId);
+        const continuation = [...this.tasks.values()].find(candidate => candidate.record.sourceMessage?.taskId === task.record.taskId && candidate.record.sourceMessage.messageId === claim.messageId);
+        if (item) {
+          const accepted = continuation && continuation.record.error?.code !== 'STATE_PERSISTENCE_FAILED' ? continuation.record : undefined;
+          if (continuation && !this.linkInboxContinuation(task, continuation.record.parentTaskId, continuation.record.taskId)) continue;
+          item.receipt = accepted ? { messageId: item.messageId, taskId: task.record.taskId, state: 'sent', continuationTaskId: accepted.taskId }
+            : { messageId: item.messageId, taskId: task.record.taskId, state: 'failed', error: { code: 'DISPATCH_INTERRUPTED', message: 'Dispatch was interrupted without a retained continuation; it will not be replayed' } };
         }
-      }
-      delete task.record.dispatching;
-      this.events.append(task.record.taskId, 'caller.dispatch-recovered', { messageId: claim.messageId, state: item?.receipt.state ?? 'failed' });
+        delete task.record.dispatching;
+        this.events.append(task.record.taskId, 'caller.dispatch-recovered', { messageId: claim.messageId, state: item?.receipt.state ?? 'failed' });
+      } finally { release(); }
     }
+  }
+
+  private linkInboxContinuation(target: InternalTask, parentTaskId: string | undefined, continuationTaskId: string): boolean {
+    const parent = parentTaskId ? this.tasks.get(parentTaskId) : undefined;
+    if (!parent || !this.canWriteOwner(parent)) return true;
+    if (parent === target) {
+      target.record.continuationTaskId = continuationTaskId;
+      return true;
+    }
+    const release = this.lockTaskSnapshot(parent.record.taskId, true);
+    if (!release) return false;
+    try {
+      if (this.checkTaskWritable(parent)) {
+        parent.record.continuationTaskId = continuationTaskId;
+        this.persist(parent.record.taskId);
+      }
+      return true;
+    } finally { release(); }
   }
 
   private continuationState(taskId: string) {
@@ -3257,10 +3477,12 @@ export class TaskManager {
         const first = queued[0]; if (!first) return;
         target = first.task; item = first.entry;
         if (!this.canWriteOwner(target)) return;
-        this.assertTaskWritable(target);
-        target.record.dispatching = { messageId: item.messageId, ownerId: this.inboxOwnerId };
-        this.claimingMessages.add(target.record.taskId);
-        this.events.append(target.record.taskId, 'caller.message-dispatching', { messageId: item.messageId });
+        this.writeTaskRecord(target, current => {
+          this.assertTaskWritable(latest!);
+          current.record.dispatching = { messageId: first.entry.messageId, ownerId: this.inboxOwnerId };
+          this.events.append(current.record.taskId, 'caller.message-dispatching', { messageId: first.entry.messageId });
+          this.claimingMessages.add(current.record.taskId);
+        });
       } finally { release(); }
       try {
         const continuation = await this.run({ workingDirectory: latest!.record.workingDirectory,
@@ -3270,16 +3492,17 @@ export class TaskManager {
         const finish = this.state.acquire('registry');
         try {
           this.refresh();
-          target = this.tasks.get(target!.record.taskId)!;
-          this.assertTaskWritable(target);
-          if (target.record.dispatching?.ownerId !== this.inboxOwnerId) return;
-          item = target.record.inbox!.find(entry => entry.messageId === item!.messageId)!;
-          item.receipt = { messageId: item.messageId, taskId: target.record.taskId, state: 'sent', continuationTaskId: continuation.taskId };
-          const parent = this.tasks.get(latest!.record.taskId);
-          if (parent && this.canWriteOwner(parent)) { parent.record.continuationTaskId = continuation.taskId; this.persist(parent.record.taskId); }
-          delete target.record.dispatching;
-          this.events.append(target.record.taskId, 'caller.message-sent', { messageId: item.messageId, continuationTaskId: continuation.taskId });
-          sent = true;
+          const currentTarget = this.tasks.get(target!.record.taskId);
+          if (!currentTarget || currentTarget.record.dispatching?.ownerId !== this.inboxOwnerId) return;
+          target = currentTarget;
+          this.writeTaskRecord(target, current => {
+            if (!this.linkInboxContinuation(current, latest!.record.taskId, continuation.taskId)) return;
+            const queuedItem = current.record.inbox!.find(entry => entry.messageId === item!.messageId)!;
+            queuedItem.receipt = { messageId: queuedItem.messageId, taskId: current.record.taskId, state: 'sent', continuationTaskId: continuation.taskId };
+            delete current.record.dispatching;
+            this.events.append(current.record.taskId, 'caller.message-sent', { messageId: queuedItem.messageId, continuationTaskId: continuation.taskId });
+            sent = true;
+          });
         } finally { finish(); }
       } catch (error) {
         const finish = this.state.acquire('registry');
@@ -3288,15 +3511,18 @@ export class TaskManager {
           target = this.tasks.get(target!.record.taskId);
           item = target?.record.inbox?.find(entry => entry.messageId === item!.messageId);
           if (!target || !item || target.record.dispatching?.ownerId !== this.inboxOwnerId) return;
-          this.assertTaskWritable(target);
-          const accepted = [...this.tasks.values()].find(task => task.record.sourceMessage?.taskId === target!.record.taskId && task.record.sourceMessage.messageId === item!.messageId);
-          if (accepted && accepted.record.error?.code !== 'STATE_PERSISTENCE_FAILED') {
-            item.receipt = { messageId: item.messageId, taskId: target.record.taskId, state: 'sent', continuationTaskId: accepted.record.taskId };
-          } else if (!accepted && error instanceof BridgeError && (error.code === 'STATE_BUSY' || error.code === 'GROUP_BUDGET_PENDING')) {
-            // run refused before accepting a continuation; this known-unsent input may be tried again by an explicit call or after a scoped lock releases.
-          } else item.receipt = { messageId: item.messageId, taskId: target.record.taskId, state: 'failed', error: { code: error instanceof BridgeError ? error.code : 'AGY_PROCESS_FAILED', message: 'The continuation was not accepted' } };
-          delete target.record.dispatching;
-          this.events.append(target.record.taskId, 'caller.message-dispatch-ended', { messageId: item.messageId, state: item.receipt.state });
+          const queuedItem = item;
+          this.writeTaskRecord(target, current => {
+            const accepted = [...this.tasks.values()].find(task => task.record.sourceMessage?.taskId === current.record.taskId && task.record.sourceMessage.messageId === queuedItem.messageId);
+            if (accepted && accepted.record.error?.code !== 'STATE_PERSISTENCE_FAILED') {
+              if (!this.linkInboxContinuation(current, accepted.record.parentTaskId, accepted.record.taskId)) return;
+              queuedItem.receipt = { messageId: queuedItem.messageId, taskId: current.record.taskId, state: 'sent', continuationTaskId: accepted.record.taskId };
+            } else if (!accepted && error instanceof BridgeError && (error.code === 'STATE_BUSY' || error.code === 'GROUP_BUDGET_PENDING')) {
+              // run refused before accepting a continuation; this known-unsent input may be tried again by an explicit call or after a scoped lock releases.
+            } else queuedItem.receipt = { messageId: queuedItem.messageId, taskId: current.record.taskId, state: 'failed', error: { code: error instanceof BridgeError ? error.code : 'AGY_PROCESS_FAILED', message: 'The continuation was not accepted' } };
+            delete current.record.dispatching;
+            this.events.append(current.record.taskId, 'caller.message-dispatch-ended', { messageId: queuedItem.messageId, state: queuedItem.receipt.state });
+          });
         } finally { finish(); }
       }
     } catch (error) {
@@ -3315,11 +3541,12 @@ export class TaskManager {
     try {
       this.refresh();
       const task = this.requireTask(taskId);
-      this.assertTaskWritable(task);
-      task.record.deliveryMode = deliveryMode;
-      task.options.deliveryMode = deliveryMode;
-      this.events.append(taskId, 'delivery.updated', { deliveryMode });
-      return { taskId, deliveryMode };
+      return this.writeTaskRecord(task, current => {
+        current.record.deliveryMode = deliveryMode;
+        current.options.deliveryMode = deliveryMode;
+        this.events.append(taskId, 'delivery.updated', { deliveryMode });
+        return { taskId, deliveryMode };
+      });
     } finally { release(); }
   }
 
@@ -3404,7 +3631,8 @@ export class TaskManager {
     this.refresh();
     const task = this.requireTask(taskId);
     if (terminal.has(task.record.status)) return this.status(taskId);
-    if (!task.owned) throw new BridgeError('TASK_OWNED_BY_OTHER_SERVER', 'Cancel the task in the bridge process that started it');
+    if (!task.owned) throw this.ownershipRefusal('TASK_OWNED_BY_OTHER_SERVER', 'Cancel the task in the bridge process that started it', this.taskOwner, this.state.readTaskOwner(taskId));
+    this.assertTaskWritable(task);
     // A task already taken by pump() is still marked queued until it starts; it is cancelled through its termination flag instead.
     const index = this.queue.indexOf(taskId);
     if (task.record.status === 'queued' && index !== -1) {
@@ -3498,6 +3726,16 @@ export class TaskManager {
     if (task.child) { this.terminate(task.child); task.child = undefined; }
   }
 
+  private hasLocalCopyLock(lock: string): boolean {
+    return [...this.activeTasks.values()].some(active => active.copyLock === lock);
+  }
+
+  private acquireTaskCopy(task: InternalTask, lock: string): () => void {
+    const release = this.state.acquire(lock);
+    this.activeTasks.get(task.record.taskId)!.copyLock = lock;
+    return release;
+  }
+
   private releaseTaskExecutionSlot(task: InternalTask): void {
     task.releaseProject?.();
     task.releaseProject = undefined;
@@ -3566,7 +3804,7 @@ export class TaskManager {
           !task.project.archiveSha256 &&
           this.requiresCheckpointArchive(task)
         ) {
-          task.releaseProject ??= this.state.acquire(this.projectLock(task.project));
+          task.releaseProject ??= this.acquireTaskCopy(task, this.projectLock(task.project));
           const metaFile = path.join(path.dirname(task.project.copyDirectory), WORKSPACE_META_FILE_NAME);
           const meta = readWorkspaceMetadata(metaFile);
           if (
@@ -3637,7 +3875,7 @@ export class TaskManager {
       }
       const canonical = canonicalWorkspacePaths(this.config.stateDirectory, record.workingDirectory);
       const lockTarget = task.project ? this.projectLock(task.project) : copyLockName(canonical.copyDirectory);
-      task.releaseProject ??= this.state.acquire(lockTarget);
+      task.releaseProject ??= this.acquireTaskCopy(task, lockTarget);
       if (!task.project || task.project.workspaceStateDirectory) await this.moveLegacyWorkspace(record.workingDirectory, task);
       const policyStageOptions = task.options.agentPolicy
         ? {
@@ -4484,7 +4722,7 @@ export class TaskManager {
     await this.beginLocalNativeTest(task, request);
     if (task.termination) { await this.finalizeTask(task, task.termination); return; }
     if (!task.project) throw new BridgeError('TASK_NOT_READY', `${label} tests require an isolated project copy`);
-    task.releaseProject ??= this.state.acquire(this.projectLock(task.project));
+    task.releaseProject ??= this.acquireTaskCopy(task, this.projectLock(task.project));
     if (task.project.workspaceStateDirectory) {
       await this.moveLegacyWorkspace(task.record.workingDirectory, task, request.backend === 'windows-lpac');
       const parentTask = task.options.parentTaskId ? this.tasks.get(task.options.parentTaskId) : undefined;
@@ -5613,55 +5851,24 @@ export class TaskManager {
       this.sameCanonicalCopy(candidate.project, project) &&
       candidate.record.processCleanup?.verified === false,
     );
-    const nonTrackedMarker = marker?.entries.filter(entry => this.entryContainment(entry) !== 'tracked') ?? [];
     const nonTrackedTasks = unconfirmedTasks.filter(candidate => this.recordContainment(candidate.record) !== 'tracked');
-    const foreignTasks = unconfirmedTasks.filter(candidate => !this.canWriteOwner(candidate));
-    const foreignMarkers = marker?.entries.filter(entry => {
-      const owner = this.state.readTaskOwner(entry.taskId);
-      return owner && !this.canWriteOwner(owner);
-    }) ?? [];
-    if (nonTrackedMarker.length || nonTrackedTasks.length || foreignTasks.length || foreignMarkers.length) {
+    const foreignTasks = unconfirmedTasks.filter(candidate => !this.checkTaskWritable(candidate));
+    if (nonTrackedTasks.length || foreignTasks.length) {
       return {
         confirmed: false,
         blockingTaskIds: [
-          ...nonTrackedMarker.map(entry => entry.taskId),
           ...nonTrackedTasks.map(candidate => candidate.record.taskId),
           ...foreignTasks.map(candidate => candidate.record.taskId),
-          ...foreignMarkers.map(entry => entry.taskId),
         ],
       };
     }
     if (marker && marker.entries.length > 0) {
-      const reconciledLaunchIds: string[] = [];
-      const reconciledTaskIds = new Set<string>();
-      const failedTaskIds: string[] = [];
-      for (const entry of marker.entries) {
-        const retry = await reconcileLaunchIdentity({
-          pid: entry.pid,
-          start: entry.start,
-          spawnedAt: Date.parse(entry.spawnedAt),
-          processGroup: process.platform !== 'win32',
-        });
-        if (retry.verified) {
-          reconciledLaunchIds.push(entry.launchId);
-          reconciledTaskIds.add(entry.taskId);
-        } else {
-          failedTaskIds.push(entry.taskId);
-        }
-      }
-      if (failedTaskIds.length > 0) {
-        return { confirmed: false, blockingTaskIds: failedTaskIds };
-      }
-      removeProcessCleanupMarkerEntriesSync(project, reconciledLaunchIds);
-      for (const taskId of reconciledTaskIds) {
-        const task = this.tasks.get(taskId);
-        if (task?.record.processCleanup?.verified === false) {
-          task.record.processCleanup = { ...task.record.processCleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
-          this.persist(taskId);
-        }
-      }
+      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, marker);
+      if (blockingTaskIds.length) return { confirmed: false, blockingTaskIds };
     }
-    const stillUnconfirmed = unconfirmedTasks.filter(candidate => candidate.record.processCleanup?.verified === false);
+    const stillUnconfirmed = unconfirmedTasks.filter(candidate =>
+      candidate.record.processCleanup?.verified === false &&
+      this.tasks.get(candidate.record.taskId)?.record.processCleanup?.verified !== true);
     const failedRecordIds: string[] = [];
     const verifiedRecords: InternalTask[] = [];
     for (const candidate of stillUnconfirmed) {
@@ -5681,15 +5888,14 @@ export class TaskManager {
     if (failedRecordIds.length > 0) {
       return { confirmed: false, blockingTaskIds: failedRecordIds };
     }
-    for (const candidate of verifiedRecords) {
-      candidate.record.processCleanup = {
-        ...candidate.record.processCleanup!,
-        verified: true,
-        checkedAt: new Date().toISOString(),
-        remaining: 0,
-      };
-      this.persist(candidate.record.taskId);
-    }
+    const verifiedIds = verifiedRecords.map(candidate => candidate.record.taskId);
+    const release = this.lockTaskSnapshots(verifiedIds, true);
+    if (!release) return { confirmed: false, blockingTaskIds: verifiedIds };
+    try {
+      for (const candidate of verifiedRecords) if (!this.checkTaskWritable(candidate)) failedRecordIds.push(candidate.record.taskId);
+      if (failedRecordIds.length) return { confirmed: false, blockingTaskIds: failedRecordIds };
+      for (const taskId of verifiedIds) this.recordVerifiedCleanup(taskId);
+    } finally { release(); }
     return { confirmed: true };
   }
 
@@ -5812,32 +6018,36 @@ export class TaskManager {
     if (postMarker && postMarker.entries.length > 0) {
       throw this.unverifiedCleanupError(postMarker.entries.map(entry => entry.taskId));
     }
-    const conversions = await readLineEndingConversionsMarker(project);
-    if (conversions) {
-      if (conversions.taskId !== task.record.taskId) {
-        throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Unrestored line endings belong to a different task');
+    const releaseSnapshot = this.lockTaskSnapshot(task.record.taskId, false)!;
+    try {
+      this.assertTaskWritable(task);
+      const conversions = await readLineEndingConversionsMarker(project);
+      if (conversions) {
+        if (conversions.taskId !== task.record.taskId) {
+          throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Unrestored line endings belong to a different task');
+        }
+        await this.restoreLineEndings(task);
       }
-      await this.restoreLineEndings(task);
-    }
-    const manifest = await archiveTaskCheckpoint({
-      stateDirectory: this.config.stateDirectory,
-      taskId: task.record.taskId,
-      lineageId: project.lineageId ?? meta.currentLineageId ?? randomUUID(),
-      mode: task.record.mode ?? 'write',
-      project,
-      limits: this.config,
-      artifacts: task.record.artifacts,
-      verifyBaselineMap: true,
-      requireFreshArchive: true,
-    });
-    const verified = await loadVerifiedTaskArchive(this.config.stateDirectory, task.record.taskId, {
-      expectedManifestSha256: manifest.manifestSha256,
-      verifyAllBlobs: true,
-    });
-    project.archivedAt = manifest.archivedAt;
-    project.archiveSha256 = manifest.manifestSha256;
-    this.persist(task.record.taskId);
-    return verified;
+      const manifest = await archiveTaskCheckpoint({
+        stateDirectory: this.config.stateDirectory,
+        taskId: task.record.taskId,
+        lineageId: project.lineageId ?? meta.currentLineageId ?? randomUUID(),
+        mode: task.record.mode ?? 'write',
+        project,
+        limits: this.config,
+        artifacts: task.record.artifacts,
+        verifyBaselineMap: true,
+        requireFreshArchive: true,
+      });
+      const verified = await loadVerifiedTaskArchive(this.config.stateDirectory, task.record.taskId, {
+        expectedManifestSha256: manifest.manifestSha256,
+        verifyAllBlobs: true,
+      });
+      project.archivedAt = manifest.archivedAt;
+      project.archiveSha256 = manifest.manifestSha256;
+      this.persist(task.record.taskId);
+      return verified;
+    } finally { releaseSnapshot(); }
   }
 
   private liveWorkspacePaths(workingDirectory: string) {
@@ -5963,20 +6173,27 @@ export class TaskManager {
     }
   }
 
-  private async reconcileAndRemoveTrackedCleanupEntries(
-    project: ProjectCopy,
+  private recordVerifiedCleanup(taskId: string): void {
+    const task = this.tasks.get(taskId);
+    if (task?.record.processCleanup?.verified === false) {
+      task.record.processCleanup = { ...task.record.processCleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
+      this.persist(taskId);
+    }
+  }
+
+  private async reconcileTrackedCleanupEntries(
+    project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>,
     marker: ProcessCleanupMarker,
-  ): Promise<void> {
+  ): Promise<string[]> {
     const untrackedEntries = marker.entries.filter(entry => this.entryContainment(entry) !== 'tracked');
-    if (untrackedEntries.length > 0) {
-      throw this.unverifiedCleanupError(untrackedEntries.map(entry => entry.taskId));
+    if (untrackedEntries.length) return untrackedEntries.map(entry => entry.taskId);
+    const taskIds = [...new Set(marker.entries.map(entry => entry.taskId))];
+    const owners = new Map<string, TaskOwner | undefined>();
+    for (const taskId of taskIds) {
+      const owner = this.state.readTaskOwner(taskId);
+      if (owner && !this.canWriteOwner(owner)) return [taskId];
+      owners.set(taskId, owner);
     }
-    for (const entry of marker.entries) {
-      const owner = this.state.readTaskOwner(entry.taskId);
-      if (owner && !this.canWriteOwner(owner)) throw this.unverifiedCleanupError([entry.taskId]);
-    }
-    const reconciledLaunchIds: string[] = [];
-    const reconciledTaskIds = new Set<string>();
     const failedTaskIds: string[] = [];
     for (const entry of marker.entries) {
       const retry = await reconcileLaunchIdentity({
@@ -5985,25 +6202,23 @@ export class TaskManager {
         spawnedAt: Date.parse(entry.spawnedAt),
         processGroup: process.platform !== 'win32',
       });
-      if (retry.verified) {
-        reconciledLaunchIds.push(entry.launchId);
-        reconciledTaskIds.add(entry.taskId);
-      } else {
-        failedTaskIds.push(entry.taskId);
+      if (!retry.verified) failedTaskIds.push(entry.taskId);
+    }
+    if (failedTaskIds.length) return failedTaskIds;
+    const release = this.lockTaskSnapshots(taskIds, true);
+    if (!release) return taskIds;
+    try {
+      for (const taskId of taskIds) {
+        const expected = owners.get(taskId);
+        const current = this.state.readTaskOwner(taskId);
+        if (current ? !expected || !sameTaskOwner(expected, current) || !this.canWriteOwner(current) : expected !== undefined) return [taskId];
+        const task = this.tasks.get(taskId);
+        if (task?.record.processCleanup?.verified === false && !this.checkTaskWritable(task)) return [taskId];
       }
-    }
-    if (failedTaskIds.length > 0) {
-      throw this.unverifiedCleanupError(failedTaskIds);
-    }
-    removeProcessCleanupMarkerEntriesSync(project, reconciledLaunchIds);
-    // The record follows the confirmed marker so retention stops excluding the task.
-    for (const taskId of reconciledTaskIds) {
-      const task = this.tasks.get(taskId);
-      if (task?.record.processCleanup?.verified === false) {
-        task.record.processCleanup = { ...task.record.processCleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
-        this.persist(taskId);
-      }
-    }
+      for (const taskId of taskIds) this.recordVerifiedCleanup(taskId);
+      removeProcessCleanupMarkerEntriesSync(project, marker.entries.map(entry => entry.launchId));
+      return [];
+    } finally { release(); }
   }
 
   private async assertCopyCleanupConfirmed(
@@ -6037,21 +6252,17 @@ export class TaskManager {
       throw new BridgeError('TASK_NOT_READY', 'Wait for all operations on this copy to finish');
     }
 
-    if (options?.lockHeld) {
-      await this.reconcileAndRemoveTrackedCleanupEntries(project, marker);
-      return;
-    }
-
-    this.busyProjects.add(copyKey);
     let release: (() => void) | undefined;
+    if (!options?.lockHeld) this.busyProjects.add(copyKey);
     try {
-      release = this.state.acquire(this.projectLock(project));
-      const freshMarker = readProcessCleanupMarkerSync(project);
+      if (!options?.lockHeld) release = this.state.acquire(this.projectLock(project));
+      const freshMarker = options?.lockHeld ? marker : readProcessCleanupMarkerSync(project);
       if (!freshMarker || freshMarker.entries.length === 0) return;
-      await this.reconcileAndRemoveTrackedCleanupEntries(project, freshMarker);
+      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, freshMarker);
+      if (blockingTaskIds.length) throw this.unverifiedCleanupError(blockingTaskIds);
     } finally {
       release?.();
-      this.busyProjects.delete(copyKey);
+      if (!options?.lockHeld) this.busyProjects.delete(copyKey);
     }
   }
 
@@ -6080,9 +6291,16 @@ export class TaskManager {
         spawnedAt: Date.parse(cleanup.spawnedAt),
         processGroup: process.platform !== 'win32',
       });
-      record.processCleanup = { ...cleanup, verified: retry.verified, checkedAt: new Date().toISOString(), remaining: retry.remaining.length };
-      if (retry.verified) this.persist(record.taskId);
-      if (!retry.verified) throw this.unverifiedCleanupError([record.taskId]);
+      const verified = { ...cleanup, verified: retry.verified, checkedAt: new Date().toISOString(), remaining: retry.remaining.length };
+      if (!retry.verified) {
+        record.processCleanup = verified;
+        throw this.unverifiedCleanupError([record.taskId]);
+      }
+      if (existing) this.writeTaskRecord(existing, current => {
+        current.record.processCleanup = verified;
+        this.persist(record.taskId);
+      });
+      record.processCleanup = verified;
     }
     // Only this task's own launch, whose cleanup is now confirmed, can release the files it converted. Every write of the
     // conversion record happens under the copy's lock, so ownership is checked again while holding it.
@@ -6108,8 +6326,11 @@ export class TaskManager {
         throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
       }
       if ((await readLineEndingConversions(project))?.taskId === record.taskId) {
-        this.assertTaskWritable(task!);
-        await this.restoreLineEndings(task!);
+        const releaseSnapshot = this.lockTaskSnapshot(record.taskId, false)!;
+        try {
+          this.assertTaskWritable(task!);
+          await this.restoreLineEndings(task!);
+        } finally { releaseSnapshot(); }
       }
     } finally { release?.(); this.busyProjects.delete(copyKey); }
   }

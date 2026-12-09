@@ -70,6 +70,8 @@
   ["server-icons", 541, 761],
   ["server-shutdown", 11830, 10613],
   ["session-delivery", 34596, 113430],
+  ["shared-state-retention", 45067, 127071],
+  ["shared-state-servers", 9903, 49096],
   ["skill-layout", 73, 109],
   ["skills", 223, 290],
   ["skills-api", 11223, 45610],
