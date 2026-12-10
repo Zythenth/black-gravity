@@ -257,7 +257,7 @@ async function writeRequest(directory: string, request: unknown): Promise<string
   return file;
 }
 
-async function removeOwned(directories: Array<readonly [string, string, (BigIntStats | undefined)?]>, temp: string): Promise<void> {
+export async function removeOwned(directories: Array<readonly [string, string, (BigIntStats | undefined)?]>, temp: string): Promise<void> {
   const failures: string[] = [];
   for (const [directory, prefix, expectedStat] of directories) {
     try {
@@ -322,7 +322,7 @@ async function removeOwned(directories: Array<readonly [string, string, (BigIntS
   if (failures.length) throw new BridgeError('UNSAFE_RUNTIME_PATH', failures.join('; '));
 }
 
-async function grantPaths(selection: SandboxSelection, protectedPaths: string[], maxFiles: number): Promise<Array<{ path: string; rights: 'read' | 'modify' }>> {
+export async function grantPaths(selection: SandboxSelection, protectedPaths: string[], maxFiles: number): Promise<Array<{ path: string; rights: 'read' | 'modify' }>> {
   const protectedCanonical = await Promise.all(protectedPaths.map(async value => {
     try { return await realpath(value); } catch { return path.resolve(value); }
   }));

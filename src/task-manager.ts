@@ -53,6 +53,7 @@ import { decisionsSchema, handoffSchema } from './handoff.js';
 import { comparisonModelsSchema, compareFindings, type Comparison } from './comparison.js';
 import { normalizeSandboxPolicy, resolveSandboxSelection, sandboxPolicyDigest, type SandboxPolicySnapshot } from './sandbox-policy.js';
 import { assertNoPendingMcpCustodyForCopy, executeWindowsTest, hasPendingWindowsExecutionLeases, recoverWindowsExecutions, type WindowsExecution } from './windows-executor.js';
+import { assertProcessContainerSelection, confirmProcessContainerExit, processContainerExecutor, processContainerStartSkewMs, processContainerTimeoutGraceMs, recoverProcessContainer } from './windows-processcontainer.js';
 import { detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
 import { portableNodeStatus, type PortableNodeStatus } from './portable-node.js';
 import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
@@ -60,6 +61,15 @@ import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
 const RESTORE_LIMITS = { maxDepth: 256, maxNodes: 5_000_000 };
 const RESUME_GUIDANCE = 'Pass the taskId of the task to continue, or a sessionId obtained from black_gravity_status';
 const RESUME_REFUSED = `Resume requires a completed, non-integrated task in this project. ${RESUME_GUIDANCE}`;
+const localTestBackendInfo = {
+  'windows-lpac': { label: 'Windows', source: 'windows-executor', failure: 'WINDOWS_EXECUTION_UNVERIFIED' },
+  'windows-processcontainer': { label: 'Windows ProcessContainer', source: 'windows-executor', failure: 'TEST_EXECUTION_UNVERIFIED' },
+  'linux-bwrap': { label: 'Linux', source: 'linux-executor', failure: 'LINUX_EXECUTION_UNVERIFIED' },
+} as const satisfies Record<LocalTestBackend, { label: string; source: TestEvidence['source']; failure: string }>;
+
+function isLocalTestBackend(value: unknown): value is LocalTestBackend {
+  return typeof value === 'string' && Object.hasOwn(localTestBackendInfo, value);
+}
 
 export interface MaintenanceIssue { operation: 'copy-cleanup'; code: string; since: string; failures: number }
 
@@ -108,7 +118,8 @@ function maintenanceErrorCode(error: unknown): string {
   return typeof candidate === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(candidate) ? candidate : 'UNEXPECTED_ERROR';
 }
 
-interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; options: RunOptions; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError };
+interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError };
+  options: RunOptions & { processContainerSpawnedAt?: string };
   pendingOpenCodeEffort?: Effort;
   unpublished?: true;
 }
@@ -1212,7 +1223,7 @@ export class TaskManager {
         }
         if (this.tasks.get(item.record.taskId) !== task) continue;
         if (recover && !terminal.has(item.record.status) && this.canWriteOwner(item) && item.ownerId !== this.inboxOwnerId) {
-          if (item.record.pid && processAlive(item.record.pid)) {
+          if (!this.isPendingProcessContainerCleanup(task) && item.record.pid && processAlive(item.record.pid)) {
             item.record.error = { code: 'ORPHAN_PROCESS_RUNNING', message: 'The previous bridge stopped but its recorded process is still alive; no automatic replay or PID-based termination' };
           } else {
             interrupted.add(item.record.taskId);
@@ -2507,6 +2518,7 @@ export class TaskManager {
     if (!task.sessionId || task.mode === 'read-only') throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with a CLI conversation');
     const executor = this.effectiveTestExecutor();
     const internal = this.tasks.get(taskId);
+    if (executor === 'windows-processcontainer' && internal?.project) await this.recoverLpacBeforeProcessContainer(internal.project);
     if (executor === 'windows-lpac' && this.isPrePrepWindowsLocalFailure(internal)) {
       const resolved = this.resolveWindowsPrePrepRetryChain(internal);
       if (!resolved) {
@@ -2521,7 +2533,7 @@ export class TaskManager {
       const preview = await this.preview(taskId);
       if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Preview the current patch before starting tests');
     }
-    if (executor === 'windows-lpac' || executor === 'linux-bwrap') {
+    if (isLocalTestBackend(executor)) {
       if (executor === 'linux-bwrap') {
         const detection = this.linuxBwrapStatus ?? (process.platform === 'win32'
           ? { available: false, code: 'LINUX_BWRAP_MISSING', reason: 'unsupported-platform' }
@@ -2666,6 +2678,10 @@ export class TaskManager {
     }
     const nativeTest: LocalNativeTestRequest = { ...command, expectedSha256,
       maxAttempts: retries + 1, backend, sandbox: selection, policySha256: policy.sha256 };
+    if (backend === 'windows-processcontainer') {
+      const { current, project } = this.localTestSource(sourceTaskId);
+      await processContainerExecutor.preflight(command, this.processContainerSettings(project, selection, current.record.agentPolicy !== undefined));
+    }
     const releaseRegistry = this.state.acquire('registry');
     try {
       this.refresh();
@@ -2695,7 +2711,7 @@ export class TaskManager {
       const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: project.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
         execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
         agyProject,
-        mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: backend === 'windows-lpac' ? 'Run the requested tests in the Windows sandbox.' : 'Run the requested tests in the Linux sandbox.',
+        mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: `Run the requested tests in the ${localTestBackendInfo[backend].label} sandbox.`,
         acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: current.record.tests,
         usageIsResume: isAgyExecutor,
         usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : undefined,
@@ -2825,7 +2841,7 @@ export class TaskManager {
           if (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') return false;
           throw error;
         }
-        if (this.hasUnverifiedCleanup(task) || this.hasOpenCodeDamage(task.project)) return false;
+        if (this.hasUnverifiedCleanup(task, true) || this.hasOpenCodeDamage(task.project)) return false;
         if (expectedSha256) {
           const { preview } = await this.previewTaskUnderLock(task);
           if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Copy changed while tests were queued');
@@ -3098,10 +3114,41 @@ export class TaskManager {
     return { discardedTaskIds };
   }
 
+  private async recoverPendingProcessContainers(): Promise<void> {
+    if (this.degraded) return;
+    this.refresh();
+    const checked = new Set<string>();
+    for (const task of this.tasks.values()) {
+      const project = task.project;
+      if (!project || task.record.discardedAt || !terminal.has(task.record.status) || !this.isProcessContainerTest(task)) continue;
+      const key = this.projectKey(project);
+      if (checked.has(key)) continue;
+      checked.add(key);
+      try {
+        if (!readProcessCleanupMarkerSync(project)?.entries.some(entry => entry.provider === 'windows-processcontainer')) continue;
+        await this.withProject(project, async () => {
+          const marker = readProcessCleanupMarkerSync(project);
+          if (!marker) return;
+          const otherTaskIds = new Set(marker.entries.filter(entry => entry.provider !== 'windows-processcontainer').map(entry => entry.taskId));
+          const entries = marker.entries.filter(entry => entry.provider === 'windows-processcontainer' && !otherTaskIds.has(entry.taskId));
+          if (entries.length) await this.reconcileTrackedCleanupEntries(project, { ...marker, entries });
+        }, { cleanupGuard: false });
+      } catch (error) {
+        if (error instanceof StateLockContention || error instanceof StateLockUnverified ||
+            (error instanceof BridgeError && (error.code === 'TASK_NOT_READY' || error.code === 'PROCESS_CLEANUP_UNVERIFIED'))) continue;
+        throw error;
+      }
+    }
+  }
+
   // The warning carries only the code, since error messages may contain private paths.
   async maintain(now = Date.now()): Promise<string | undefined> {
     try {
-      await this.cleanup(now);
+      try {
+        await this.recoverPendingProcessContainers();
+      } finally {
+        await this.cleanup(now);
+      }
       this.maintenanceIssue = undefined;
       return undefined;
     } catch (error) {
@@ -3224,7 +3271,17 @@ export class TaskManager {
     return Boolean(record.processCleanup && !record.processCleanup.verified && this.recordContainment(record) !== 'tracked');
   }
 
-  private hasUnverifiedCleanup(task: InternalTask): boolean {
+  private isProcessContainerTest(task: InternalTask | undefined): boolean {
+    const request = task?.options.nativeTest;
+    return Boolean(request && 'backend' in request && request.backend === 'windows-processcontainer');
+  }
+
+  private isPendingProcessContainerCleanup(task: InternalTask | undefined, record = task?.record): boolean {
+    const cleanup = record?.processCleanup;
+    return cleanup?.verified === false && cleanup.spawnedAt === task?.options.processContainerSpawnedAt;
+  }
+
+  private hasUnverifiedCleanup(task: InternalTask, retainingSnapshots = false): boolean {
     if (!task.project || task.record.discardedAt) return false;
     let marker: ProcessCleanupMarker | undefined;
     try {
@@ -3233,8 +3290,11 @@ export class TaskManager {
       return true;
     }
     if (marker?.entries.some(entry => this.entryContainment(entry) !== 'tracked')) return true;
+    if (retainingSnapshots && marker?.entries.some(entry => entry.provider === 'windows-processcontainer')) return true;
     for (const candidate of this.tasks.values()) {
-      if (!candidate.record.discardedAt && candidate.project && this.sameCanonicalCopy(candidate.project, task.project) && this.recordBlocksCleanup(candidate.record)) {
+      if (!candidate.record.discardedAt && candidate.project && this.sameCanonicalCopy(candidate.project, task.project) &&
+          (this.recordBlocksCleanup(candidate.record) ||
+            (retainingSnapshots && this.isPendingProcessContainerCleanup(candidate)))) {
         return true;
       }
     }
@@ -3651,7 +3711,10 @@ export class TaskManager {
       }
       if (task.nativeAbort) task.nativeAbort.abort();
       if (task.executionAbort) task.executionAbort.abort('cancelled');
-      if (task.child) this.terminate(task.child);
+      const nativeTest = task.options.nativeTest;
+      if (task.child && !(nativeTest && 'backend' in nativeTest && nativeTest.backend === 'windows-processcontainer' && task.nativeAbort)) {
+        this.terminate(task.child);
+      }
     }
     return this.status(taskId);
   }
@@ -3791,7 +3854,7 @@ export class TaskManager {
 
   private async execute(task: InternalTask): Promise<void> {
     const record = task.record;
-    if (task.options.nativeTest && 'backend' in task.options.nativeTest && (task.options.nativeTest.backend === 'windows-lpac' || task.options.nativeTest.backend === 'linux-bwrap')) {
+    if (task.options.nativeTest && 'backend' in task.options.nativeTest && isLocalTestBackend(task.options.nativeTest.backend)) {
       const backend = task.options.nativeTest.backend;
       record.usageProvenance = 'local-executor';
       try {
@@ -3836,7 +3899,8 @@ export class TaskManager {
           }
         }
       } catch (error) {
-        await this.finalizeFromError(task, error, backend === 'windows-lpac' ? 'WINDOWS_EXECUTION_UNVERIFIED' : 'LINUX_EXECUTION_UNVERIFIED');
+        if (backend === 'windows-processcontainer' && error instanceof BridgeError && error.code === 'TASK_TIMEOUT') task.termination ??= 'timeout';
+        await this.finalizeFromError(task, error, localTestBackendInfo[backend].failure);
       } finally {
         this.clearTaskHandles(task);
         this.releaseTaskExecutionSlot(task);
@@ -4501,7 +4565,7 @@ export class TaskManager {
 
   private localTestRequest(task: InternalTask): LocalNativeTestRequest {
     const request = task.options.nativeTest;
-    if (!request || !('backend' in request) || (request.backend !== 'windows-lpac' && request.backend !== 'linux-bwrap')) {
+    if (!request || !('backend' in request) || !isLocalTestBackend(request.backend)) {
       throw new BridgeError('WINDOWS_EXECUTION_UNVERIFIED', 'Missing frozen local test request');
     }
     return request;
@@ -4510,8 +4574,10 @@ export class TaskManager {
   private async beginLocalNativeTest(task: InternalTask, request: LocalNativeTestRequest): Promise<void> {
     if (request.backend === 'windows-lpac') {
       await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: Boolean(task.options.parentCheckpointTaskId), ifPending: true });
+    } else if (request.backend === 'windows-processcontainer' && task.project) {
+      await this.recoverLpacBeforeProcessContainer(task.project);
     }
-    const label = request.backend === 'windows-lpac' ? 'Windows' : 'Linux';
+    const { label } = localTestBackendInfo[request.backend];
     const release = this.state.acquire('sandbox-policy');
     try {
       const current = this.state.loadSandboxPolicy();
@@ -4536,14 +4602,33 @@ export class TaskManager {
     return Math.max(1, Math.ceil(remaining / 1000));
   }
 
-  private async executeLocalCommand(task: InternalTask, request: LocalNativeTestRequest, timeoutSeconds: number): Promise<WindowsExecution | LinuxExecution> {
+  private async recoverLpacBeforeProcessContainer(project: ProjectCopy): Promise<void> {
+    if (process.platform !== 'win32') return;
+    for (const state of this.copyExecutionStates(project.copyDirectory, project.executionStateDirectory)) {
+      await recoverWindowsExecutions(state, { requireIdle: true, ifPending: true });
+    }
+    await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
+  }
+
+  private localTestProtectedPaths(sourceDirectory: string): string[] {
+    return [sourceDirectory, this.config.stateDirectory,
+      ...(this.config.windowsNodeCacheDirectory ? [this.config.windowsNodeCacheDirectory] : []), ...this.forbiddenDirectories()];
+  }
+
+  private processContainerSettings(project: ProjectCopy, sandbox: LocalNativeTestRequest['sandbox'], hasAgentPolicy: boolean) {
+    return {
+      copyDirectory: project.copyDirectory, stateDirectory: this.config.stateDirectory,
+      protectedPaths: [...this.localTestProtectedPaths(project.sourceDirectory), project.gitDirectory,
+        ...(project.executionStateDirectory ? [project.executionStateDirectory] : [])],
+      maxFiles: this.config.maxCopyFiles, sandbox,
+      managedMcpConfig: hasAgentPolicy || project.executionPolicy !== undefined,
+    };
+  }
+
+  private async executeLocalCommand(task: InternalTask, request: LocalNativeTestRequest, timeoutSeconds: number, deadline: number):
+    Promise<WindowsExecution | LinuxExecution | Awaited<ReturnType<typeof processContainerExecutor.execute>>> {
     if (!task.project) throw new BridgeError('TASK_NOT_READY', 'Local tests require an isolated project copy');
-    const protectedPaths = [
-      task.record.workingDirectory,
-      this.config.stateDirectory,
-      ...(this.config.windowsNodeCacheDirectory ? [this.config.windowsNodeCacheDirectory] : []),
-      ...this.forbiddenDirectories(),
-    ];
+    const protectedPaths = this.localTestProtectedPaths(task.record.workingDirectory);
     const onProcess = (child: ChildProcessWithoutNullStreams) => {
       task.child = child;
       task.record.pid = child.pid;
@@ -4581,14 +4666,63 @@ export class TaskManager {
     task.nativeAbort = controller;
     if (task.termination) controller.abort();
     try {
-      return await executeLinuxTest({ executable: request.executable, args: request.args }, task.project.copyDirectory, {
-        timeoutSeconds, maxFiles: this.config.maxCopyFiles,
-        mode: task.record.mode, stateDirectory: this.config.stateDirectory,
-        protectedPaths,
-        sandbox: request.sandbox, signal: controller.signal,
-        detection: this.linuxBwrapStatus,
-        onProcess,
-      });
+      if (request.backend === 'windows-processcontainer') {
+        const project = task.project;
+        await this.recoverLpacBeforeProcessContainer(project);
+        const settings = this.processContainerSettings(project, request.sandbox, task.options.agentPolicy !== undefined);
+        const launch: ProcessCleanupMarkerEntry = {
+          launchId: randomUUID(), taskId: task.record.taskId, provider: request.backend,
+          spawnedAt: new Date().toISOString(), containment: 'tracked',
+        };
+        return await processContainerExecutor.execute(request, {
+          ...settings, deadline, signal: controller.signal,
+          onLaunch: storage => {
+            launch.processContainerStorage = storage;
+            launch.spawnedAt = new Date().toISOString();
+            upsertProcessCleanupMarkerEntrySync(project, launch);
+            task.options.processContainerSpawnedAt = launch.spawnedAt;
+            task.record.processCleanup = { verified: false, spawnedAt: launch.spawnedAt, checkedAt: launch.spawnedAt, remaining: 0, containment: 'tracked' };
+            this.persist(task.record.taskId);
+          },
+          onProcess: async (child, controllerClosed) => {
+            launch.pid = child.pid;
+            upsertProcessCleanupMarkerEntrySync(project, launch);
+            onProcess(child);
+            const identities = await processContainerExecutor.listIdentities(controllerClosed).catch(() => []);
+            const identity = !controllerClosed.aborted && child.exitCode === null && child.signalCode === null &&
+              identities.find(entry => entry.pid === launch.pid && entry.parentPid === process.pid &&
+                Number(entry.start) >= Date.parse(launch.spawnedAt) - processContainerStartSkewMs);
+            if (identity) {
+              launch.start = identity.start;
+              task.record.processCleanup!.start = identity.start;
+              upsertProcessCleanupMarkerEntrySync(project, launch);
+              this.persist(task.record.taskId);
+            }
+          },
+          confirmExit: () => confirmProcessContainerExit({
+            pid: launch.pid, start: launch.start, spawnedAt: Date.parse(launch.spawnedAt), processGroup: false,
+          }, AbortSignal.timeout(10_000)),
+          onExitConfirmed: () => {
+            launch.processContainerStorage!.exitConfirmed = true;
+            upsertProcessCleanupMarkerEntrySync(project, launch);
+          },
+          onCleanup: () => {
+            this.recordVerifiedCleanup(task.record.taskId);
+            removeProcessCleanupMarkerEntrySync(project, launch.launchId);
+          },
+        });
+      }
+      if (request.backend === 'linux-bwrap') {
+        return await executeLinuxTest({ executable: request.executable, args: request.args }, task.project.copyDirectory, {
+          timeoutSeconds, maxFiles: this.config.maxCopyFiles,
+          mode: task.record.mode, stateDirectory: this.config.stateDirectory,
+          protectedPaths,
+          sandbox: request.sandbox, signal: controller.signal,
+          detection: this.linuxBwrapStatus,
+          onProcess,
+        });
+      }
+      throw new BridgeError('TEST_EXECUTION_UNVERIFIED', 'Unknown local test backend');
     } finally {
       if (task.nativeAbort === controller) task.nativeAbort = undefined;
       task.child = undefined;
@@ -4717,14 +4851,13 @@ export class TaskManager {
 
   private async executeLocalNativeTest(task: InternalTask): Promise<void> {
     const request = this.localTestRequest(task);
-    const label = request.backend === 'windows-lpac' ? 'Windows' : 'Linux';
-    const source = request.backend === 'windows-lpac' ? 'windows-executor' as const : 'linux-executor' as const;
+    const { label, source } = localTestBackendInfo[request.backend];
     await this.beginLocalNativeTest(task, request);
     if (task.termination) { await this.finalizeTask(task, task.termination); return; }
     if (!task.project) throw new BridgeError('TASK_NOT_READY', `${label} tests require an isolated project copy`);
     task.releaseProject ??= this.acquireTaskCopy(task, this.projectLock(task.project));
     if (task.project.workspaceStateDirectory) {
-      await this.moveLegacyWorkspace(task.record.workingDirectory, task, request.backend === 'windows-lpac');
+      await this.moveLegacyWorkspace(task.record.workingDirectory, task, request.backend !== 'linux-bwrap');
       const parentTask = task.options.parentTaskId ? this.tasks.get(task.options.parentTaskId) : undefined;
       const metaFile = path.join(path.dirname(task.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta = readWorkspaceMetadata(metaFile);
@@ -4831,6 +4964,9 @@ export class TaskManager {
         });
       }
       if (task.options.agentPolicy && task.project.executionPolicy?.executionId !== task.record.taskId) {
+        if (request.backend === 'windows-processcontainer') {
+          assertProcessContainerSelection({ sandbox: request.sandbox, managedMcpConfig: true });
+        }
         await verifyManagedCopy(task.project);
         const stageRequest = {
           policy: task.options.agentPolicy,
@@ -4865,8 +5001,8 @@ export class TaskManager {
       task.termination ??= 'timeout';
       if (task.nativeAbort) task.nativeAbort.abort();
       if (task.executionAbort) task.executionAbort.abort('timeout');
-      if (task.child) this.terminate(task.child);
-    }, task.options.timeoutSeconds! * 1000);
+      if (task.child && request.backend !== 'windows-processcontainer') this.terminate(task.child);
+    }, task.options.timeoutSeconds! * 1000 + (request.backend === 'windows-processcontainer' ? processContainerTimeoutGraceMs : 0));
     task.timer.unref();
     try {
       for (let attempt = 1; attempt <= request.maxAttempts; attempt++) {
@@ -4879,7 +5015,8 @@ export class TaskManager {
         if (attempt === 1 && beforePreview.sha256 !== request.expectedSha256) {
           throw new BridgeError('REVIEW_CHANGED', `Copy changed before the ${label} test command started`);
         }
-        const result = await this.executeLocalCommand(task, request, remaining);
+        const result = await this.executeLocalCommand(task, request, remaining, deadline);
+        const executionError = 'error' in result ? result.error : undefined;
         const afterTree = await fingerprintProjectCopy(task.project, this.config);
         const afterPreview = await previewProjectCopy(task.project, this.config);
         task.record.exitCode = result.exitCode;
@@ -4887,16 +5024,18 @@ export class TaskManager {
           task.record.tests = [...(task.record.tests || []).slice(-19), {
             command: JSON.stringify({ executable: request.executable, args: request.args }), exitCode: result.exitCode,
             output: redactDiagnostic(result.output), sha256: afterPreview.sha256, beforeSha256: beforePreview.sha256, recordedAt: new Date().toISOString(), source,
-            treeSha256: afterTree, beforeTreeSha256: beforeTree, executionError: result.error && redactDiagnostic(result.error), truncated: result.truncated,
+            treeSha256: afterTree, beforeTreeSha256: beforeTree, executionError: executionError && redactDiagnostic(executionError), truncated: result.truncated,
             attempt, testTaskId: task.record.taskId, sandbox: request.backend, sandboxSelection: request.sandbox,
             sandboxPolicySha256: request.policySha256,
-            ...('processesReaped' in result ? {} : { portableNode: result.portableNode }),
+            ...('processContainer' in result ? { processContainer: result.processContainer }
+              : 'processesReaped' in result ? {} : { portableNode: result.portableNode }),
           }];
         }
         this.events.append(task.record.taskId, 'test.results', { attempt, exitCode: result.exitCode, sha256: afterPreview.sha256, sandbox: request.backend });
         if (task.termination) break;
-        const receiptVerified = 'processesReaped' in result ? result.processesReaped === true : result.profileDeleted === true;
-        if (result.exitCode === null || result.error || !receiptVerified) {
+        const receiptVerified = 'processContainer' in result ||
+          ('processesReaped' in result ? result.processesReaped === true : result.profileDeleted === true);
+        if (result.exitCode === null || executionError || !receiptVerified) {
           throw new BridgeError('TEST_EXECUTION_UNVERIFIED', `The ${label} executor did not return a clean, verified execution receipt`);
         }
         if (beforeTree !== afterTree) throw new BridgeError('TEST_CHANGED_PATCH', `Project files changed during the observed ${label} test command`);
@@ -5872,6 +6011,10 @@ export class TaskManager {
     const failedRecordIds: string[] = [];
     const verifiedRecords: InternalTask[] = [];
     for (const candidate of stillUnconfirmed) {
+      if (this.isPendingProcessContainerCleanup(candidate)) {
+        failedRecordIds.push(candidate.record.taskId);
+        continue;
+      }
       const cleanup = candidate.record.processCleanup!;
       const retry = await reconcileLaunchIdentity({
         pid: candidate.record.pid,
@@ -6176,6 +6319,7 @@ export class TaskManager {
   private recordVerifiedCleanup(taskId: string): void {
     const task = this.tasks.get(taskId);
     if (task?.record.processCleanup?.verified === false) {
+      if (this.isPendingProcessContainerCleanup(task)) delete task.options.processContainerSpawnedAt;
       task.record.processCleanup = { ...task.record.processCleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
       this.persist(taskId);
     }
@@ -6196,13 +6340,17 @@ export class TaskManager {
     }
     const failedTaskIds: string[] = [];
     for (const entry of marker.entries) {
-      const retry = await reconcileLaunchIdentity({
+      const launch = {
         pid: entry.pid,
         start: entry.start,
         spawnedAt: Date.parse(entry.spawnedAt),
         processGroup: process.platform !== 'win32',
-      });
-      if (!retry.verified) failedTaskIds.push(entry.taskId);
+      };
+      const verified = entry.provider === 'windows-processcontainer'
+        ? entry.processContainerStorage !== undefined &&
+          await recoverProcessContainer(launch, this.config.stateDirectory, entry.processContainerStorage).catch(() => false)
+        : (await reconcileLaunchIdentity(launch)).verified;
+      if (!verified) failedTaskIds.push(entry.taskId);
     }
     if (failedTaskIds.length) return failedTaskIds;
     const release = this.lockTaskSnapshots(taskIds, true);
@@ -6269,6 +6417,7 @@ export class TaskManager {
   // A copy whose processes may still run cannot be reused; another observation may confirm they ended.
   private async assertProcessesReconciled(record: TaskRecord): Promise<void> {
     const existing = this.tasks.get(record.taskId);
+    const processContainerCleanup = this.isPendingProcessContainerCleanup(existing, record);
     const fencedArchived = existing ? await this.hasVerifiedFencedFailedPrepArchive(existing) : false;
     if (existing?.project) {
       this.assertNoOpenCodeDamage(existing.project);
@@ -6277,6 +6426,11 @@ export class TaskManager {
       });
     } else if (record.copyDirectory) {
       this.assertNoUnconfirmedUntrackedLaunch(record.copyDirectory);
+    }
+    if (record.processCleanup?.verified === false && processContainerCleanup) {
+      const cleanup = this.tasks.get(record.taskId)?.record.processCleanup;
+      if (cleanup?.verified !== true || cleanup.spawnedAt !== record.processCleanup.spawnedAt) throw this.unverifiedCleanupError([record.taskId]);
+      record.processCleanup = cleanup;
     }
     const cleanup = record.processCleanup;
     if (!cleanup) return;

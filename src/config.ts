@@ -25,7 +25,8 @@ import {
 } from './hardening-policy.js';
 
 export type { SecretExceptionsPolicy } from './hardening-policy.js';
-export type TestExecutor = 'agy' | 'windows-lpac' | 'linux-bwrap';
+export const TEST_EXECUTORS = ['agy', 'windows-lpac', 'windows-processcontainer', 'linux-bwrap'] as const;
+export type TestExecutor = (typeof TEST_EXECUTORS)[number];
 export type ApprovalMode = 'auto' | 'ask';
 export type ConfigurationIssueReason =
   | 'invalid-json'
@@ -147,8 +148,9 @@ function approvalMode(value: string | undefined): ApprovalMode {
 
 function testExecutor(value: string | undefined): TestExecutor {
   if (value === undefined) return process.platform === 'win32' ? 'windows-lpac' : 'agy';
-  if (value === 'agy' || value === 'windows-lpac' || value === 'linux-bwrap') return value;
-  throw new Error('BRIDGE_TEST_EXECUTOR must be agy, windows-lpac, or linux-bwrap');
+  const selected = TEST_EXECUTORS.find(executor => executor === value);
+  if (selected) return selected;
+  throw new Error('BRIDGE_TEST_EXECUTOR must be agy, windows-lpac, windows-processcontainer, or linux-bwrap');
 }
 
 function windowsNodeRuntime(value: string | undefined): WindowsNodeRuntime {

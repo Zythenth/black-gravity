@@ -469,7 +469,7 @@ export function createMcpServer(adapter: CliAdapter, tasks: TaskManager, options
 
   if (toolEnabled(tasks.toolProfile, 'black_gravity_test')) server.registerTool('black_gravity_test', {
     outputSchema: outputSchemas.black_gravity_test,
-    description: 'Start an asynchronous exact-command test. Windows defaults to the bridge-owned LPAC executor; an explicit legacy agy backend keeps its existing native sandbox flow. Within a human-authorized global ceiling, the MCP caller chooses the narrower test selection; delegated Gemini cannot authorize or change it. Captures actual output, exit status and file fingerprints. Optionally permits up to three repair retries. Use the returned taskId for events, result, review and integration.',
+    description: 'Start an asynchronous exact-command test. Windows defaults to the bridge-owned LPAC executor and supports explicit ProcessContainer selection on x64 Windows with PSEC. The explicit legacy agy backend keeps its native sandbox flow. Within a human-authorized global ceiling, the MCP caller chooses the narrower test selection; delegated Gemini cannot authorize or change it. Captures actual output, exit status and file fingerprints. Optionally permits up to three repair retries. Use the returned taskId for events, result, review and integration.',
     inputSchema: { taskId: z.string().uuid(), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/), command: testCommandSchema,
       retries: z.number().int().min(0).max(3).optional(), timeoutSeconds: z.number().int().min(1).max(86400).optional(),
       sandbox: sandboxSelectionInputSchema.optional() },

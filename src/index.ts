@@ -37,7 +37,7 @@ async function runtimeCommand(): Promise<boolean> {
     }
     // Preparing the runtime creates the default root, so an earlier root is migrated first to keep its cache.
     await migrateDefaultStateSettling(config, process.env, async legacy => {
-      if (process.platform !== 'win32' || config.testExecutor !== 'windows-lpac') throw new Error('the Windows executor is not available in this configuration');
+      if (process.platform !== 'win32' || config.testExecutor === 'agy' || config.testExecutor === 'linux-bwrap') throw new Error('the Windows executor is not available in this configuration');
       await recoverWindowsExecutions(legacy, { requireIdle: true });
     }, { report: line => process.stderr.write(line + '\n') });
     const { identity } = await preparePortableNodeRuntime({ cacheDirectory: config.windowsNodeCacheDirectory, cacheDirectoryInvalid: config.windowsNodeCacheDirectoryInvalid });

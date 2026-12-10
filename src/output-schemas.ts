@@ -16,6 +16,8 @@ import { handoffSchema } from './handoff.js';
 import { openCodeCredentialCheckSchema } from './opencode-write-credentials.js';
 import { comparisonSchema, comparisonFindingSchema } from './comparison.js';
 import { sandboxPolicySchema, sandboxSelectionSchema } from './sandbox-policy.js';
+import { TEST_EXECUTORS } from './config.js';
+import { processContainerReceiptSchema } from './windows-processcontainer.js';
 import { WAIT_MODES, WAIT_MODE_REASONS } from './wait-profiles.js';
 import {
   CAPABILITY_OBSERVATIONS,
@@ -64,9 +66,10 @@ export const testEvidenceSchema = z.object({
   command: z.string(), exitCode: z.number().int().min(0).max(0xffffffff), output: z.string(), sha256: hash, beforeSha256: hash.optional(), recordedAt: timestamp,
   source: z.enum(['client-reported', 'agy-tool', 'windows-executor', 'linux-executor']), treeSha256: hash.optional(), beforeTreeSha256: hash.optional(),
   executionError: z.string().optional(), truncated: z.boolean().optional(), attempt: count.optional(),
-  testTaskId: id.optional(), sandbox: z.enum(['agy-native-requested', 'windows-lpac', 'linux-bwrap']).optional(),
+  testTaskId: id.optional(), sandbox: z.enum(['agy-native-requested', 'windows-lpac', 'windows-processcontainer', 'linux-bwrap']).optional(),
   sandboxSelection: sandboxSelectionSchema.optional(), sandboxPolicySha256: hash.optional(),
   portableNode: portableNodeIdentity.optional(),
+  processContainer: processContainerReceiptSchema.optional(),
 }).strict();
 const verification = z.object({
   sha256: hash, checkedAt: timestamp, status: verificationStatus,
@@ -238,7 +241,7 @@ export const successOutputSchemas = {
     windowsRuntime: z.object({ requestedMode: z.enum(['system', 'portable']), supported: z.boolean(), ready: z.boolean(), buildId: z.string(),
       nodeVersion: z.string(), libuvVersion: z.string(), sha256: hash.nullable(), error: z.object({ code: z.string(), message: z.string() }).strict().optional() }).strict().optional(),
     testExecutor: z.object({
-      selected: z.enum(['agy', 'windows-lpac', 'linux-bwrap']),
+      selected: z.enum(TEST_EXECUTORS),
       explicit: z.boolean(),
       linuxBwrap: z.object({
         available: z.boolean(),

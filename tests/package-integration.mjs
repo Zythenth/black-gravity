@@ -27,6 +27,7 @@ const expectedFiles = [
   ...['approval-modes', 'copy-and-execution', 'groups', 'models', 'private-memory', 'provided-skills', 'review-and-integration', 'roles', 'session-control', 'specialist-tools', 'token-usage', 'waiting', 'windows-sandbox', 'workflows'].map(name => `plugin/skills/black-gravity/references/${name}.md`),
   'LICENSE', 'README.md', 'README.pt-BR.md', 'CHANGELOG.md', 'PRIVACY.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md',
   'plugin/anti-ai-craft/manifest.json', ...craft.files.map(file => 'plugin/anti-ai-craft/' + file.path),
+  'plugin/mxc/wxc-exec.exe', 'plugin/mxc/LICENSE.md',
 ].sort();
 
 async function waitForExit(pid, timeoutMs = 10000) {

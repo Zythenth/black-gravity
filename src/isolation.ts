@@ -5,6 +5,7 @@ import { constants, createReadStream, lstatSync, readFileSync, renameSync, rmSyn
 import { link, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 import { stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { checkIntegratedText, decodeUtf16, renderLines, replaceInsideRoot, type LfConversion } from './line-endings.js';
@@ -185,6 +186,22 @@ export async function clearLineEndingConversions(project: { gitDirectory: string
 
 export const PROCESS_CLEANUP_MARKER_NAME = 'PROCESS_CLEANUP_UNVERIFIED';
 
+const ownedProcessContainerDirectorySchema = z.object({
+  directory: z.string().min(1).max(32767),
+  dev: z.string().regex(/^-?\d{1,30}$/), ino: z.string().regex(/^-?\d{1,30}$/), birthtimeNs: z.string().regex(/^-?\d{1,30}$/),
+}).strict();
+const processContainerStorageSchema = z.object({
+  scratch: ownedProcessContainerDirectorySchema, log: ownedProcessContainerDirectorySchema,
+  exitConfirmed: z.literal(true).optional(),
+}).strict();
+export type ProcessContainerStorage = z.infer<typeof processContainerStorageSchema>;
+
+function parseProcessContainerStorage(value: unknown): ProcessContainerStorage {
+  const storage = processContainerStorageSchema.safeParse(value);
+  if (!storage.success) throw new BridgeError('PROCESS_CLEANUP_UNVERIFIED', 'The ProcessContainer cleanup record is unreadable');
+  return storage.data;
+}
+
 export interface ProcessCleanupMarkerEntry {
   launchId: string;
   taskId: string;
@@ -193,6 +210,7 @@ export interface ProcessCleanupMarkerEntry {
   spawnedAt: string;
   containment?: ProcessContainment;
   start?: string;
+  processContainerStorage?: ProcessContainerStorage;
 }
 
 export interface ProcessCleanupMarker {
@@ -260,6 +278,10 @@ export function readProcessCleanupMarkerSync(project: { gitDirectory: string }):
     ) {
       throw new BridgeError('PROCESS_CLEANUP_UNVERIFIED', 'The unverified process cleanup record is unreadable; discard this copy');
     }
+    let processContainerStorage: ProcessContainerStorage | undefined;
+    if (item.provider === 'windows-processcontainer') {
+      processContainerStorage = parseProcessContainerStorage(item.processContainerStorage);
+    }
     entries.push({
       launchId: item.launchId,
       taskId: item.taskId,
@@ -268,6 +290,7 @@ export function readProcessCleanupMarkerSync(project: { gitDirectory: string }):
       spawnedAt: item.spawnedAt,
       ...(item.containment !== undefined ? { containment: item.containment as ProcessContainment } : {}),
       ...(item.start !== undefined ? { start: item.start } : {}),
+      ...(processContainerStorage ? { processContainerStorage } : {}),
     });
   }
   return { version: 1, entries };
@@ -283,6 +306,7 @@ export function upsertProcessCleanupMarkerEntrySync(project: { gitDirectory: str
     spawnedAt: entry.spawnedAt,
     ...(entry.containment !== undefined ? { containment: entry.containment } : {}),
     ...(typeof entry.start === 'string' && entry.start.length >= 1 && entry.start.length <= 64 ? { start: entry.start } : {}),
+    ...(entry.provider === 'windows-processcontainer' ? { processContainerStorage: parseProcessContainerStorage(entry.processContainerStorage) } : {}),
   };
   const entries = existing ? [...existing.entries] : [];
   const index = entries.findIndex(item => item.launchId === normalized.launchId);

@@ -1,7 +1,10 @@
 import { build } from 'esbuild';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { verifyInstalledMxc } from './extract-mxc.mjs';
+import { mxc } from '../src/mxc-pin.ts';
 
+const mxcLicense = (await verifyInstalledMxc()).trim();
 const result = await build({ entryPoints: ['dist/src/index.js'], bundle: true, platform: 'node', format: 'esm',
   target: 'node24', outfile: 'plugin/server.mjs', metafile: true, legalComments: 'none' });
 const roots = new Set();
@@ -133,5 +136,6 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 \`\`\`
 `;
-await writeFile('THIRD_PARTY_NOTICES.md', '# Dependency notices\n\nThese dependencies are included in `plugin/server.mjs`. Their notices and licenses remain applicable.\n\n' + notices.join('\n') + '\n' + craftNotice + '\n' + brandFontNotice, 'utf8');
+const mxcNotice = `## Microsoft MXC SDK ${mxc.version}\n\nThe Microsoft Windows x64 executable is distributed separately in \`plugin/mxc/\`.\n\n\`\`\`text\n${mxcLicense}\n\`\`\`\n`;
+await writeFile('THIRD_PARTY_NOTICES.md', '# Dependency notices\n\nThese dependencies are included in `plugin/server.mjs`. Their notices and licenses remain applicable.\n\n' + notices.join('\n') + '\n' + craftNotice + '\n' + brandFontNotice + '\n' + mxcNotice, 'utf8');
 console.log(`Plugin compilado; avisos de ${notices.length} dependências atualizados.`);

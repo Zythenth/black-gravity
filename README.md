@@ -169,6 +169,16 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap
 
 The mounts, seccomp filter, FIFO checks, refusals and threat model of the executor are described in [Linux Bubblewrap test executor](documentation/linux-executor.md).
 
+### Windows ProcessContainer test executor
+
+LPAC remains the Windows default. Set `BRIDGE_TEST_EXECUTOR=windows-processcontainer` in the MCP server's environment to opt in on native x64 Windows with PSEC. Start the bridge with a signed system Node.js installation. The bundled Microsoft MXC 1.1.0 executable is checked before each launch; the portable Node runtime is not used by this executor.
+
+The executor resolves local Windows paths, including 8.3 short names and `subst` drives, to their physical targets. Paths through symbolic links or junctions are refused.
+
+ProcessContainer accepts `node`, `npm` and `npx` tests. It refuses copies with managed MCP configuration and requests with `childProcesses: false`; use LPAC for those cases. Network access is denied by default. An authorized network request enables outbound access while inbound access and host loopback remain denied. If Windows lacks PSEC, the test is refused before the workload starts.
+
+Each attempt gets a fresh temporary directory. Windows rewrites `TEMP` and `TMP` in the container, so the bridge restores both to that directory before any workload code runs. This requires the test to start through Node.js, as `node`, `npm` and `npx` already do. The bridge keeps the directory and blocks reuse or discard of the copy until it can confirm that the workload has ended.
+
 ### Build from source
 
 ```powershell
@@ -179,6 +189,8 @@ npm.cmd run build:plugin
 ```
 
 The PowerShell examples use `npm.cmd`. Use `npm` on other platforms. See [installation and migration](documentation/setup.md) for standalone MCP registration, local tarballs, and upgrades. The published legacy package `antigravity-mcp-bridge` uses `antigravity_*` tools. See [available versions](documentation/setup.md#available-versions) for the Black Gravity names. If you use Windows LPAC, see [portable Node setup](documentation/windows-runtime.md#portable-node-runtime).
+
+The plugin build verifies `plugin/mxc/` offline. To reproduce the vendored MXC files from the official npm tarball, run `node scripts/extract-mxc.mjs --check`, or omit `--check` to regenerate them. Pass `--tarball <file>` to use an existing download.
 
 ## First use
 

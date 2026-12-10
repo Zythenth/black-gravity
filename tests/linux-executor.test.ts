@@ -108,7 +108,7 @@ test('Config parses BRIDGE_TEST_EXECUTOR=linux-bwrap and tracks explicitness', (
   assert.equal(implicit.testExecutor, process.platform === 'win32' ? 'windows-lpac' : 'agy');
   assert.equal(implicit.testExecutorExplicit, false);
 
-  assert.throws(() => loadConfig({ BRIDGE_TEST_EXECUTOR: 'invalid-backend' }), /BRIDGE_TEST_EXECUTOR must be agy, windows-lpac, or linux-bwrap/);
+  assert.throws(() => loadConfig({ BRIDGE_TEST_EXECUTOR: 'invalid-backend' }), /BRIDGE_TEST_EXECUTOR must be agy, windows-lpac, windows-processcontainer, or linux-bwrap/);
 });
 
 test('detectBubblewrap returns unsupported-platform on non-Linux and LINUX_BWRAP_MISSING when binary is missing or PATH is relative', () => {

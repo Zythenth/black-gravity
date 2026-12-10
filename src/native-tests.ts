@@ -6,6 +6,7 @@ import { BridgeError } from './types.js';
 import { AGENT_GUARD_PATHS } from './agent-config.js';
 import type { ProjectCopy } from './isolation.js';
 import type { SandboxSelection } from './sandbox-policy.js';
+import type { TestExecutor } from './config.js';
 
 export const testCommandSchema = z.object({
   executable: z.string().min(1).max(1000),
@@ -16,7 +17,7 @@ export interface NativeTestRequest extends TestCommand {
   expectedSha256: string;
   maxAttempts: number;
 }
-export type LocalTestBackend = 'windows-lpac' | 'linux-bwrap';
+export type LocalTestBackend = Exclude<TestExecutor, 'agy'>;
 export interface LocalNativeTestRequest extends NativeTestRequest {
   backend: LocalTestBackend;
   sandbox: SandboxSelection;

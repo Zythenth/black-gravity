@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `black_gravity_test` supports opt-in `BRIDGE_TEST_EXECUTOR=windows-processcontainer` on native x64 Windows with PSEC. It runs the pinned Microsoft MXC 1.1.0 executable with a signed system Node.js installation, restores `TEMP` and `TMP` before the workload, and verifies exit, network policy and teardown against a private log. LPAC remains the default.
+
 - Fixed task retention in shared state: admission uses the task reloaded after discard and skips copies held by another operation. Integration rechecks ownership after approval, inbox dispatch requires a durable claim, and restart recovery defers interrupted transitions when a required sibling write conflicts. Stale background writes leave the current owner's state intact; explicit ownership refusals log only the compared owner identities.
 
 - `black_gravity_test` reports the failing Windows LPAC controller phase when the selected backend is unavailable, without switching executors. A launch refusal is attributed to App Control or Smart App Control only when a matching Windows enforcement event is available. Post-execution recovery failures retain a separate diagnostic.

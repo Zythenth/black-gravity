@@ -141,10 +141,11 @@ export interface TestEvidence {
   truncated?: boolean;
   attempt?: number;
   testTaskId?: string;
-  sandbox?: 'agy-native-requested' | 'windows-lpac' | 'linux-bwrap';
+  sandbox?: 'agy-native-requested' | import('./native-tests.js').LocalTestBackend;
   sandboxSelection?: SandboxSelection;
   sandboxPolicySha256?: string;
   portableNode?: PortableNodeIdentity;
+  processContainer?: import('./windows-processcontainer.js').ProcessContainerReceipt;
 }
 
 export interface ResumeContext {
