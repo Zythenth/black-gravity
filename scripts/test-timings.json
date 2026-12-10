@@ -97,6 +97,8 @@
   ["wait-profiles", 14798, 86792],
   ["windows-aliases", 161, 28469],
   ["windows-backend-availability", 5118, 26125],
+  ["windows-copy-alias", 2, 42319],
+  ["windows-copy-alias-state", 397, 2614],
   ["windows-dos", 178, 14018],
   ["windows-environment", 171, 1045],
   ["windows-executor", 171, 95384],

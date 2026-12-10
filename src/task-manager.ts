@@ -56,12 +56,13 @@ import { assertNoPendingMcpCustodyForCopy, executeWindowsTest, hasPendingWindows
 import { detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
 import { portableNodeStatus, type PortableNodeStatus } from './portable-node.js';
 import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
+import { recoverWindowsCopyAliases } from './windows-copy-alias.js';
 
 const RESTORE_LIMITS = { maxDepth: 256, maxNodes: 5_000_000 };
 const RESUME_GUIDANCE = 'Pass the taskId of the task to continue, or a sessionId obtained from black_gravity_status';
 const RESUME_REFUSED = `Resume requires a completed, non-integrated task in this project. ${RESUME_GUIDANCE}`;
 
-export interface MaintenanceIssue { operation: 'copy-cleanup'; code: string; since: string; failures: number }
+export interface MaintenanceIssue { operation: 'copy-cleanup' | 'windows-copy-alias-recovery'; code: string; since: string; failures: number }
 
 export interface ExecutorRegistration {
   provider: string;
@@ -195,6 +196,7 @@ export class TaskManager {
   private degraded = false;
   private degradedIssue?: ConfigurationIssue;
   private maintenanceIssue?: MaintenanceIssue;
+  private copyAliasMaintenanceIssue?: MaintenanceIssue;
   private get state(): StateStore {
     this.assertStateDirectoryUsable();
     return this.stateStore!;
@@ -1292,7 +1294,7 @@ export class TaskManager {
     return [...this.config.configurationIssues, ...this.state.readIntegrationRoots().issues];
   }
   get maintenanceIssues(): MaintenanceIssue[] {
-    return this.maintenanceIssue ? [{ ...this.maintenanceIssue }] : [];
+    return [this.maintenanceIssue, this.copyAliasMaintenanceIssue].flatMap(issue => issue ? [{ ...issue }] : []);
   }
   private integrationRoots(): string[] {
     if (this.degraded) return [...new Set(this.config.preauthorizedIntegrationRoots)];
@@ -3099,16 +3101,17 @@ export class TaskManager {
   }
 
   // The warning carries only the code, since error messages may contain private paths.
-  async maintain(now = Date.now()): Promise<string | undefined> {
+  async maintain(now = Date.now(), { recoverAliases = true } = {}): Promise<string | undefined> {
+    const aliasWarning = recoverAliases ? await this.maintainWindowsCopyAliases(now) : undefined;
     try {
       await this.cleanup(now);
       this.maintenanceIssue = undefined;
-      return undefined;
+      return aliasWarning;
     } catch (error) {
       const code = maintenanceErrorCode(error);
       if (this.maintenanceIssue && this.maintenanceIssue.code === code) {
         this.maintenanceIssue.failures++;
-        return undefined;
+        return aliasWarning;
       }
       this.maintenanceIssue = {
         operation: 'copy-cleanup',
@@ -3116,7 +3119,32 @@ export class TaskManager {
         since: new Date(now).toISOString(),
         failures: 1,
       };
-      return `Copy cleanup failed (${code}); the server keeps running and retries every minute. See maintenanceIssues in black_gravity_health.`;
+      const warning = `Copy cleanup failed (${code}); the server keeps running and retries every minute. See maintenanceIssues in black_gravity_health.`;
+      return aliasWarning ? `${aliasWarning}\n${warning}` : warning;
+    }
+  }
+
+  async maintainWindowsCopyAliases(now = Date.now()): Promise<string | undefined> {
+    if (this.degraded || process.platform !== 'win32') return;
+    let code: string | undefined;
+    try {
+      const receipts = await recoverWindowsCopyAliases(this.config.stateDirectory);
+      if (receipts.some(receipt => receipt.recovery === 'unobservable' ||
+          receipt.cleanup === 'pending' || receipt.cleanup === 'divergent' || receipt.cleanup === 'inconclusive')) {
+        code = 'WINDOWS_COPY_ALIAS_RECOVERY_PENDING';
+      }
+    } catch {
+      code = 'WINDOWS_COPY_ALIAS_RECOVERY_FAILED';
+    }
+    if (!code) {
+      this.copyAliasMaintenanceIssue = undefined;
+    } else if (this.copyAliasMaintenanceIssue?.code === code) {
+      this.copyAliasMaintenanceIssue.failures++;
+    } else {
+      this.copyAliasMaintenanceIssue = {
+        operation: 'windows-copy-alias-recovery', code, since: new Date(now).toISOString(), failures: 1,
+      };
+      return `Windows copy alias recovery needs attention (${code}). See maintenanceIssues in black_gravity_health.`;
     }
   }
 

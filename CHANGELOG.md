@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a Windows drive-alias lifecycle for disposable copies using `subst.exe`, with no elevation required. The bridge journals creation and a single cleanup attempt. Recovery matches the Windows boot and the token's `AuthenticationId` before checking whether the owner exited; the owner process may also resume its own deferred cleanup. Records from a proven earlier boot close without inspecting drive letters. Missing boot evidence and failed token probes appear in health and cause explicit recovery to fail with a redacted diagnostic. After a transient journal write denial, cleanup checks the exact target again before retrying the write. Cleanup removes by drive letter; a mapping replaced between verification and removal can be affected. Detected discrepancies are retained in the journal and are not retried automatically. No executor uses this lifecycle yet, and the default LPAC backend is unchanged.
+
 - Fixed task retention in shared state: admission uses the task reloaded after discard and skips copies held by another operation. Integration rechecks ownership after approval, inbox dispatch requires a durable claim, and restart recovery defers interrupted transitions when a required sibling write conflicts. Stale background writes leave the current owner's state intact; explicit ownership refusals log only the compared owner identities.
 
 - `black_gravity_test` reports the failing Windows LPAC controller phase when the selected backend is unavailable, without switching executors. A launch refusal is attributed to App Control or Smart App Control only when a matching Windows enforcement event is available. Post-execution recovery failures retain a separate diagnostic.

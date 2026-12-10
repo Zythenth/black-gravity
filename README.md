@@ -180,6 +180,8 @@ npm.cmd run build:plugin
 
 The PowerShell examples use `npm.cmd`. Use `npm` on other platforms. See [installation and migration](documentation/setup.md) for standalone MCP registration, local tarballs, and upgrades. The published legacy package `antigravity-mcp-bridge` uses `antigravity_*` tools. See [available versions](documentation/setup.md#available-versions) for the Black Gravity names. If you use Windows LPAC, see [portable Node setup](documentation/windows-runtime.md#portable-node-runtime).
 
+The bridge includes a subst-based drive-letter mechanism for disposable Windows copies. No executor uses it yet, and the default LPAC executor and its drive mappings are unchanged. For a subst-based mapping, cleanup checks the target and then removes the mapping by drive letter. These operations are not atomic: if another tool replaces or stacks a mapping on the same letter between the check and removal, the bridge can remove the other tool’s mapping. The follow-up check detects some of these changes, but not all. The bridge records a detected discrepancy as a cleanup incident and does not retry the removal automatically, even after a restart. If the letter later disappears, the record is closed and the incident remains in its history.
+
 ## First use
 
 In a new Codex conversation, try:

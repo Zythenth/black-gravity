@@ -11,6 +11,8 @@ import { runPermissionsCommand } from './permissions-command.js';
 import { migrateDefaultState, migrateDefaultStateSettling } from './state-migration.js';
 import { assertNoPendingMcpCustodyForCopy, hasPendingWindowsExecutionLeases, recoverWindowsExecutions } from './windows-executor.js';
 import { stateDirectoryProblem } from './state-store.js';
+import { recoverWindowsCopyAliases } from './windows-copy-alias.js';
+import { BridgeError } from './types.js';
 
 const command = process.argv.slice(2);
 
@@ -30,9 +32,22 @@ async function runtimeCommand(): Promise<boolean> {
       assertStateDirectoryUsable(config);
       const problem = stateDirectoryProblem(config.stateDirectory);
       if (problem) throw new Error('Windows execution recovery requires a usable state directory: ' + problem);
+      const aliases = await recoverWindowsCopyAliases(config.stateDirectory).then(
+        records => ({ records }), (error: unknown) => ({ error }),
+      );
       await recoverWindowsExecutions(config.stateDirectory, { requireIdle: true, ifPending: true });
       await assertNoPendingMcpCustodyForCopy(config.stateDirectory);
       if (await hasPendingWindowsExecutionLeases(config.stateDirectory)) throw new Error('Windows LPAC execution leases remain after recovery');
+      if ('error' in aliases) {
+        if (aliases.error instanceof BridgeError) throw new Error(`${aliases.error.code}: ${aliases.error.message}`);
+        throw aliases.error;
+      }
+      if (aliases.records.some(alias => alias.recovery === 'unobservable')) {
+        process.stderr.write('Some Windows copy alias records cannot be inspected in this boot and logon session; their definitions were left alone.\n');
+      }
+      if (aliases.records.some(alias => alias.recovery !== 'unobservable' && alias.phase !== 'closed' && alias.phase !== 'not-created')) {
+        throw new Error('Windows copy alias records remain unresolved after recovery');
+      }
       return true;
     }
     // Preparing the runtime creates the default root, so an earlier root is migrated first to keep its cache.
@@ -68,10 +83,11 @@ if (command[0] === 'wait') {
   function reportMaintenance(problem: string | undefined) {
     if (problem !== undefined) process.stderr.write(problem + '\n');
   }
-  reportMaintenance(await tasks.maintain());
+  reportMaintenance(await tasks.maintain(undefined, { recoverAliases: false }));
   const waitCommand = tasks.isStateDirectoryUsable() ? waitCommandArgv(config.stateDirectory) : undefined;
   const server = createMcpServer(adapter, tasks, { waitCommand });
   await server.connect(new StdioServerTransport());
+  void tasks.maintainWindowsCopyAliases().then(reportMaintenance);
   const cleanupTimer = setInterval(() => {
     void tasks.maintain().then(reportMaintenance);
   }, 60000);
