@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A contained OpenCode task interrupted by a Linux machine restart no longer blocks its copy with `PROCESS_CLEANUP_UNVERIFIED`. When the recorded launch carries a valid boot ID and the current boot ID is valid and different, preview, resume, discard, retention cleanup and eviction confirm its cleanup, remove its matching marker entries and record a `process.cleanup` event with `reason: "boot-id-changed"`. Same-boot results, unreadable or missing boot IDs, tasks owned by another server and pending ProcessContainer cleanup still refuse. Tracked launches, Windows and macOS are unchanged.
+
 - `black_gravity_tasks` now lists compact metadata in keyset pages capped at 256 KiB on stdio, including the newline. New test continuations summarize inherited evidence, reuse the project's included-file list and keep their own receipts. **Update all servers sharing a state directory before creating test tasks with the new bundle.** Older servers fail preview, the whole listing and strict task-record responses on summarized evidence. Resume or handoff can start before output validation fails, so a retry can duplicate the task. Integration decisions are unchanged.
 
 - `black_gravity_test` supports opt-in `BRIDGE_TEST_EXECUTOR=windows-processcontainer` on native x64 Windows with PSEC. It runs the pinned Microsoft MXC 1.1.0 executable with a signed system Node.js installation, restores `TEMP` and `TMP` before the workload, and verifies exit, network policy and teardown against a private log. LPAC remains the default.

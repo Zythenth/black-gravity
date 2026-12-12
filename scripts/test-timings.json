@@ -60,6 +60,7 @@
   ["private-opencode", 1302, 2495],
   ["private-task-owner", 311, 310],
   ["process-cleanup-marker-compat", 365, 3932],
+  ["process-cleanup-reboot", 6574, 26296],
   ["process-containment", 26485, 93870],
   ["process-tree", 237, 1197],
   ["project-memory", 1069, 1656],

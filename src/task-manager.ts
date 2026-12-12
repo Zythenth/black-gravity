@@ -26,7 +26,7 @@ import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeE
 import { OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
-import { currentTaskOwner, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
+import { currentTaskOwner, launchEndedByReboot, readBootId, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
 import { sanitizePayload } from './payload-safety.js';
 import { providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
 import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
@@ -300,13 +300,23 @@ export class TaskManager {
   private readonly linuxBwrapStatus?: BubblewrapDetection;
   private readonly agyProjectsDirectory: string;
   private readonly creatingAgyProjects = new Set<string>();
+  private readonly cleanupPlatform: NodeJS.Platform;
+  private readonly cleanupBootId: () => string | undefined;
 
   constructor(
     private readonly adapter: CliAdapter,
     private readonly config: Config,
     executor?: ExecutionAdapter,
-    runtimeOptions?: { linuxBwrapDetection?: BubblewrapDetection; executors?: ReadonlyArray<ExecutorRegistration>; agyProjectsDirectory?: string },
+    runtimeOptions?: {
+      linuxBwrapDetection?: BubblewrapDetection;
+      executors?: ReadonlyArray<ExecutorRegistration>;
+      agyProjectsDirectory?: string;
+      platform?: NodeJS.Platform;
+      bootId?: () => string | undefined;
+    },
   ) {
+    this.cleanupPlatform = runtimeOptions?.platform ?? process.platform;
+    this.cleanupBootId = runtimeOptions?.bootId ?? readBootId;
     this.agyProjectsDirectory = path.resolve(runtimeOptions?.agyProjectsDirectory ?? path.join(os.homedir(), '.gemini', 'config', 'projects'));
     this.executor = executor ?? new AgyExecutionAdapter(adapter, config);
     this.executors.set(this.executor.identity.provider, {
@@ -950,7 +960,7 @@ export class TaskManager {
     }
   }
 
-  private async hasVerifiedFencedFailedPrepArchive(task: InternalTask | undefined): Promise<boolean> {
+  private async hasVerifiedFencedFailedPrepArchive(task: InternalTask | undefined, lockHeld = false): Promise<boolean> {
     const project = task?.project;
     if (!task || !project?.workspaceStateDirectory || !project.archiveSha256 || task.record.discardedAt) {
       return false;
@@ -980,6 +990,7 @@ export class TaskManager {
         throw new BridgeError('LINE_ENDINGS_UNRESTORED', 'Files converted to LF for the CLI have not regained their original line endings; this happens once its processes are confirmed to have ended');
       }
     }
+    this.releaseCleanupAfterReboot(project, { lockHeld });
     this.assertArchivedTaskReadSafe(task);
     await this.loadArchiveForTask(task, true);
     return true;
@@ -1102,6 +1113,7 @@ export class TaskManager {
       (!project.openCodeWriteIdentity || this.hasUnrelatedActiveTaskOnRoot(task)) &&
       (!this.isCurrentOccupant(task) || this.hasUnrelatedActiveTaskOnRoot(task))
     ) {
+      this.releaseCleanupAfterReboot(project);
       this.assertArchivedTaskReadSafe(task);
       const archive = await this.loadArchiveForTask(task);
       return operation(archive);
@@ -2897,13 +2909,16 @@ export class TaskManager {
       const taskId = candidate.record.taskId;
       const current = this.tasks.get(taskId);
       if (!current || !sameTaskOwner(candidate, current) || !terminal.has(current.record.status) ||
-          this.hasPendingInbox(current.record) || !this.checkTaskWritable(current) || this.hasUnverifiedCleanup(current) ||
+          this.hasPendingInbox(current.record) || !this.checkTaskWritable(current) ||
           (current.project && this.hasOpenCodeDamage(current.project))) continue;
       if (keepCopyOf === taskId && (!current.project || current.record.discardedAt || current.record.integratedAt ||
           current.project.archiveSha256 !== candidate.project?.archiveSha256)) continue;
-      if (current.project && this.hasLocalCopyLock(this.projectLock(current.project))) continue;
+      const copyLock = current.project && this.projectLock(current.project);
+      if (copyLock && this.hasLocalCopyLock(copyLock)) continue;
+      const copyLockHeld = copyLock !== undefined && copyLock === heldCopyLock;
+      if (current.project) this.releaseCleanupAfterReboot(current.project, { lockHeld: copyLockHeld });
+      if (this.hasUnverifiedCleanup(current)) continue;
       if (taskId !== keepCopyOf && current.project && ![...this.tasks.values()].some(other => other !== current && this.sameLineage(other, current))) {
-        const copyLockHeld = this.projectLock(current.project) === heldCopyLock;
         if (await this.discardTask(taskId, true, copyLockHeld) !== true) continue;
       }
       // Discard reloads the task, and may have published this manager as its owner.
@@ -2932,6 +2947,7 @@ export class TaskManager {
           if (error instanceof BridgeError && error.code === 'WINDOWS_EXECUTION_RECOVERY_FAILED') return false;
           throw error;
         }
+        this.releaseCleanupAfterReboot(task.project, { lockHeld: true });
         if (this.hasUnverifiedCleanup(task, true) || this.hasOpenCodeDamage(task.project)) return false;
         if (expectedSha256) {
           const { preview } = await this.previewTaskUnderLock(task);
@@ -3115,7 +3131,7 @@ export class TaskManager {
   private expiredCopyLineage(lineageId: string, now: number) {
     const tasks = [...this.tasks.values()];
     const related = tasks.filter(task => task.project && !task.record.discardedAt && this.lineageKey(task) === lineageId);
-    if (!related.length || related.some(task => !this.canWriteOwner(task) || this.hasQuarantinedCopySibling(task.project!) || !terminal.has(task.record.status) || this.hasUnverifiedCleanup(task))) return;
+    if (!related.length || related.some(task => !this.canWriteOwner(task) || this.hasQuarantinedCopySibling(task.project!) || !terminal.has(task.record.status))) return;
     const latest = Math.max(...related.map(task => Date.parse(task.record.completedAt || task.record.createdAt)));
     if (now - latest < this.config.copyRetentionHours * 3600000) return;
     const project = related[0]!.project!;
@@ -3138,6 +3154,8 @@ export class TaskManager {
     for (const lineageId of lineageIds) {
       let lineage = this.expiredCopyLineage(lineageId, now);
       if (!lineage) continue;
+      this.releaseCleanupAfterReboot(lineage.project);
+      if (lineage.related.some(task => this.hasUnverifiedCleanup(task))) continue;
       if (lineage.hasOwnedActiveSibling) {
         let releaseRegistry: (() => void) | undefined;
         let busyProject: ProjectCopy | undefined;
@@ -3150,7 +3168,7 @@ export class TaskManager {
               lineage = this.expiredCopyLineage(lineageId, now);
               if (!lineage?.hasOwnedActiveSibling || this.isProjectBusy(lineage.project)) continue;
               const { project, related } = lineage;
-              if (related.some(task => !this.sameCanonicalCopy(task.project!, project)) ||
+              if (related.some(task => !this.sameCanonicalCopy(task.project!, project) || this.hasUnverifiedCleanup(task)) ||
                   [...this.tasks.values()].some(task => !terminal.has(task.record.status) &&
                     task.options.nativeTest && 'backend' in task.options.nativeTest &&
                     task.options.nativeTest.backend === 'windows-lpac' &&
@@ -3343,7 +3361,7 @@ export class TaskManager {
       } finally {
         try { releaseSnapshots?.(); } finally { releaseSource(); }
       }
-    }, { allowMissingCopyIf: () => this.hasVerifiedFencedFailedPrepArchive(task) });
+    }, { allowMissingCopyIf: () => this.hasVerifiedFencedFailedPrepArchive(task, true) });
   }
 
   private declaredContainment(provider: string | undefined): ProcessContainment {
@@ -6064,10 +6082,75 @@ export class TaskManager {
     }
   }
 
+  private rebootCleanupProof(task: InternalTask): { start: string; currentBootId: string } | undefined {
+    const { execution, processCleanup } = task.record;
+    if (execution?.provider !== 'opencode' || processCleanup?.containment !== 'contained' ||
+        processCleanup.verified !== false || this.isPendingProcessContainerCleanup(task)) return;
+    const { start } = processCleanup;
+    if (start === undefined) return;
+    const currentBootId = this.cleanupBootId();
+    if (currentBootId && launchEndedByReboot(start, { platform: this.cleanupPlatform, bootId: () => currentBootId })) {
+      return { start, currentBootId };
+    }
+  }
+
+  private matchesRebootCleanupEntry(entry: ProcessCleanupMarkerEntry, taskId: string, start: string): boolean {
+    return entry.provider === 'opencode' && entry.containment === 'contained' &&
+      entry.processContainerStorage === undefined && entry.taskId === taskId && entry.start === start;
+  }
+
+  private releaseCleanupAfterReboot(
+    project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>,
+    options?: { lockHeld?: boolean; excludeTaskId?: string },
+  ): void {
+    if (this.cleanupPlatform !== 'linux') return;
+    const rebooted = [...this.tasks.values()].flatMap(task => {
+      if (task.record.taskId === options?.excludeTaskId || task.record.discardedAt || !terminal.has(task.record.status) ||
+          !task.project || !this.sameCanonicalCopy(task.project, project)) return [];
+      const proof = this.rebootCleanupProof(task);
+      return proof ? [{ task, ...proof }] : [];
+    });
+    if (!rebooted.length || this.hasQuarantinedCopySibling(project)) return;
+
+    const copyLock = this.projectLock(project);
+    let releaseCopy: (() => void) | undefined;
+    try {
+      if (!options?.lockHeld) {
+        if (this.isProjectBusy(project) || this.hasLocalCopyLock(copyLock)) return;
+        releaseCopy = this.state.acquire(copyLock);
+      }
+      let marker: ProcessCleanupMarker | undefined;
+      try {
+        assertNoLinkAncestrySync(project.gitDirectory, this.config.stateDirectory);
+        marker = readProcessCleanupMarkerSync(project);
+      } catch {
+        return; // Leave unreadable markers to the caller's cleanup guard.
+      }
+      const entries = marker?.entries ?? [];
+      for (const { task, start, currentBootId } of rebooted) {
+        const { taskId } = task.record;
+        const releaseSnapshot = this.lockTaskSnapshots([taskId], true);
+        if (!releaseSnapshot) continue;
+        try {
+          if (!this.checkTaskWritable(task)) continue;
+          const matching = new Set(entries.filter(entry => this.matchesRebootCleanupEntry(entry, taskId, start)));
+          const otherLaunchIds = new Set(entries.filter(entry => !matching.has(entry)).map(entry => entry.launchId));
+          const launchIds = [...matching].map(entry => entry.launchId).filter(id => !otherLaunchIds.has(id));
+          // If snapshot publication fails, the unverified record is still eligible on retry.
+          if (launchIds.length) removeProcessCleanupMarkerEntriesSync(project, launchIds);
+          this.recordVerifiedCleanup(taskId, { recordedBootId: start.split(':', 1)[0]!, currentBootId });
+        } finally { releaseSnapshot(); }
+      }
+    } catch (error) {
+      if (!(error instanceof StateLockContention || error instanceof StateLockUnverified)) throw error;
+    } finally { releaseCopy?.(); }
+  }
+
   private async confirmRootCleanupForRelease(
     project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>,
     options?: { excludeTaskId?: string },
   ): Promise<{ confirmed: true } | { confirmed: false; blockingTaskIds: string[] }> {
+    this.releaseCleanupAfterReboot(project, { lockHeld: true, excludeTaskId: options?.excludeTaskId });
     let marker: ProcessCleanupMarker | undefined;
     try {
       marker = readProcessCleanupMarkerSync(project);
@@ -6407,12 +6490,24 @@ export class TaskManager {
     }
   }
 
-  private recordVerifiedCleanup(taskId: string): void {
+  private recordVerifiedCleanup(taskId: string, reboot?: { recordedBootId: string; currentBootId: string }): void {
     const task = this.tasks.get(taskId);
-    if (task?.record.processCleanup?.verified === false) {
+    const cleanup = task?.record.processCleanup;
+    if (task && cleanup?.verified === false) {
       if (this.isPendingProcessContainerCleanup(task)) delete task.options.processContainerSpawnedAt;
-      task.record.processCleanup = { ...task.record.processCleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
-      this.persist(taskId);
+      task.record.processCleanup = { ...cleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
+      if (!reboot) {
+        this.persist(taskId);
+        return;
+      }
+      const { events, cursor } = this.events.snapshot(taskId);
+      try {
+        this.events.append(taskId, 'process.cleanup', { verified: true, reason: 'boot-id-changed', ...reboot });
+      } catch (error) {
+        task.record.processCleanup = cleanup;
+        this.events.restore(taskId, events, cursor);
+        throw error;
+      }
     }
   }
 
@@ -6470,6 +6565,7 @@ export class TaskManager {
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
     }
+    this.releaseCleanupAfterReboot(project, options);
     this.assertNoUnconfirmedUntrackedLaunch(project.copyDirectory);
     const marker = readProcessCleanupMarkerSync(project);
     if (!marker || marker.entries.length === 0) return;

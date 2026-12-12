@@ -29830,6 +29830,15 @@ function readBootId() {
     return void 0;
   }
 }
+function launchEndedByReboot(start, options) {
+  if ((options?.platform ?? process.platform) !== "linux" || start === void 0)
+    return false;
+  const recordedBootId = LINUX_START_RE.exec(start)?.[1];
+  if (!recordedBootId)
+    return false;
+  const currentBootId = options?.bootId?.();
+  return currentBootId !== void 0 && BOOT_ID_RE.test(currentBootId) && currentBootId !== recordedBootId;
+}
 function readProcessStart(pid, platform = process.platform) {
   if (platform !== "linux")
     return void 0;
@@ -67139,9 +67148,13 @@ var TaskManager = class {
   linuxBwrapStatus;
   agyProjectsDirectory;
   creatingAgyProjects = /* @__PURE__ */ new Set();
+  cleanupPlatform;
+  cleanupBootId;
   constructor(adapter, config2, executor, runtimeOptions) {
     this.adapter = adapter;
     this.config = config2;
+    this.cleanupPlatform = runtimeOptions?.platform ?? process.platform;
+    this.cleanupBootId = runtimeOptions?.bootId ?? readBootId;
     this.agyProjectsDirectory = path35.resolve(runtimeOptions?.agyProjectsDirectory ?? path35.join(os13.homedir(), ".gemini", "config", "projects"));
     this.executor = executor ?? new AgyExecutionAdapter(adapter, config2);
     this.executors.set(this.executor.identity.provider, {
@@ -67767,7 +67780,7 @@ var TaskManager = class {
       return void 0;
     }
   }
-  async hasVerifiedFencedFailedPrepArchive(task2) {
+  async hasVerifiedFencedFailedPrepArchive(task2, lockHeld = false) {
     const project = task2?.project;
     if (!task2 || !project?.workspaceStateDirectory || !project.archiveSha256 || task2.record.discardedAt) {
       return false;
@@ -67786,6 +67799,7 @@ var TaskManager = class {
         throw new BridgeError("LINE_ENDINGS_UNRESTORED", "Files converted to LF for the CLI have not regained their original line endings; this happens once its processes are confirmed to have ended");
       }
     }
+    this.releaseCleanupAfterReboot(project, { lockHeld });
     this.assertArchivedTaskReadSafe(task2);
     await this.loadArchiveForTask(task2, true);
     return true;
@@ -67887,6 +67901,7 @@ var TaskManager = class {
     const project = task2.project;
     this.assertNoOpenCodeDamage(project);
     if (project.workspaceStateDirectory && project.archiveSha256 && (!project.openCodeWriteIdentity || this.hasUnrelatedActiveTaskOnRoot(task2)) && (!this.isCurrentOccupant(task2) || this.hasUnrelatedActiveTaskOnRoot(task2))) {
+      this.releaseCleanupAfterReboot(project);
       this.assertArchivedTaskReadSafe(task2);
       const archive = await this.loadArchiveForTask(task2);
       return operation(archive);
@@ -69846,14 +69861,19 @@ var TaskManager = class {
     for (const candidate of candidates) {
       const taskId = candidate.record.taskId;
       const current = this.tasks.get(taskId);
-      if (!current || !sameTaskOwner(candidate, current) || !terminal3.has(current.record.status) || this.hasPendingInbox(current.record) || !this.checkTaskWritable(current) || this.hasUnverifiedCleanup(current) || current.project && this.hasOpenCodeDamage(current.project))
+      if (!current || !sameTaskOwner(candidate, current) || !terminal3.has(current.record.status) || this.hasPendingInbox(current.record) || !this.checkTaskWritable(current) || current.project && this.hasOpenCodeDamage(current.project))
         continue;
       if (keepCopyOf === taskId && (!current.project || current.record.discardedAt || current.record.integratedAt || current.project.archiveSha256 !== candidate.project?.archiveSha256))
         continue;
-      if (current.project && this.hasLocalCopyLock(this.projectLock(current.project)))
+      const copyLock = current.project && this.projectLock(current.project);
+      if (copyLock && this.hasLocalCopyLock(copyLock))
+        continue;
+      const copyLockHeld = copyLock !== void 0 && copyLock === heldCopyLock;
+      if (current.project)
+        this.releaseCleanupAfterReboot(current.project, { lockHeld: copyLockHeld });
+      if (this.hasUnverifiedCleanup(current))
         continue;
       if (taskId !== keepCopyOf && current.project && ![...this.tasks.values()].some((other) => other !== current && this.sameLineage(other, current))) {
-        const copyLockHeld = this.projectLock(current.project) === heldCopyLock;
         if (await this.discardTask(taskId, true, copyLockHeld) !== true)
           continue;
       }
@@ -69887,6 +69907,7 @@ var TaskManager = class {
             return false;
           throw error62;
         }
+        this.releaseCleanupAfterReboot(task2.project, { lockHeld: true });
         if (this.hasUnverifiedCleanup(task2, true) || this.hasOpenCodeDamage(task2.project))
           return false;
         if (expectedSha256) {
@@ -70091,7 +70112,7 @@ var TaskManager = class {
   expiredCopyLineage(lineageId, now) {
     const tasks = [...this.tasks.values()];
     const related = tasks.filter((task2) => task2.project && !task2.record.discardedAt && this.lineageKey(task2) === lineageId);
-    if (!related.length || related.some((task2) => !this.canWriteOwner(task2) || this.hasQuarantinedCopySibling(task2.project) || !terminal3.has(task2.record.status) || this.hasUnverifiedCleanup(task2)))
+    if (!related.length || related.some((task2) => !this.canWriteOwner(task2) || this.hasQuarantinedCopySibling(task2.project) || !terminal3.has(task2.record.status)))
       return;
     const latest = Math.max(...related.map((task2) => Date.parse(task2.record.completedAt || task2.record.createdAt)));
     if (now - latest < this.config.copyRetentionHours * 36e5)
@@ -70117,6 +70138,9 @@ var TaskManager = class {
       let lineage = this.expiredCopyLineage(lineageId, now);
       if (!lineage)
         continue;
+      this.releaseCleanupAfterReboot(lineage.project);
+      if (lineage.related.some((task2) => this.hasUnverifiedCleanup(task2)))
+        continue;
       if (lineage.hasOwnedActiveSibling) {
         let releaseRegistry;
         let busyProject;
@@ -70129,7 +70153,7 @@ var TaskManager = class {
               if (!lineage?.hasOwnedActiveSibling || this.isProjectBusy(lineage.project))
                 continue;
               const { project: project2, related: related3 } = lineage;
-              if (related3.some((task2) => !this.sameCanonicalCopy(task2.project, project2)) || [...this.tasks.values()].some((task2) => !terminal3.has(task2.record.status) && task2.options.nativeTest && "backend" in task2.options.nativeTest && task2.options.nativeTest.backend === "windows-lpac" && copyIdentity(task2.record.workingDirectory) === copyIdentity(project2.sourceDirectory)))
+              if (related3.some((task2) => !this.sameCanonicalCopy(task2.project, project2) || this.hasUnverifiedCleanup(task2)) || [...this.tasks.values()].some((task2) => !terminal3.has(task2.record.status) && task2.options.nativeTest && "backend" in task2.options.nativeTest && task2.options.nativeTest.backend === "windows-lpac" && copyIdentity(task2.record.workingDirectory) === copyIdentity(project2.sourceDirectory)))
                 continue;
               busyProject = project2;
               this.busyProjects.add(this.projectKey(project2));
@@ -70347,7 +70371,7 @@ var TaskManager = class {
           releaseSource();
         }
       }
-    }, { allowMissingCopyIf: () => this.hasVerifiedFencedFailedPrepArchive(task2) });
+    }, { allowMissingCopyIf: () => this.hasVerifiedFencedFailedPrepArchive(task2, true) });
   }
   declaredContainment(provider2) {
     return declaredProcessContainment(provider2 ? this.executors.get(provider2)?.adapter : void 0);
@@ -73099,7 +73123,75 @@ var TaskManager = class {
       throw this.unverifiedCleanupError(blockingTaskIds);
     }
   }
+  rebootCleanupProof(task2) {
+    const { execution, processCleanup } = task2.record;
+    if (execution?.provider !== "opencode" || processCleanup?.containment !== "contained" || processCleanup.verified !== false || this.isPendingProcessContainerCleanup(task2))
+      return;
+    const { start } = processCleanup;
+    if (start === void 0)
+      return;
+    const currentBootId = this.cleanupBootId();
+    if (currentBootId && launchEndedByReboot(start, { platform: this.cleanupPlatform, bootId: () => currentBootId })) {
+      return { start, currentBootId };
+    }
+  }
+  matchesRebootCleanupEntry(entry2, taskId, start) {
+    return entry2.provider === "opencode" && entry2.containment === "contained" && entry2.processContainerStorage === void 0 && entry2.taskId === taskId && entry2.start === start;
+  }
+  releaseCleanupAfterReboot(project, options) {
+    if (this.cleanupPlatform !== "linux")
+      return;
+    const rebooted = [...this.tasks.values()].flatMap((task2) => {
+      if (task2.record.taskId === options?.excludeTaskId || task2.record.discardedAt || !terminal3.has(task2.record.status) || !task2.project || !this.sameCanonicalCopy(task2.project, project))
+        return [];
+      const proof = this.rebootCleanupProof(task2);
+      return proof ? [{ task: task2, ...proof }] : [];
+    });
+    if (!rebooted.length || this.hasQuarantinedCopySibling(project))
+      return;
+    const copyLock = this.projectLock(project);
+    let releaseCopy;
+    try {
+      if (!options?.lockHeld) {
+        if (this.isProjectBusy(project) || this.hasLocalCopyLock(copyLock))
+          return;
+        releaseCopy = this.state.acquire(copyLock);
+      }
+      let marker;
+      try {
+        assertNoLinkAncestrySync(project.gitDirectory, this.config.stateDirectory);
+        marker = readProcessCleanupMarkerSync(project);
+      } catch {
+        return;
+      }
+      const entries2 = marker?.entries ?? [];
+      for (const { task: task2, start, currentBootId } of rebooted) {
+        const { taskId } = task2.record;
+        const releaseSnapshot = this.lockTaskSnapshots([taskId], true);
+        if (!releaseSnapshot)
+          continue;
+        try {
+          if (!this.checkTaskWritable(task2))
+            continue;
+          const matching = new Set(entries2.filter((entry2) => this.matchesRebootCleanupEntry(entry2, taskId, start)));
+          const otherLaunchIds = new Set(entries2.filter((entry2) => !matching.has(entry2)).map((entry2) => entry2.launchId));
+          const launchIds = [...matching].map((entry2) => entry2.launchId).filter((id2) => !otherLaunchIds.has(id2));
+          if (launchIds.length)
+            removeProcessCleanupMarkerEntriesSync(project, launchIds);
+          this.recordVerifiedCleanup(taskId, { recordedBootId: start.split(":", 1)[0], currentBootId });
+        } finally {
+          releaseSnapshot();
+        }
+      }
+    } catch (error62) {
+      if (!(error62 instanceof StateLockContention || error62 instanceof StateLockUnverified))
+        throw error62;
+    } finally {
+      releaseCopy?.();
+    }
+  }
   async confirmRootCleanupForRelease(project, options) {
+    this.releaseCleanupAfterReboot(project, { lockHeld: true, excludeTaskId: options?.excludeTaskId });
     let marker;
     try {
       marker = readProcessCleanupMarkerSync(project);
@@ -73356,13 +73448,25 @@ var TaskManager = class {
       throw new BridgeError("LINE_ENDINGS_UNRESTORED", "A previous run left files converted to LF; confirm its processes ended before starting another");
     }
   }
-  recordVerifiedCleanup(taskId) {
+  recordVerifiedCleanup(taskId, reboot) {
     const task2 = this.tasks.get(taskId);
-    if (task2?.record.processCleanup?.verified === false) {
+    const cleanup = task2?.record.processCleanup;
+    if (task2 && cleanup?.verified === false) {
       if (this.isPendingProcessContainerCleanup(task2))
         delete task2.options.processContainerSpawnedAt;
-      task2.record.processCleanup = { ...task2.record.processCleanup, verified: true, checkedAt: (/* @__PURE__ */ new Date()).toISOString(), remaining: 0 };
-      this.persist(taskId);
+      task2.record.processCleanup = { ...cleanup, verified: true, checkedAt: (/* @__PURE__ */ new Date()).toISOString(), remaining: 0 };
+      if (!reboot) {
+        this.persist(taskId);
+        return;
+      }
+      const { events, cursor } = this.events.snapshot(taskId);
+      try {
+        this.events.append(taskId, "process.cleanup", { verified: true, reason: "boot-id-changed", ...reboot });
+      } catch (error62) {
+        task2.record.processCleanup = cleanup;
+        this.events.restore(taskId, events, cursor);
+        throw error62;
+      }
     }
   }
   async reconcileTrackedCleanupEntries(project, marker) {
@@ -73419,6 +73523,7 @@ var TaskManager = class {
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");
     }
+    this.releaseCleanupAfterReboot(project, options);
     this.assertNoUnconfirmedUntrackedLaunch(project.copyDirectory);
     const marker = readProcessCleanupMarkerSync(project);
     if (!marker || marker.entries.length === 0)

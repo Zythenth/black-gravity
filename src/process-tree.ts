@@ -197,6 +197,17 @@ export function readBootId(): string | undefined {
   }
 }
 
+export function launchEndedByReboot(
+  start: string | undefined,
+  options?: { platform?: NodeJS.Platform; bootId?: () => string | undefined },
+): boolean {
+  if ((options?.platform ?? process.platform) !== 'linux' || start === undefined) return false;
+  const recordedBootId = LINUX_START_RE.exec(start)?.[1];
+  if (!recordedBootId) return false;
+  const currentBootId = options?.bootId?.();
+  return currentBootId !== undefined && BOOT_ID_RE.test(currentBootId) && currentBootId !== recordedBootId;
+}
+
 export function readProcessStart(pid: number, platform: NodeJS.Platform = process.platform): string | undefined {
   if (platform !== 'linux') return undefined;
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
