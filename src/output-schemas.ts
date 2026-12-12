@@ -62,8 +62,9 @@ const antiAiCraftStatusSchema = z.object({
   migration: z.string().optional(),
   error: z.object({ code: z.string(), message: z.string() }).strict().optional(),
 }).strict();
-export const testEvidenceSchema = z.object({
+const testEvidenceObject = z.object({
   command: z.string(), exitCode: z.number().int().min(0).max(0xffffffff), output: z.string(), sha256: hash, beforeSha256: hash.optional(), recordedAt: timestamp,
+  outputSha256: hash.optional(), outputOmitted: z.literal(true).optional(), inheritedFrom: id.optional(),
   source: z.enum(['client-reported', 'agy-tool', 'windows-executor', 'linux-executor']), treeSha256: hash.optional(), beforeTreeSha256: hash.optional(),
   executionError: z.string().optional(), truncated: z.boolean().optional(), attempt: count.optional(),
   testTaskId: id.optional(), sandbox: z.enum(['agy-native-requested', 'windows-lpac', 'windows-processcontainer', 'linux-bwrap']).optional(),
@@ -71,6 +72,12 @@ export const testEvidenceSchema = z.object({
   portableNode: portableNodeIdentity.optional(),
   processContainer: processContainerReceiptSchema.optional(),
 }).strict();
+const omittedOutputConstraint = { allOf: [{ if: { required: ['outputOmitted'] },
+  then: { properties: { output: { const: '' } }, required: ['outputSha256'] } }] };
+export const testEvidenceSchema = testEvidenceObject
+  .refine(value => !value.outputOmitted || (value.output === '' && value.outputSha256 !== undefined),
+    'Omitted test output requires an empty output and outputSha256')
+  .meta(omittedOutputConstraint);
 const verification = z.object({
   sha256: hash, checkedAt: timestamp, status: verificationStatus,
   checks: z.array(z.object({ criterionId: z.string(), status: verificationStatus, observation: z.string() }).strict()),
@@ -122,6 +129,17 @@ export const taskRecordSchema = z.object({
   craft: z.object({ revision: z.string(), manifestSha256: hash, permanent: z.array(z.string()), catalog: z.array(z.string()) }).strict().optional(),
   craftLoad: craftLoadSchema.optional(),
 }).strict();
+const compactListedTaskSchema = taskRecordSchema.pick({
+  taskId: true, workingDirectory: true, status: true, createdAt: true, sessionId: true, model: true, effort: true, mode: true, role: true,
+  startedAt: true, completedAt: true, exitCode: true, error: true, tokenUsage: true, integratedAt: true, discardedAt: true, continuationTaskId: true,
+  craftLoad: true, providedSkillSummaries: true, structuredResultSha256: true, artifactCount: true, group: true, memory: true, agentPolicy: true,
+  agentPolicyReceipt: true, deniedReads: true, toolErrors: true, openCodeCredentialCheck: true,
+}).extend({ deliveryMode: z.literal('messages') });
+const listedTaskSchema = taskRecordSchema.omit({ prompt: true, includedFiles: true, tests: true }).extend({
+  deliveryMode: z.literal('events').optional(), includedFileCount: count, testCount: count,
+  lastTest: testEvidenceObject.pick({ command: true, exitCode: true, sha256: true, recordedAt: true, source: true, testTaskId: true, sandbox: true }).nullable(),
+});
+const taskListingStubSchema = taskRecordSchema.pick({ taskId: true, status: true, createdAt: true }).extend({ listingTruncated: z.literal(true) });
 const waitCommandSchema = z.object({ argv: z.array(z.string().min(1)).min(5).max(37), sh: z.string().min(1), recommendedMode: z.enum(WAIT_MODES), reason: z.enum(WAIT_MODE_REASONS) }).strict();
 const task = z.object({ task: taskRecordSchema }).strict();
 const startedTask = z.object({ task: taskRecordSchema, waitCommand: waitCommandSchema.optional() }).strict();
@@ -297,7 +315,7 @@ export const successOutputSchemas = {
   }).strict(),
   black_gravity_preview: z.object({
     ...previewShape, patch: z.string().optional(), patchLength: count,
-    tests: z.array(testEvidenceSchema.extend({ stale: z.boolean() })),
+    tests: z.array(testEvidenceSchema.safeExtend({ stale: z.boolean() }).meta(omittedOutputConstraint)),
     verification: verification.extend({ stale: z.boolean() }).nullable(),
   }).strict(),
   black_gravity_read_patch: z.object({ taskId: id, sha256: hash, path: z.string().nullable(), ...chunkShape }).strict(),
@@ -315,8 +333,9 @@ export const successOutputSchemas = {
   black_gravity_cleanup: z.object({ discardedTaskIds: z.array(id) }).strict(),
   black_gravity_status: task,
   black_gravity_tasks: z.object({
-    tasks: z.array(taskRecordSchema),
-    quarantinedTasks: z.array(quarantinedTaskSchema).optional(),
+    tasks: z.array(z.union([listedTaskSchema, compactListedTaskSchema, taskListingStubSchema])).max(50),
+    quarantinedTasks: z.array(quarantinedTaskSchema),
+    page: z.object({ limit: z.number().int().min(1).max(50), nextCursor: z.string().nullable(), totalTasks: count, quarantinedTotal: count }).strict(),
   }).strict(),
   black_gravity_events: z.object({
     events: z.array(z.object({ taskId: id, sequence: z.number().int().positive(), timestamp, type: z.string(), data: z.unknown(), raw: z.unknown().optional() }).strict()),

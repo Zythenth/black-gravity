@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `black_gravity_tasks` now lists compact metadata in keyset pages capped at 256 KiB on stdio, including the newline. New test continuations summarize inherited evidence, reuse the project's included-file list and keep their own receipts. **Update all servers sharing a state directory before creating test tasks with the new bundle.** Older servers fail preview, the whole listing and strict task-record responses on summarized evidence. Resume or handoff can start before output validation fails, so a retry can duplicate the task. Integration decisions are unchanged.
+
 - `black_gravity_test` supports opt-in `BRIDGE_TEST_EXECUTOR=windows-processcontainer` on native x64 Windows with PSEC. It runs the pinned Microsoft MXC 1.1.0 executable with a signed system Node.js installation, restores `TEMP` and `TMP` before the workload, and verifies exit, network policy and teardown against a private log. LPAC remains the default.
 
 - Fixed task retention in shared state: admission uses the task reloaded after discard and skips copies held by another operation. Integration rechecks ownership after approval, inbox dispatch requires a durable claim, and restart recovery defers interrupted transitions when a required sibling write conflicts. Stale background writes leave the current owner's state intact; explicit ownership refusals log only the compared owner identities.

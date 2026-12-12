@@ -7,7 +7,7 @@ import { clientTask, compactTask, deliveryModeSchema } from './messages.js';
 import { providedSkillsSchema } from './skills.js';
 import { CliAdapter } from './cli-adapter.js';
 import { AGY_ADAPTER_VERSION } from './agy-execution-adapter.js';
-import { TaskManager } from './task-manager.js';
+import { MAX_TASK_LIST_CURSOR_LENGTH, TaskManager } from './task-manager.js';
 import { BridgeError, type RunOptions } from './types.js';
 import { criteriaSchema, reviewSchema } from './verification.js';
 import { testCommandSchema } from './native-tests.js';
@@ -33,6 +33,9 @@ function response(value: unknown) {
   const structuredContent = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : { value };
   return { structuredContent, content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
 }
+
+const TASK_LIST_MAX_LINE_BYTES = 256 * 1024;
+const TASK_LIST_REQUEST_ID_BYTES = 1024;
 
 function failure(error: unknown) {
   const code = error instanceof BridgeError ? error.code : 'AGY_PROCESS_FAILED';
@@ -535,12 +538,19 @@ export function createMcpServer(adapter: CliAdapter, tasks: TaskManager, options
 
   if (toolEnabled(tasks.toolProfile, 'black_gravity_tasks')) server.registerTool('black_gravity_tasks', {
     outputSchema: outputSchemas.black_gravity_tasks,
-    description: 'Recover task IDs and metadata from local bridge state, including tasks from earlier server processes and quarantined snapshots.',
-    inputSchema: {},
-  }, safe(() => ({
-    tasks: tasks.list().map(task => { const delivered = clientTask(task); if ('prompt' in delivered) { const { prompt: _prompt, ...metadata } = delivered; return metadata; } return delivered; }),
-    quarantinedTasks: tasks.lastQuarantinedTasks(),
-  })));
+    description: 'Recover retained task IDs and compact listing metadata, newest first. Defaults to 20 tasks; follow page.nextCursor until null.',
+    inputSchema: { limit: z.number().int().min(1).max(50).default(20),
+      // The listing checks the length before decoding so overlong cursors get the same tool error as malformed ones.
+      cursor: z.string().optional().meta({ maxLength: MAX_TASK_LIST_CURSOR_LENGTH }) },
+  }, async ({ limit, cursor }, { requestId }) => safe(() => {
+    if (Buffer.byteLength(JSON.stringify(requestId), 'utf8') > TASK_LIST_REQUEST_ID_BYTES) {
+      throw new BridgeError('REQUEST_ID_TOO_LONG', 'Use a JSON-RPC request id whose JSON serialization is at most 1024 UTF-8 bytes.');
+    }
+    // Count both page representations and the terminating newline that stdio writes.
+    return tasks.listPage(limit, cursor, page => Buffer.byteLength(JSON.stringify({
+      result: response(page), jsonrpc: '2.0', id: requestId,
+    }) + '\n', 'utf8'), TASK_LIST_MAX_LINE_BYTES);
+  })());
 
   if (toolEnabled(tasks.toolProfile, 'black_gravity_events')) server.registerTool('black_gravity_events', {
     outputSchema: outputSchemas.black_gravity_events,
@@ -566,11 +576,11 @@ export function createMcpServer(adapter: CliAdapter, tasks: TaskManager, options
   }, async ({ taskId, includeResult }) => safe(() => {
     const result = tasks.result(taskId);
     if (includeResult !== false && result.task.deliveryMode !== 'messages') return { ...result, task: clientTask(result.task) };
-    const { prompt, result: output, includedFiles, report, handoff, roleDefinition, messages, messageCursor, inbox, dispatching, sourceMessage, peerRequests, peerRequestsTruncated, outputSchema, artifactPaths, structuredResult, artifacts, ...metadata } = result.task;
+    const { prompt, result: output, includedFiles: _includedFiles, report, handoff, roleDefinition, messages, messageCursor, inbox, dispatching, sourceMessage, peerRequests, peerRequestsTruncated, outputSchema, artifactPaths, structuredResult, artifacts, ...metadata } = result.task;
     void messages; void messageCursor; void inbox; void dispatching; void sourceMessage; void peerRequests; void peerRequestsTruncated;
     void outputSchema; void artifactPaths; void structuredResult; void artifacts;
     return { ...result, task: result.task.deliveryMode === 'messages' ? compactTask(result.task) : metadata, resultAvailable: output !== undefined, reportAvailable: report !== undefined,
-      handoffAvailable: handoff !== undefined, roleDefinitionAvailable: roleDefinition !== undefined, includedFileCount: includedFiles?.length ?? 0,
+      handoffAvailable: handoff !== undefined, roleDefinitionAvailable: roleDefinition !== undefined, includedFileCount: tasks.includedFileCount(taskId),
       structuredResultAvailable: result.task.structuredResult !== undefined, artifactCount: result.task.artifacts?.length };
   })());
 

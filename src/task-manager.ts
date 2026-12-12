@@ -13,12 +13,13 @@ import { createReadStream, existsSync, lstatSync, renameSync, rmSync, writeFileS
 import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { z } from 'zod';
 import { AgyProjectStore, planAgyProjectLaunch, verifyAgyProjectCreation, verifyAgyProjectPostLaunch, type AgyProjectBinding } from './agy-projects.js';
 import { discardExecutionPolicy, EXECUTION_POLICY_PATHS, readExecutionPolicyReceipt, readReceiptEditsSync, removeMcpConfigWitness, removeStagedExecutionPolicyHelpers, type ReceiptEdit } from './execution-policy.js';
 import { agentPolicySelectionSchema, resolveAgentPolicy, type ResolvedAgentPolicy } from './agent-policy.js';
 import { integrationPreauthorized, type IntegrationApproval } from './integration-policy.js';
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { appendMessage, deliveryModeSchema, extractAgentMessages, readMessages, resultReference, type DeliveryMode } from './messages.js';
+import { appendMessage, deliveryModeSchema, extractAgentMessages, listedTask, readMessages, resultReference, type DeliveryMode } from './messages.js';
 import { CliAdapter, handoffContext, taskPrompt, type Model } from './cli-adapter.js';
 import { AgyExecutionAdapter, MAX_DENIED_READS, type AgyExecutionHooks, type AgyExecutionResult } from './agy-execution-adapter.js';
 import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeExecutionResult } from './opencode-execution-adapter.js';
@@ -69,6 +70,51 @@ const localTestBackendInfo = {
 
 function isLocalTestBackend(value: unknown): value is LocalTestBackend {
   return typeof value === 'string' && Object.hasOwn(localTestBackendInfo, value);
+}
+
+function inheritedTestSummaries(tests: TestEvidence[] | undefined, taskId: string): TestEvidence[] | undefined {
+  return tests?.slice(-20).map<TestEvidence>(({
+    command, exitCode, sha256, beforeSha256, treeSha256, beforeTreeSha256, executionError, truncated, attempt,
+    source, recordedAt, testTaskId, sandbox, sandboxSelection, sandboxPolicySha256, portableNode,
+    output, outputOmitted, outputSha256, inheritedFrom,
+  }) => ({
+    command, exitCode, sha256, beforeSha256, treeSha256, beforeTreeSha256, executionError, truncated, attempt,
+    source, recordedAt, testTaskId, sandbox, sandboxSelection, sandboxPolicySha256, portableNode,
+    output: '', outputOmitted: true,
+    outputSha256: outputOmitted ? outputSha256 : createHash('sha256').update(output).digest('hex'),
+    inheritedFrom: outputOmitted ? inheritedFrom ?? taskId : taskId,
+  }));
+}
+
+export const MAX_TASK_LIST_CURSOR_LENGTH = 512;
+const taskListCursorSchema = z.strictObject({ v: z.literal(1), createdAt: z.string().datetime({ precision: 3 }), taskId: z.string().uuid() });
+type TaskListKey = Omit<z.infer<typeof taskListCursorSchema>, 'v'>;
+type TaskListStub = Pick<TaskRecord, 'taskId' | 'status' | 'createdAt'> & { listingTruncated: true };
+interface TaskListPage {
+  tasks: Array<ReturnType<typeof listedTask> | TaskListStub>;
+  quarantinedTasks: Array<{ taskId: string; reason: QuarantineReason }>;
+  page: { limit: number; nextCursor: string | null; totalTasks: number; quarantinedTotal: number };
+}
+
+function compareTaskListKeys(a: TaskListKey, b: TaskListKey): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt > b.createdAt ? -1 : 1;
+  return a.taskId === b.taskId ? 0 : a.taskId > b.taskId ? -1 : 1;
+}
+
+function encodeTaskListCursor({ createdAt, taskId }: TaskListKey): string {
+  return Buffer.from(JSON.stringify({ v: 1, createdAt, taskId })).toString('base64url');
+}
+
+function decodeTaskListCursor(cursor: string): TaskListKey {
+  if (cursor.length <= MAX_TASK_LIST_CURSOR_LENGTH && /^[A-Za-z0-9_-]+$/.test(cursor)) {
+    const decoded = Buffer.from(cursor, 'base64url');
+    let value: unknown;
+    try { value = JSON.parse(decoded.toString('utf8')); }
+    catch { /* Invalid cursor JSON is reported with the same public error as invalid keys. */ }
+    const key = taskListCursorSchema.safeParse(value);
+    if (key.success && encodeTaskListCursor(key.data) === cursor) return key.data;
+  }
+  throw new BridgeError('INVALID_CURSOR', 'Use page.nextCursor from black_gravity_tasks or omit cursor to start a new listing.');
 }
 
 export interface MaintenanceIssue { operation: 'copy-cleanup'; code: string; since: string; failures: number }
@@ -1922,6 +1968,7 @@ export class TaskManager {
         usageBaseline: isAgyExecutor && previous && options.sessionId ? this.latestObservedUsage(previous.record.sessionId, workingDirectory) : undefined,
         workingDirectory, agyProject, status: 'queued', createdAt: new Date().toISOString(),
         outputSchema: recordOutputSchema, artifactPaths: recordArtifactPaths, agentPolicy: options.agentPolicy };
+      if (options.nativeTest && previous) record.tests = inheritedTestSummaries(previous.record.tests, previous.record.taskId);
       const initialProject = previous?.project
         ? this.cloneProject(previous.project, { archivedAt: undefined, archiveSha256: undefined })
         : undefined;
@@ -1960,6 +2007,48 @@ export class TaskManager {
     this.assertStateDirectoryUsable();
     this.refresh();
     return [...this.tasks.values()].map(task => ({ ...task.record, tokenUsage: taskTokenUsage(task.record) }));
+  }
+
+  listPage(limit: number, cursor: string | undefined, responseBytes: (page: TaskListPage) => number, maxBytes: number): TaskListPage {
+    const after = cursor === undefined ? undefined : decodeTaskListCursor(cursor);
+    this.refresh();
+    const candidates = [...this.tasks.values()].map(({ record }) => ({
+      record,
+      key: { taskId: record.taskId, createdAt: new Date(record.createdAt).toISOString() },
+    })).filter(({ key }) => !after || compareTaskListKeys(key, after) > 0)
+      .sort((a, b) => compareTaskListKeys(a.key, b.key));
+    const quarantined = this.lastQuarantinedTasks().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+    const page: TaskListPage = {
+      tasks: [], quarantinedTasks: [],
+      page: { limit, nextCursor: null, totalTasks: this.tasks.size, quarantinedTotal: quarantined.length },
+    };
+    // Leave at least three quarters of the wire budget for tasks, including a fixed-size stub if needed.
+    for (const entry of quarantined) {
+      page.quarantinedTasks.push(entry);
+      if (responseBytes(page) <= maxBytes / 4) continue;
+      page.quarantinedTasks.pop();
+      break;
+    }
+    for (const { record, key } of candidates.slice(0, limit)) {
+      const previousCursor = page.page.nextCursor;
+      page.tasks.push(listedTask({ ...record, tokenUsage: taskTokenUsage(record) }, this.includedFileCount(record.taskId)));
+      page.page.nextCursor = page.tasks.length < candidates.length ? encodeTaskListCursor(key) : null;
+      if (responseBytes(page) <= maxBytes) continue;
+      if (page.tasks.length === 1) {
+        page.tasks[0] = { ...key, status: record.status, listingTruncated: true };
+        continue;
+      }
+      page.tasks.pop();
+      page.page.nextCursor = previousCursor;
+      break;
+    }
+    if (responseBytes(page) > maxBytes) throw new Error('The task listing could not fit the response budget.');
+    return page;
+  }
+
+  includedFileCount(taskId: string): number {
+    const task = this.requireTask(taskId);
+    return task.record.includedFiles?.length ?? task.project?.includedFiles.length ?? 0;
   }
 
   quarantinedTasks(): Array<{ taskId: string; reason: QuarantineReason }> {
@@ -2296,7 +2385,8 @@ export class TaskManager {
       const validationSha256 = createHash('sha256').update(JSON.stringify({
         criteria, fileHashes: automatic.fileHashes, reviews: reviewed ? { checks: reviewed.checks, fileHashes: reviewed.fileHashes, evidence: previous!.review.evidence } : null,
         tests: observedTests.map(test => ({ command: test.command, exitCode: test.exitCode, source: test.source, sha256: test.sha256,
-          treeSha256: test.treeSha256, recordedAt: test.recordedAt, sandboxPolicySha256: test.sandboxPolicySha256, portableNode: test.portableNode, testTaskId: test.testTaskId, outputSha256: createHash('sha256').update(test.output).digest('hex') })), phase,
+          treeSha256: test.treeSha256, recordedAt: test.recordedAt, sandboxPolicySha256: test.sandboxPolicySha256, portableNode: test.portableNode, testTaskId: test.testTaskId,
+          outputSha256: test.outputOmitted ? test.outputSha256 : createHash('sha256').update(test.output).digest('hex') })), phase,
       })).digest('hex');
       const checkpoint: WorkflowCheckpoint = { taskId, outputTaskId, treeSha256, patchSha256: preview.sha256, outputSha256: structured.sha256,
         validationSha256, artifacts, createdAt };
@@ -2616,15 +2706,16 @@ export class TaskManager {
     }
     const { current, checkpointTask, sourceExecutor } = target;
     const checkpointProject = checkpointTask.project!;
+    const testSource = checkpointTask.record.tests != null ? checkpointTask.record : current.record;
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record: TaskRecord = { parentTaskId: current.record.taskId, group: structuredClone(current.record.group), memory: structuredClone(current.record.memory), craft: current.record.craft, deliveryMode: current.record.deliveryMode, providedSkills: checkpointProject.providedSkills, taskId: randomUUID(), sessionId: current.record.sessionId, model: current.record.model, effort: current.record.effort,
       execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
       agyProject,
       mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: 'Run the requested tests in the Windows sandbox.',
-      acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: checkpointTask.record.tests ?? current.record.tests,
+      acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: inheritedTestSummaries(testSource.tests, testSource.taskId),
       usageIsResume: isAgyExecutor,
       usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : undefined,
-      workingDirectory: current.record.workingDirectory, copyDirectory: checkpointProject.copyDirectory, includedFiles: checkpointProject.includedFiles,
+      workingDirectory: current.record.workingDirectory, copyDirectory: checkpointProject.copyDirectory,
       status: 'queued', createdAt: new Date().toISOString(),
       outputSchema: current.record.outputSchema, artifactPaths: current.record.artifactPaths, agentPolicy: current.record.agentPolicy };
     const options: RunOptions = { parentTaskId: current.record.taskId, parentCheckpointTaskId: checkpointTask.record.taskId, parentArchiveSha256: checkpointProject.archiveSha256!, group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
@@ -2712,10 +2803,10 @@ export class TaskManager {
         execution: this.initialExecutionIdentity(current.record.model, current.record.effort, sourceExecutor),
         agyProject,
         mode: 'write', role: current.record.role, roleDefinition: current.record.roleDefinition, prompt: `Run the requested tests in the ${localTestBackendInfo[backend].label} sandbox.`,
-        acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: current.record.tests,
+        acceptanceCriteria: current.record.acceptanceCriteria, handoff: current.record.handoff, tests: inheritedTestSummaries(current.record.tests, current.record.taskId),
         usageIsResume: isAgyExecutor,
         usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : undefined,
-        workingDirectory: current.record.workingDirectory, copyDirectory: project.copyDirectory, includedFiles: project.includedFiles,
+        workingDirectory: current.record.workingDirectory, copyDirectory: project.copyDirectory,
         status: 'queued', createdAt: new Date().toISOString(),
         outputSchema: current.record.outputSchema, artifactPaths: current.record.artifactPaths, agentPolicy: current.record.agentPolicy };
       const options: RunOptions = { parentTaskId: current.record.taskId, ...(project.archiveSha256 ? { parentArchiveSha256: project.archiveSha256 } : {}), group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
@@ -4171,7 +4262,7 @@ export class TaskManager {
       task.options.providedSkills = task.project.providedSkills;
       delete task.options.skills;
       record.copyDirectory = task.project.copyDirectory;
-      record.includedFiles = task.project.includedFiles;
+      if (!task.options.nativeTest) record.includedFiles = task.project.includedFiles;
       const blockedFiles = (task.project?.blockedFiles ?? []).map(b => ({ path: b.path, reason: b.reason }));
       this.events.append(record.taskId, 'copy.ready', {
         copyDirectory: record.copyDirectory,

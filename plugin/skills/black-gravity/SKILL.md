@@ -25,7 +25,7 @@ Check `black_gravity_health`:
 - Switch executor or model only when the user asks: `provider` in `black_gravity_dispatch`, or `black_gravity_handoff` with `provider` to continue another executor's completed copy.
 - On `AGY_AUTH_REQUIRED`, `OPENCODE_AUTH_REQUIRED`, `OPENCODE_QUOTA_EXCEEDED` or `OPENCODE_REGION_UNAVAILABLE`, offer the user the other executor, either as a new `black_gravity_dispatch` or as `black_gravity_handoff` (with `provider`) from the latest completed task of that copy; never switch on your own.
 - Cancellation: call `black_gravity_cancel` with `taskId` and confirm status; it stops the local process and partial changes may remain.
-- Continue: call `black_gravity_resume` with prior `taskId` (recover via `black_gravity_tasks`), never `sessionId`. Failed/timed-out tasks with intact checkpoints and proven cleanup also resume by `taskId`; cancelled IDs stay refused.
+- Continue: call `black_gravity_resume` with prior `taskId`, never `sessionId`. To recover it, call `black_gravity_tasks` (only the 20 most recent tasks by default) and pass `page.nextCursor` as `cursor` until the ID is found or the cursor is null. Failed/timed-out tasks with intact checkpoints and proven cleanup also resume by `taskId`; cancelled IDs stay refused.
 
 ## Delegation and tracking
 

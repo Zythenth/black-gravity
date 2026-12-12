@@ -38385,6 +38385,22 @@ function clientTask(task2) {
   void peerRequestsTruncated;
   return metadata;
 }
+function listedTask(task2, includedFileCount) {
+  const delivered = clientTask(task2);
+  if (!("prompt" in delivered))
+    return delivered;
+  const { prompt: _prompt, includedFiles: _includedFiles, tests, ...metadata } = delivered;
+  const last = tests?.at(-1);
+  return { ...metadata, includedFileCount, testCount: tests?.length ?? 0, lastTest: last ? {
+    command: last.command,
+    exitCode: last.exitCode,
+    sha256: last.sha256,
+    recordedAt: last.recordedAt,
+    source: last.source,
+    testTaskId: last.testTaskId,
+    sandbox: last.sandbox
+  } : null };
+}
 function resultReference(record2) {
   return {
     tool: RESULT_READER,
@@ -62904,6 +62920,11 @@ var EMPTY_COMPLETION_RESULT = {
   }
 };
 
+// dist/src/group-store.js
+import { lstatSync as lstatSync10, readdirSync as readdirSync7, readFileSync as readFileSync9, realpathSync as realpathSync12, rmSync as rmSync9, writeFileSync as writeFileSync10 } from "node:fs";
+import { randomUUID as randomUUID16 } from "node:crypto";
+import path31 from "node:path";
+
 // dist/src/state-store.js
 import { createHash as createHash25, randomUUID as randomUUID15 } from "node:crypto";
 import { closeSync as closeSync5, lstatSync as lstatSync9, mkdirSync as mkdirSync8, openSync as openSync5, readFileSync as readFileSync8, readdirSync as readdirSync6, realpathSync as realpathSync11, renameSync as renameSync6, rmSync as rmSync8, writeFileSync as writeFileSync9 } from "node:fs";
@@ -64145,2951 +64166,28 @@ var StateStore = class {
   }
 };
 
-// dist/src/handoff.js
-var decisionsSchema = external_exports.array(external_exports.string().min(1).max(2e3)).max(20);
-var handoffSchema = external_exports.object({
-  sourceTaskId: external_exports.string().uuid(),
-  sourceRole: roleSchema,
-  sourceModel: external_exports.string().nullable(),
-  treeSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-  patchSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-  decisions: external_exports.object({ source: external_exports.literal("client-reported"), items: decisionsSchema }).strict(),
-  files: external_exports.array(external_exports.string().min(1).max(1e3)).max(1e4),
-  acceptanceCriteria: external_exports.array(criterionSchema).max(100),
-  reports: external_exports.array(external_exports.object({
-    taskId: external_exports.string().uuid(),
-    role: external_exports.enum(["planner", "reviewer"]),
-    data: external_exports.union([plannerReportSchema, reviewerReportSchema])
-  }).strict()).max(8),
-  tests: external_exports.array(external_exports.object({
-    command: external_exports.string(),
-    exitCode: external_exports.number().int(),
-    source: external_exports.enum(["client-reported", "agy-tool", "windows-executor", "linux-executor"]),
-    sha256: external_exports.string(),
-    stale: external_exports.boolean()
-  }).strict()).max(20)
-}).strict();
-
-// dist/src/comparison.js
-var comparisonModelsSchema = external_exports.array(external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/)).min(2).max(4).refine((models) => new Set(models).size === models.length, "Choose distinct model IDs");
-var comparisonSchema = external_exports.object({
-  comparisonId: external_exports.string().uuid(),
-  sourceTaskId: external_exports.string().uuid(),
-  treeSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-  models: comparisonModelsSchema,
-  startErrors: external_exports.array(external_exports.object({ model: external_exports.string(), code: external_exports.string(), message: external_exports.string() }).strict())
-}).strict();
-var comparisonFindingSchema = external_exports.object({
-  path: external_exports.string(),
-  line: external_exports.number().int().positive(),
-  quote: external_exports.string(),
-  agreement: external_exports.enum(["identical", "different", "not-reported-by-all"]),
-  opinions: external_exports.array(external_exports.object({ model: external_exports.string(), finding: reviewerReportSchema.shape.findings.element }).strict()),
-  notReportedBy: external_exports.array(external_exports.string())
-}).strict();
-function compareFindings(tasks, models) {
-  const groups = /* @__PURE__ */ new Map();
-  const valid = tasks.filter((task2) => task2.status === "completed" && task2.report?.role === "reviewer");
-  for (const task2 of valid) {
-    if (task2.report?.role !== "reviewer" || !task2.model)
-      continue;
-    for (const finding of task2.report.data.findings) {
-      const key = JSON.stringify([finding.path, finding.line, finding.quote]);
-      const group = groups.get(key) ?? [];
-      group.push({ model: task2.model, finding });
-      groups.set(key, group);
-    }
-  }
-  return [...groups.values()].map((opinions) => {
-    const { path: path37, line, quote } = opinions[0].finding;
-    const notReportedBy = models.filter((model) => !opinions.some((opinion) => opinion.model === model));
-    return {
-      path: path37,
-      line,
-      quote,
-      opinions,
-      notReportedBy,
-      agreement: notReportedBy.length ? "not-reported-by-all" : new Set(opinions.map((opinion) => JSON.stringify(opinion.finding))).size === 1 ? "identical" : "different"
-    };
-  });
-}
-
-// dist/src/windows-processcontainer.js
-import { execFile as execFile6, spawn as spawn9 } from "node:child_process";
-import { createHash as createHash26, randomUUID as randomUUID16 } from "node:crypto";
-import { constants as constants12, lstatSync as lstatSync10, realpathSync as realpathSync12 } from "node:fs";
-import { lstat as lstat18, mkdtemp as mkdtemp5, open as open10 } from "node:fs/promises";
-import os12 from "node:os";
-import path31 from "node:path";
-import { fileURLToPath as fileURLToPath3 } from "node:url";
-import { promisify as promisify5 } from "node:util";
-
-// dist/src/mxc-pin.js
-var mxc = {
-  version: "1.1.0",
-  url: "https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-1.1.0.tgz",
-  bytes: 40567504,
-  integrity: "sha512-tSOPZ14ddCiXHc4hVNQp5Yi22HSQEfXh58Z4O/tLzERi+23rfRmMrJoxVK5jZYhlll68u4eF/UlQSaXWyUMj4w==",
-  exe: {
-    path: "package/bin/x64/wxc-exec.exe",
-    name: "wxc-exec.exe",
-    bytes: 12700520,
-    sha256: "6d466c6b0109bab4bcace6738e11f886d801ea977346db49707488fcbd3afc8a"
-  },
-  license: { path: "package/LICENSE.md", name: "LICENSE.md", bytes: 1140 }
-};
-
-// dist/src/windows-processcontainer.js
-var probeMs = 5e3;
-var probeBytes = 64 * 1024;
-var logBytes = 1024 * 1024;
-var processContainerTimeoutGraceMs = 1500;
-var scratchPrefix = "black-gravity-scratch-";
-var logPrefix = "black-gravity-mxc-";
-var controls = /[\u0000-\u001f\u007f-\u009f]/;
-var powershell = promisify5(execFile6);
-var sha256 = external_exports.string().regex(/^[a-f0-9]{64}$/);
-var paths2 = external_exports.array(external_exports.string());
-var tier = "base-container";
-var tempLineLimit = 64 * 1024;
-var workloadUnavailableToken = "workload-unavailable";
-var tempPath = external_exports.string().max(32767).refine((value) => !controls.test(value));
-var tempEnvironment = external_exports.object({ TEMP: tempPath.nullable(), TMP: tempPath.nullable() }).strict();
-var observedTemp = tempEnvironment.extend({ tmpdir: tempPath });
-var tempReportSchema = external_exports.union([
-  external_exports.object({ delivered: tempEnvironment, observed: observedTemp }).strict(),
-  external_exports.object({ delivered: tempEnvironment, error: external_exports.enum(["scratch-unavailable", "environment-unavailable"]) }).strict()
-]);
-var processContainerReceiptSchema = external_exports.object({
-  policy: external_exports.object({
-    version: external_exports.literal("1.0.0"),
-    containerId: external_exports.string().regex(/^[a-f0-9]{32}$/),
-    containment: external_exports.literal("processcontainer"),
-    lifecycle: external_exports.object({ destroyOnExit: external_exports.literal(true), preservePolicy: external_exports.literal(false) }).strict(),
-    process: external_exports.object({
-      commandLine: external_exports.string(),
-      cwd: external_exports.string(),
-      env: external_exports.array(external_exports.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/)),
-      timeout: external_exports.number().int().positive()
-    }).strict(),
-    filesystem: external_exports.object({ readwritePaths: paths2, readonlyPaths: paths2, deniedPaths: external_exports.tuple([]) }).strict(),
-    network: external_exports.object({
-      egress: external_exports.object({ default: external_exports.enum(["allow", "deny"]) }).strict(),
-      ingress: external_exports.object({ default: external_exports.literal("deny"), hostLoopback: external_exports.literal("deny") }).strict()
-    }).strict(),
-    ui: external_exports.object({ disable: external_exports.literal(false), clipboard: external_exports.literal("none"), injection: external_exports.literal(false) }).strict(),
-    processContainer: external_exports.object({ leastPrivilege: external_exports.literal(false), capabilities: external_exports.tuple([]) }).strict()
-  }).strict(),
-  policySha256: sha256,
-  mxcVersion: external_exports.literal(mxc.version),
-  executableSha256: sha256,
-  node: external_exports.object({ path: external_exports.string(), version: external_exports.string() }).strict(),
-  tier: external_exports.literal(tier),
-  temp: external_exports.object({
-    policy: external_exports.object({ TEMP: tempPath, TMP: tempPath }).strict(),
-    delivered: tempEnvironment,
-    observed: observedTemp
-  }).strict(),
-  workloadCommandLine: external_exports.string()
-}).strict();
-function assertRunning(signal, deadline) {
-  if (signal?.aborted)
-    throw new BridgeError("TASK_CANCELLED", "Test stopped before the ProcessContainer command could start");
-  if (deadline !== void 0 && Date.now() >= deadline)
-    throw new BridgeError("TASK_TIMEOUT", "ProcessContainer test timed out during preparation");
-}
-function failProbe(message) {
-  throw new BridgeError("WINDOWS_PROCESSCONTAINER_PROBE_FAILED", `ProcessContainer probe failed: ${message}`);
-}
-function processContainerWatchdogTimeout() {
-  return new BridgeError("TASK_TIMEOUT", "ProcessContainer exceeded the Windows policy timeout and was stopped");
-}
-function requireWindowsPath(value) {
-  if (!/^[a-z]:\\[^\\]/i.test(value) || controls.test(value) || value.slice(3).split("\\").some((part) => !part || /[:/<>"|?*]|[. ]$/.test(part) || isWindowsDeviceName2(part))) {
-    throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer requires local physical Windows paths below a volume root");
-  }
-}
-function physicalPath(value) {
-  requireWindowsPath(value);
-  assertNoLinkAncestrySync(value);
-  const canonical = realpathSync12.native(value);
-  requireWindowsPath(canonical);
-  return canonical;
-}
-function contains5(root, target) {
-  const relative2 = path31.win32.relative(root, target);
-  return relative2 === "" || !path31.win32.isAbsolute(relative2) && relative2 !== ".." && !relative2.startsWith("..\\");
-}
-function overlaps5(left, right) {
-  return contains5(left, right) || contains5(right, left);
-}
-function quoteWindowsArgument(value) {
-  if (controls.test(value))
-    throw new BridgeError("INVALID_TEST_COMMAND", "ProcessContainer command arguments cannot contain control characters");
-  if (value && !/[ "]/.test(value))
-    return value;
-  return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&") + '"';
-}
-function isSystemNodeDirectory(executable, nodeDirectory) {
-  const { dirname: dirname3, isAbsolute: isAbsolute4, normalize, relative: relative2 } = path31.win32;
-  if (!isAbsolute4(executable))
-    return false;
-  try {
-    return relative2(nodeDirectory, physicalPath(dirname3(normalize(executable)))) === "";
-  } catch {
-    return false;
-  }
-}
-function installedNpmCli(cli) {
-  let stat4;
-  try {
-    stat4 = lstatSync10(cli);
-  } catch {
-  }
-  if (!stat4?.isFile()) {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Install npm in the signed system Node.js installation before running npm or npx");
-  }
-  return physicalPath(cli);
-}
-function processContainerCommand(command2, node2, resolveCli = installedNpmCli) {
-  const { basename: basename2, dirname: dirname3, join: join4 } = path31.win32;
-  const filename = basename2(command2.executable);
-  const kind2 = /^(node|npm|npx)(?:\.exe|\.cmd)?$/i.exec(filename)?.[1]?.toLowerCase();
-  if (kind2 && !controls.test(command2.executable)) {
-    const nodeDirectory = dirname3(node2);
-    if (filename === command2.executable || isSystemNodeDirectory(command2.executable, nodeDirectory)) {
-      if (command2.args.some(containsCredential)) {
-        throw new BridgeError("INVALID_TEST_COMMAND", "Remove credentials from ProcessContainer command arguments; Windows records the command line");
-      }
-      const cli = kind2 === "node" ? void 0 : resolveCli(join4(nodeDirectory, "node_modules", "npm", "bin", kind2 + "-cli.js"));
-      const args = cli === void 0 ? command2.args : [cli, ...command2.args];
-      return { args, commandLine: [node2, ...args].map(quoteWindowsArgument).join(" "), cli };
-    }
-  }
-  throw new BridgeError("WINDOWS_PROCESSCONTAINER_COMMAND_UNSUPPORTED", "Use node, npm, or npx from the signed system Node.js installation");
-}
-function minimalEnvironment(root) {
-  return { SystemRoot: root, WINDIR: root, PATH: path31.win32.join(root, "System32") };
-}
-function windowsPowerShellModulePath(root) {
-  const { join: join4, parse: parse4, delimiter } = path31.win32;
-  const programFiles = join4(parse4(root).root, "Program Files");
-  return [
-    join4(root, "System32", "WindowsPowerShell", "v1.0", "Modules"),
-    join4(programFiles, "PowerShell", "Modules"),
-    join4(programFiles, "PowerShell", "7", "Modules"),
-    join4(programFiles, "WindowsPowerShell", "Modules")
-  ].join(delimiter);
-}
-var nativeWindowsX64;
-async function inspectWindows(root, input2, signal, run = powershell) {
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $inputData = $env:BG_MXC_INSPECT | ConvertFrom-Json
-    if ($inputData.listProcesses) {
-      Get-CimInstance Win32_Process | ForEach-Object {
-        $start = '?'
-        if ($_.CreationDate) { try { $start = $_.CreationDate.ToFileTimeUtc() } catch {} }
-        "$($_.ProcessId) $($_.ParentProcessId) $start"
-      }
-      exit
-    }
-    if ($inputData.orphanLogArgument) {
-      $controllers = @(Get-CimInstance Win32_Process -Filter "Name = 'wxc-exec.exe'")
-      foreach ($controller in $controllers) {
-        if (!$controller.CommandLine -or $controller.CommandLine.TrimEnd().EndsWith($inputData.orphanLogArgument)) { 'unconfirmed'; exit }
-      }
-      'absent'; exit
-    }
-    if ($inputData.architecture) {
-      try { $processors = @(Get-CimInstance Win32_Processor) }
-      catch { 'architecture-unverified'; exit }
-      if ($processors.Count -eq 0) { 'architecture-unverified'; exit }
-      if (@($processors | Where-Object { $_.Architecture -ne 9 }).Count -ne 0) { 'unsupported'; exit }
-    }
-    if ((Get-AuthenticodeSignature -LiteralPath $inputData.node).Status -ne 'Valid') { 'unsigned'; exit }
-    (Get-Item -LiteralPath $inputData.node).VersionInfo.ProductVersion
-  `;
-  const cwd = path31.win32.join(root, "System32");
-  const executable = path31.win32.join(cwd, "WindowsPowerShell", "v1.0", "powershell.exe");
-  const { stdout } = await run(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    cwd,
-    encoding: "utf8",
-    env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input2) },
-    windowsHide: true,
-    timeout: 15e3,
-    maxBuffer: "listProcesses" in input2 ? 16 * 1024 * 1024 : 8192,
-    signal
-  });
-  return stdout.trim();
-}
-async function inspectProcessContainerProcesses(signal) {
-  const root = await windowsInstallationRoot();
-  if (!root)
-    throw new Error("Could not resolve the Windows installation for the process listing");
-  signal?.throwIfAborted();
-  return inspectWindows(root, { listProcesses: true }, signal);
-}
-async function listProcessContainerIdentities(signal, inspect = inspectProcessContainerProcesses) {
-  const output2 = await inspect(signal);
-  return output2.split(/\r?\n/).map((line) => {
-    const fields2 = /^(\d+) (\d+) (\d+|\?)$/.exec(line);
-    if (!fields2)
-      throw new Error("Could not read the Windows process listing");
-    const pid = Number(fields2[1]), parentPid = Number(fields2[2]);
-    const createdAt = fields2[3] === "?" ? Number.NaN : Number(BigInt(fields2[3]) / 10000n) - 116444736e5;
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || fields2[3] !== "?" && !Number.isSafeInteger(createdAt)) {
-      throw new Error("Could not read the Windows process listing");
-    }
-    return { pid, parentPid, start: String(createdAt) };
-  });
-}
-function assertProcessContainerSelection(settings, platform = process.platform, arch = process.arch, nativeX64 = true) {
-  if (platform !== "win32" || arch !== "x64" || !nativeX64) {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Select windows-processcontainer only on native x64 Windows with x64 Node.js; x64 emulation on ARM64 is unsupported");
-  }
-  if (!settings.sandbox.childProcesses) {
-    throw new BridgeError("SANDBOX_PERMISSIONS_UNSUPPORTED", "ProcessContainer cannot enforce childProcesses: false; use LPAC for this test");
-  }
-  if (settings.managedMcpConfig) {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_MCP_CONFIG_UNSUPPORTED", "This copy has managed MCP configuration; select LPAC to keep it in custody during the test");
-  }
-}
-function canonicalProtectedPath2(value) {
-  try {
-    return realpathSync12.native(value);
-  } catch {
-    return path31.win32.resolve(value);
-  }
-}
-async function prepare(command2, settings) {
-  assertProcessContainerSelection(settings, process.platform, process.arch, nativeWindowsX64 !== false);
-  assertRunning(settings.signal);
-  const root = await windowsInstallationRoot();
-  if (!root)
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Could not resolve the Windows installation; verify the Windows system directory");
-  const cwd = physicalPath(settings.copyDirectory);
-  const unexpectedMcpConfig = await lstat18(path31.join(cwd, ".agents", "mcp_config.json")).then(() => true, (error62) => {
-    if (error62.code === "ENOENT")
-      return false;
-    throw error62;
-  });
-  if (unexpectedMcpConfig)
-    assertProcessContainerSelection({ ...settings, managedMcpConfig: true });
-  const state = physicalPath(settings.stateDirectory), temp = physicalPath(os12.tmpdir());
-  const home = physicalPath(os12.homedir());
-  const node2 = physicalPath(process.execPath), nodeDirectory = path31.win32.dirname(node2);
-  requireWindowsPath(nodeDirectory);
-  const protectedPaths2 = settings.protectedPaths.map(canonicalProtectedPath2);
-  if (path31.win32.basename(node2).toLowerCase() !== "node.exe" || nodeDirectory.includes(";") || [cwd, temp, ...protectedPaths2].some((target) => overlaps5(nodeDirectory, target)) || contains5(nodeDirectory, home) || contains5(cwd, temp) || contains5(cwd, state) || path31.win32.relative(temp, state) === "") {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Run the bridge with a signed system Node.js installation outside the copy, temporary storage, and protected paths");
-  }
-  const { args, commandLine } = processContainerCommand(command2, node2);
-  const installation = canonicalProtectedPath2(path31.win32.dirname(path31.win32.dirname(bundledImage())));
-  if (contains5(cwd, installation))
-    throw new BridgeError("UNSAFE_RUNTIME_PATH", "Install Black Gravity outside the isolated copy");
-  const grants = await grantPaths({
-    ...settings.sandbox,
-    readPaths: settings.sandbox.readPaths.map(physicalPath),
-    writePaths: settings.sandbox.writePaths.map(physicalPath)
-  }, [...protectedPaths2, state, temp, cwd, nodeDirectory, installation], settings.maxFiles);
-  assertRunning(settings.signal);
-  let version2;
-  try {
-    version2 = await inspectWindows(root, { node: node2, architecture: nativeWindowsX64 === void 0 }, settings.signal);
-  } catch (error62) {
-    assertRunning(settings.signal);
-    const failure3 = error62;
-    const message = failure3?.killed && failure3.signal === "SIGTERM" ? "Windows PowerShell timed out while verifying system Node.js" : "Could not verify system Node.js; check Windows PowerShell and the Node.js installation";
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", message);
-  }
-  if (version2 === "architecture-unverified") {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Could not verify native Windows architecture; check Windows CIM availability");
-  }
-  if (version2 === "unsupported") {
-    nativeWindowsX64 = false;
-    assertProcessContainerSelection(settings, process.platform, process.arch, nativeWindowsX64);
-  }
-  if (!/^v?\d+\.\d+\.\d+(?:[.+-][a-z0-9.+-]+)?$/i.test(version2)) {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Use a system node.exe with a valid Authenticode signature and a readable version");
-  }
-  nativeWindowsX64 = true;
-  assertRunning(settings.signal);
-  return { cwd, state, temp, root, node: { path: node2, version: version2 }, args, commandLine, grants };
-}
-function sameFile2(left, right) {
-  return left.isFile() && right.isFile() && left.nlink === 1n && right.nlink === 1n && left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
-}
-async function verifyMxcImage(file3, signal, pin = mxc.exe) {
-  try {
-    assertRunning(signal);
-    if (process.platform === "win32")
-      file3 = physicalPath(file3);
-    else
-      assertNoLinkAncestrySync(file3);
-    const before = await lstat18(file3, { bigint: true });
-    if (!sameFile2(before, before) || before.size !== BigInt(pin.bytes))
-      throw new Error("Invalid file");
-    const handle = await open10(file3, constants12.O_RDONLY | (constants12.O_NOFOLLOW ?? 0));
-    try {
-      if (!sameFile2(before, await handle.stat({ bigint: true })))
-        throw new Error("File replaced");
-      const hash3 = createHash26("sha256"), buffer = Buffer.alloc(64 * 1024);
-      let offset = 0;
-      while (offset < pin.bytes) {
-        assertRunning(signal);
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, pin.bytes - offset), offset);
-        if (!bytesRead)
-          throw new Error("File truncated");
-        hash3.update(buffer.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      if (hash3.digest("hex") !== pin.sha256 || !sameFile2(before, await handle.stat({ bigint: true })) || !sameFile2(before, await lstat18(file3, { bigint: true })))
-        throw new Error("File changed");
-    } finally {
-      await handle.close();
-    }
-    return file3;
-  } catch (error62) {
-    if (error62 instanceof BridgeError && error62.code === "TASK_CANCELLED")
-      throw error62;
-    if (error62.code === "ENOENT") {
-      throw new BridgeError("WINDOWS_PROCESSCONTAINER_BINARY_MISSING", "Reinstall Black Gravity with the packaged Microsoft wxc-exec.exe");
-    }
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_BINARY_INVALID", "Bundled wxc-exec.exe is not a regular pinned executable; reinstall Black Gravity");
-  }
-}
-function bundledImage() {
-  const module = fileURLToPath3(import.meta.url);
-  const here = path31.dirname(module);
-  const plugin = path31.basename(module) === "server.mjs" ? here : path31.resolve(here, "../../plugin");
-  return path31.join(plugin, "mxc", mxc.exe.name);
-}
-var restoreTempThenRun = String.raw`
-  const fs = require('node:fs');
-  const [scratch, marker] = process.argv.slice(1, 3);
-  const readTemp = () => ({ TEMP: process.env.TEMP ?? null, TMP: process.env.TMP ?? null });
-  const delivered = readTemp();
-  const report = values => fs.writeSync(1, marker + ' ' + JSON.stringify({ delivered, ...values }) + '\n');
-  let directory = false;
-  try { directory = fs.statSync(scratch).isDirectory(); } catch {}
-  if (!directory) {
-    report({ error: 'scratch-unavailable' });
-    process.exit(1);
-  }
-  let observed;
-  try {
-    if (delivered.TEMP !== scratch) process.env.TEMP = scratch;
-    if (delivered.TMP !== scratch) process.env.TMP = scratch;
-    observed = { ...readTemp(), tmpdir: require('node:os').tmpdir() };
-  } catch {
-    report({ error: 'environment-unavailable' });
-    process.exit(1);
-  }
-  report({ observed });
-  if (Object.values(observed).some(value => value !== scratch)) process.exit(1);
-  const child = require('node:child_process').spawnSync(process.execPath, process.argv.slice(3), {
-    stdio: 'inherit', windowsHide: true,
-  });
-  if (child.error || child.status === null) {
-    fs.writeSync(1, '\n' + marker + ' ${workloadUnavailableToken}\n');
-    fs.writeSync(2, 'ProcessContainer could not start the Node.js workload or obtain its exit status.\n');
-    process.exit(1);
-  }
-  process.exit(child.status | 0);
-`.trim().split(/\r?\n/).map((line) => line.trim()).join(" ");
-function processContainerLaunchArgs(args, scratch, marker) {
-  return ["-e", restoreTempThenRun, scratch, marker, ...args];
-}
-function makeProcessContainerPolicy(prepared, scratch, network, timeout, containerId, tempMarker) {
-  const system = minimalEnvironment(prepared.root), nodeDirectory = path31.win32.dirname(prepared.node.path);
-  const env = {
-    ...system,
-    PATH: nodeDirectory + ";" + system.PATH,
-    PATHEXT: ".COM;.EXE;.BAT;.CMD",
-    COMSPEC: path31.win32.join(system.PATH, "cmd.exe"),
-    TEMP: scratch,
-    TMP: scratch,
-    HOME: scratch,
-    USERPROFILE: scratch,
-    APPDATA: scratch,
-    LOCALAPPDATA: scratch
-  };
-  const commandLine = [prepared.node.path, ...processContainerLaunchArgs(prepared.args, scratch, tempMarker)].map(quoteWindowsArgument).join(" ");
-  return {
-    version: "1.0.0",
-    containerId,
-    containment: "processcontainer",
-    lifecycle: { destroyOnExit: true, preservePolicy: false },
-    process: { commandLine, cwd: prepared.cwd, env: Object.entries(env).map(([key, value]) => key + "=" + value), timeout },
-    filesystem: {
-      readwritePaths: [prepared.cwd, scratch, ...prepared.grants.filter((grant) => grant.rights === "modify").map((grant) => grant.path)],
-      readonlyPaths: [nodeDirectory, ...prepared.grants.filter((grant) => grant.rights === "read").map((grant) => grant.path)],
-      deniedPaths: []
-    },
-    network: { egress: { default: network ? "allow" : "deny" }, ingress: { default: "deny", hostLoopback: "deny" } },
-    ui: { disable: false, clipboard: "none", injection: false },
-    processContainer: { leastPrivilege: false, capabilities: [] }
-  };
-}
-function verifiedTempReport(text, scratch, exitCode, output2) {
-  const unverified2 = () => {
-    const detail = redactExecutionDiagnostic(output2.slice(-4e3)).trim();
-    return new BridgeError("TEST_EXECUTION_UNVERIFIED", `ProcessContainer stdout did not confirm the workload temporary directory (exit code ${exitCode})${detail ? ": " + detail : ""}`);
-  };
-  if (text === void 0)
-    throw unverified2();
-  let value;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw unverified2();
-  }
-  const report2 = tempReportSchema.safeParse(value);
-  if (!report2.success)
-    throw unverified2();
-  const data = report2.data;
-  if ("error" in data && data.error === "scratch-unavailable") {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_TEMP_UNAVAILABLE", "ProcessContainer scratch storage is missing or is not an accessible directory; the workload was not started");
-  }
-  if ("error" in data || Object.values(data.observed).some((value2) => value2 !== scratch)) {
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_TEMP_UNAVAILABLE", "ProcessContainer could not set TEMP, TMP and os.tmpdir() to its scratch directory; the workload was not started");
-  }
-  return { policy: { TEMP: scratch, TMP: scratch }, ...data };
-}
-function windowsExitCode(value) {
-  return typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 4294967295 ? value >>> 0 : void 0;
-}
-function invalidProcessContainerLog() {
-  return new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer log did not confirm the base tier, network policy, process outcome, and teardown");
-}
-function parseProcessContainerTeardown(text) {
-  const expected = /* @__PURE__ */ new Set(["mxc.ProcessExited", "mxc.ProcessTimedOut", "mxc.NetworkPolicyApplied", "mxc.SandboxTornDown"]);
-  const events = /* @__PURE__ */ new Map();
-  if (!text.endsWith("\n"))
-    throw invalidProcessContainerLog();
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^\[\d+\] (\{.*\})$/.exec(line);
-    if (!match)
-      continue;
-    let event;
-    try {
-      event = JSON.parse(match[1]);
-    } catch {
-      continue;
-    }
-    if (typeof event.event !== "string" || !expected.has(event.event))
-      continue;
-    if (events.has(event.event) || event.backend !== "processcontainer" || event.tier !== tier)
-      throw invalidProcessContainerLog();
-    events.set(event.event, event);
-  }
-  const applied = events.get("mxc.NetworkPolicyApplied"), tornDown = events.get("mxc.SandboxTornDown");
-  const exited = events.get("mxc.ProcessExited"), timedOut = events.get("mxc.ProcessTimedOut");
-  if (tornDown?.status !== "success" || typeof tornDown.pid !== "number" || !Number.isInteger(tornDown.pid) || tornDown.pid <= 0 || exited && exited.pid !== tornDown.pid || timedOut && timedOut.pid !== tornDown.pid)
-    throw invalidProcessContainerLog();
-  return { applied, exited, timedOut };
-}
-function processContainerOutcome({ applied, exited, timedOut }, code, network) {
-  const exitCode = windowsExitCode(code);
-  if (applied?.status !== "success" || !network && applied.default_policy !== "block" || exited && (exitCode === void 0 || windowsExitCode(exited.exit_code) !== exitCode))
-    throw invalidProcessContainerLog();
-  if (timedOut)
-    return "timeout";
-  if (!exited || exitCode === void 0)
-    throw invalidProcessContainerLog();
-  return "exited";
-}
-async function readPrivateLog(file3) {
-  try {
-    const before = await lstat18(file3, { bigint: true });
-    if (!sameFile2(before, before) || before.size > BigInt(logBytes))
-      throw new Error("Invalid log file");
-    const handle = await open10(file3, constants12.O_RDONLY | (constants12.O_NOFOLLOW ?? 0));
-    try {
-      if (!sameFile2(before, await handle.stat({ bigint: true })))
-        throw new Error("Log replaced");
-      const bytes = Buffer.alloc(Number(before.size));
-      let offset = 0;
-      while (offset < bytes.length) {
-        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-        if (!bytesRead)
-          throw new Error("Log truncated");
-        offset += bytesRead;
-      }
-      if (!sameFile2(before, await handle.stat({ bigint: true })))
-        throw new Error("Log changed");
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer log is missing, unreadable, or exceeds its byte limit");
-  }
-}
-async function ownedDirectory3(parent, prefix) {
-  const directory = await mkdtemp5(path31.join(parent, prefix));
-  const stat4 = await lstat18(directory, { bigint: true });
-  if (!stat4.isDirectory() || stat4.isSymbolicLink() || path31.relative(directory, realpathSync12.native(directory))) {
-    throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer temporary directory was replaced or linked");
-  }
-  return { directory, dev: String(stat4.dev), ino: String(stat4.ino), birthtimeNs: String(stat4.birthtimeNs) };
-}
-async function removeStorage(storage, parents) {
-  const directories = [["scratch", scratchPrefix], ["log", logPrefix]];
-  const removals = await Promise.allSettled(directories.map(async ([kind2, prefix]) => {
-    const entry2 = storage[kind2];
-    if (!entry2)
-      return;
-    if (path31.relative(parents[kind2], path31.dirname(entry2.directory)) || !path31.basename(entry2.directory).startsWith(prefix)) {
-      throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer cleanup directory is outside its trusted parent");
-    }
-    assertNoLinkAncestrySync(entry2.directory);
-    const stat4 = await lstat18(entry2.directory, { bigint: true }).catch((error62) => {
-      if (error62.code !== "ENOENT")
-        throw error62;
-      return void 0;
-    });
-    if (!stat4)
-      return;
-    if (String(stat4.dev) !== entry2.dev || String(stat4.ino) !== entry2.ino || String(stat4.birthtimeNs) !== entry2.birthtimeNs) {
-      throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer cleanup directory identity changed");
-    }
-    await removeOwned([[entry2.directory, prefix, stat4]], parents[kind2]);
-  }));
-  const failed = removals.find((result) => result.status === "rejected");
-  if (failed)
-    throw failed.reason;
-}
-var processContainerStartSkewMs = 1e3;
-async function confirmProcessContainerExit(launch, signal, reconcile = reconcileLaunchIdentity, list = processContainerExecutor.listIdentities) {
-  const pid = launch.pid;
-  if (pid === void 0 || !Number.isInteger(pid) || pid <= 1 || !Number.isFinite(launch.spawnedAt))
-    return false;
-  const listing = async () => {
-    const identities = await list(signal);
-    if (!identities.some((identity) => identity.pid === process.pid))
-      throw new Error("Could not verify the Windows process listing");
-    if (launch.start && identities.some((identity) => identity.parentPid === pid && !Number.isFinite(startOrder(identity, "win32")))) {
-      throw new Error("Could not verify the start time of a ProcessContainer child");
-    }
-    return identities;
-  };
-  if (!launch.start) {
-    const identities = await listing().catch(() => void 0);
-    if (!identities || signal?.aborted)
-      return false;
-    const earliest = launch.spawnedAt - processContainerStartSkewMs;
-    return !identities.some((identity) => {
-      if (identity.pid === pid)
-        return true;
-      if (identity.parentPid !== pid)
-        return false;
-      const start = startOrder(identity, "win32");
-      return !Number.isFinite(start) || start >= earliest;
-    });
-  }
-  const outcome = await reconcile(launch, {
-    platform: "win32",
-    currentStart: () => void 0,
-    graceMs: 0,
-    list: listing
-  });
-  return !signal?.aborted && outcome.verified;
-}
-async function controllerAbsentWithoutPid(log) {
-  const root = await windowsInstallationRoot();
-  if (!root)
-    return false;
-  return await inspectWindows(root, { orphanLogArgument: " --log-file " + quoteWindowsArgument(log) }) === "absent";
-}
-async function recoverProcessContainer(launch, stateDirectory, storage, reconcile = reconcileLaunchIdentity, controllerAbsent = controllerAbsentWithoutPid) {
-  if (!storage.exitConfirmed) {
-    const ended = launch.pid === void 0 ? await controllerAbsent(path31.join(storage.log.directory, "execution.log")) : await confirmProcessContainerExit(launch, void 0, reconcile);
-    if (!ended)
-      return false;
-  }
-  await removeStorage(storage, { scratch: path31.dirname(storage.scratch.directory), log: realpathSync12.native(stateDirectory) });
-  return true;
-}
-function createProcessContainerExecutor(deps = { prepare, bundledImage, verifyMxcImage, spawn: spawn9 }) {
-  async function invoke(prepared, makeArgs, settings) {
-    const bundled = deps.bundledImage();
-    settings.beforeLaunch?.();
-    const exe = await deps.verifyMxcImage(bundled, settings.signal);
-    const args = makeArgs();
-    if ([exe, ...args].map(quoteWindowsArgument).join(" ").length + 1 > 32767) {
-      throw new BridgeError("INVALID_TEST_COMMAND", "Encoded ProcessContainer policy exceeds the Windows command-line limit; shorten the command or paths");
-    }
-    assertRunning(settings.signal, settings.deadline);
-    return new Promise((resolve2, reject) => {
-      const launchFailure = () => new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "WINDOWS_PROCESSCONTAINER_LAUNCH_FAILED", "Could not launch the verified wxc-exec.exe; check that Windows permits this installed binary");
-      let child;
-      try {
-        child = deps.spawn(exe, args, {
-          cwd: path31.win32.join(prepared.root, "System32"),
-          env: minimalEnvironment(prepared.root),
-          windowsHide: true,
-          shell: false,
-          stdio: "pipe"
-        });
-      } catch {
-        reject(launchFailure());
-        return;
-      }
-      if (settings.workload)
-        settings.workload.started = true;
-      let stdout = "", output2 = "", length = 0, truncated = false, timedOut = false, launchError = false, streamError = false;
-      const tempPrefix = settings.tempMarker && settings.tempMarker + " ";
-      const unavailableLine = tempPrefix && "\n" + tempPrefix + workloadUnavailableToken + "\n";
-      let stdoutTail = "";
-      let firstLine = tempPrefix === void 0 ? void 0 : "";
-      let tempLine;
-      let stopTimer;
-      let stopped = false;
-      const controllerClosed = new AbortController();
-      const stop = () => {
-        if (stopTimer || stopped)
-          return;
-        try {
-          child.kill();
-        } catch {
-        }
-        stopTimer = setTimeout(() => {
-          stopped = true;
-          controllerClosed.abort();
-          settings.signal?.removeEventListener("abort", stop);
-          clearTimeout(timer);
-          child.unref();
-          reject(timedOut && !settings.probe ? processContainerWatchdogTimeout() : new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "PROCESS_CLEANUP_UNVERIFIED", "wxc-exec.exe did not close its process streams before the termination grace period expired"));
-          child.stdin.destroy();
-          child.stdout.destroy();
-          child.stderr.destroy();
-        }, processContainerTimeoutGraceMs);
-        stopTimer.unref();
-      };
-      const timeout = settings.deadline !== void 0 && !settings.probe ? Math.max(1, settings.deadline - Date.now()) + processContainerTimeoutGraceMs : probeMs;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        stop();
-      }, timeout);
-      timer.unref();
-      settings.signal?.addEventListener("abort", stop, { once: true });
-      const appendOutput = (text) => {
-        if (output2.length + text.length > settings.limit)
-          truncated = true;
-        output2 = (output2 + text).slice(-settings.limit);
-      };
-      const append = (stream) => (chunk) => {
-        if (settings.probe) {
-          length += Buffer.byteLength(chunk);
-          if (length > settings.limit) {
-            truncated = true;
-            stop();
-            return;
-          }
-        }
-        let text = String(chunk);
-        if (settings.probe && stream === "stdout")
-          stdout += text;
-        if (stream === "stdout" && unavailableLine) {
-          stdoutTail = (stdoutTail + text.slice(-unavailableLine.length)).slice(-unavailableLine.length);
-        }
-        if (stream === "stdout" && tempPrefix && firstLine !== void 0) {
-          const newline = text.indexOf("\n");
-          if (firstLine.length + (newline < 0 ? text.length : newline) <= tempLineLimit) {
-            if (newline < 0) {
-              firstLine += text;
-              return;
-            }
-            const line = firstLine + text.slice(0, newline);
-            if (line.startsWith(tempPrefix)) {
-              tempLine = line.slice(tempPrefix.length);
-              text = text.slice(newline + 1);
-              firstLine = "";
-            }
-          }
-          appendOutput(firstLine);
-          firstLine = void 0;
-        }
-        appendOutput(text);
-      };
-      if (!settings.probe) {
-        child.stdout.setEncoding("utf8");
-        child.stderr.setEncoding("utf8");
-      }
-      child.stdout.on("data", append("stdout"));
-      child.stderr.on("data", append("stderr"));
-      for (const stream of [child.stdout, child.stderr])
-        stream.on("error", () => {
-          streamError = true;
-          stop();
-        });
-      child.stdin.on("error", () => {
-      });
-      child.stdin.end();
-      child.once("error", () => {
-        launchError = true;
-      });
-      const registered = Promise.resolve().then(() => {
-        if (child.pid !== void 0)
-          return settings.onProcess?.(child, controllerClosed.signal);
-      }).catch((error62) => {
-        stop();
-        return { error: error62 };
-      });
-      child.once("close", async (code) => {
-        if (stopped)
-          return;
-        stopped = true;
-        controllerClosed.abort();
-        if (settings.workload) {
-          settings.workload.closed = true;
-          if (launchError && child.pid === void 0)
-            settings.workload.started = false;
-        }
-        clearTimeout(timer);
-        if (stopTimer)
-          clearTimeout(stopTimer);
-        settings.signal?.removeEventListener("abort", stop);
-        const registration = await registered;
-        if (registration) {
-          reject(registration.error);
-          return;
-        }
-        if (launchError) {
-          reject(launchFailure());
-          return;
-        }
-        if (streamError) {
-          reject(new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "TEST_EXECUTION_UNVERIFIED", "Could not capture wxc-exec.exe output"));
-          return;
-        }
-        if (firstLine !== void 0)
-          appendOutput(firstLine);
-        const redacted = redactDiagnostic(output2, {});
-        resolve2({
-          code,
-          stdout,
-          output: redacted.slice(-settings.limit),
-          truncated: truncated || redacted.length > settings.limit,
-          timedOut,
-          tempLine,
-          workloadUnavailable: unavailableLine !== void 0 && stdoutTail.endsWith(unavailableLine)
-        });
-      });
-    });
-  }
-  async function probe(prepared, signal, deadline) {
-    const result = await invoke(prepared, () => ["--probe"], { limit: probeBytes, probe: true, signal, deadline });
-    assertRunning(signal, deadline);
-    if (result.timedOut)
-      failProbe("timed out");
-    if (result.truncated)
-      failProbe("output exceeded its byte limit");
-    if (result.code !== 0)
-      failProbe(`exit code ${result.code ?? "unavailable"}${result.output ? ": " + redactExecutionDiagnostic(result.output) : ""}`);
-    const shape = external_exports.object({
-      tier: external_exports.string().optional(),
-      warnings: external_exports.array(external_exports.string()),
-      probes: external_exports.object({ baseContainerApiPresent: external_exports.boolean() }),
-      error: external_exports.unknown().optional()
-    });
-    let value;
-    try {
-      value = JSON.parse(result.stdout);
-    } catch {
-      failProbe("invalid JSON");
-    }
-    const parsed = shape.safeParse(value);
-    if (!parsed.success)
-      failProbe("invalid response fields");
-    const data = parsed.data;
-    if (!data.probes.baseContainerApiPresent && data.tier === void 0) {
-      const detail = typeof data.error === "string" ? redactExecutionDiagnostic(data.error) : "";
-      throw new BridgeError("WINDOWS_PROCESSCONTAINER_PSEC_UNAVAILABLE", "ProcessContainer requires Windows PSEC. For Linux workloads, Microsoft MXC WSLC requires WSL 3.0.5 or newer." + (detail ? " " + detail : ""));
-    }
-    if (!data.probes.baseContainerApiPresent || data.tier !== tier || data.error !== void 0) {
-      failProbe("the base-container tier was not confirmed");
-    }
-  }
-  return {
-    listIdentities: listProcessContainerIdentities,
-    async preflight(command2, settings) {
-      await probe(await deps.prepare(command2, settings), settings.signal);
-    },
-    async execute(command2, settings) {
-      assertRunning(settings.signal, settings.deadline);
-      const prepared = await deps.prepare(command2, settings);
-      await probe(prepared, settings.signal, settings.deadline);
-      const storage = {};
-      const workload = { started: false, closed: false };
-      let recorded = false;
-      let interrupted = false;
-      let teardown;
-      try {
-        const scratch = storage.scratch = await ownedDirectory3(prepared.temp, scratchPrefix);
-        const logDirectory = storage.log = await ownedDirectory3(prepared.state, logPrefix);
-        const log = path31.join(logDirectory.directory, "execution.log");
-        assertRunning(settings.signal, settings.deadline);
-        const containerId = randomUUID16().replaceAll("-", "");
-        const tempMarker = "black-gravity-temp-" + randomUUID16();
-        const sent = {};
-        let logError;
-        const result = await invoke(prepared, () => {
-          const timeout = Math.max(1, settings.deadline - Date.now());
-          const policy2 = makeProcessContainerPolicy(prepared, scratch.directory, settings.sandbox.network, timeout, containerId, tempMarker);
-          const json2 = JSON.stringify(policy2);
-          sent.policy = policy2;
-          sent.sha256 = createHash26("sha256").update(json2).digest("hex");
-          return ["--config-base64", Buffer.from(json2).toString("base64"), "--log-file", log];
-        }, {
-          limit: settings.sandbox.maxOutputChars,
-          probe: false,
-          signal: settings.signal,
-          deadline: settings.deadline,
-          tempMarker,
-          beforeLaunch: () => {
-            settings.onLaunch({ scratch, log: logDirectory });
-            recorded = true;
-          },
-          onProcess: settings.onProcess,
-          workload
-        }).finally(async () => {
-          if (workload.started && workload.closed) {
-            try {
-              teardown = parseProcessContainerTeardown(await readPrivateLog(log));
-            } catch (error62) {
-              logError = error62;
-            }
-          }
-        });
-        if (result.timedOut)
-          throw processContainerWatchdogTimeout();
-        assertRunning(settings.signal);
-        if (!teardown)
-          throw logError ?? invalidProcessContainerLog();
-        if (processContainerOutcome(teardown, result.code, settings.sandbox.network) === "timeout") {
-          throw new BridgeError("TASK_TIMEOUT", "Windows ProcessContainer reported a workload timeout");
-        }
-        const { policy, sha256: policySha256 } = sent;
-        if (!policy || !policySha256)
-          throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "No ProcessContainer policy was recorded for this execution");
-        if (result.workloadUnavailable) {
-          throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer could not start the Node.js workload or obtain its exit status");
-        }
-        const exitCode = windowsExitCode(result.code);
-        const processContainer = processContainerReceiptSchema.parse({
-          policy: { ...policy, process: { ...policy.process, env: policy.process.env.map((entry2) => entry2.split("=", 1)[0]) } },
-          policySha256,
-          mxcVersion: mxc.version,
-          executableSha256: mxc.exe.sha256,
-          node: prepared.node,
-          tier,
-          temp: verifiedTempReport(result.tempLine, scratch.directory, exitCode, result.output),
-          workloadCommandLine: prepared.commandLine
-        });
-        return { exitCode, output: result.output, truncated: result.truncated, processContainer };
-      } catch (error62) {
-        interrupted = error62 instanceof BridgeError && (error62.code === "TASK_CANCELLED" || error62.code === "TASK_TIMEOUT");
-        throw error62;
-      } finally {
-        if (!workload.started || teardown || workload.closed && await settings.confirmExit?.().catch(() => false)) {
-          try {
-            if (recorded)
-              settings.onExitConfirmed?.();
-            await removeStorage(storage, { scratch: prepared.temp, log: prepared.state });
-            if (recorded)
-              settings.onCleanup();
-          } catch (error62) {
-            if (!recorded || !interrupted)
-              throw error62;
-          }
-        }
-      }
-    }
-  };
-}
-var processContainerExecutor = createProcessContainerExecutor();
-
-// dist/src/wait-profiles.js
-var WAIT_MODES = ["background", "foreground"];
-var WAIT_MODE_REASONS = [
-  "verified-profile",
-  "unknown-client",
-  "version-below-minimum",
-  "invalid-client-version",
-  "missing-client-info"
-];
-var WAIT_MODE_PROFILES = [
-  {
-    client: "claude-code",
-    minimumVersion: "2.1.310",
-    mode: "background",
-    evidence: "Background wait command resumed by the host completion notice, verified with Claude Code 2.1.310."
-  }
-];
-var versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-function parseVersion(value) {
-  const match = versionPattern.exec(value);
-  if (!match)
-    return void 0;
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  const patch = Number(match[3]);
-  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
-    return void 0;
-  }
-  return [major, minor, patch];
-}
-function isVersionBelow(actual, minimum) {
-  if (actual[0] !== minimum[0])
-    return actual[0] < minimum[0];
-  if (actual[1] !== minimum[1])
-    return actual[1] < minimum[1];
-  return actual[2] < minimum[2];
-}
-function recommendWaitMode(client) {
-  if (!client || typeof client.name !== "string" || client.name.length === 0) {
-    return { recommendedMode: "foreground", reason: "missing-client-info" };
-  }
-  const profile = WAIT_MODE_PROFILES.find((entry2) => entry2.client === client.name);
-  if (!profile) {
-    return { recommendedMode: "foreground", reason: "unknown-client" };
-  }
-  if (typeof client.version !== "string" || client.version.length === 0) {
-    return { recommendedMode: "foreground", reason: "missing-client-info" };
-  }
-  const actual = parseVersion(client.version);
-  const minimum = parseVersion(profile.minimumVersion);
-  if (!actual || !minimum) {
-    return { recommendedMode: "foreground", reason: "invalid-client-version" };
-  }
-  if (isVersionBelow(actual, minimum)) {
-    return { recommendedMode: "foreground", reason: "version-below-minimum" };
-  }
-  return { recommendedMode: profile.mode, reason: "verified-profile" };
-}
-
-// dist/src/model-resolution.js
-var MODEL_ALIASES = ["flash", "argon"];
-var RESOLUTION_STATUSES = [
-  "resolved",
-  "cli-absent",
-  "list-unavailable",
-  "alias-not-listed",
-  "effort-unavailable",
-  "ambiguous"
-];
-var IDENTITY_STATUSES = ["not-observable", "unknown"];
-var SUFFIX_EFFORT_ORDER = ["low", "medium", "high", "xhigh"];
-var MODEL_ID_PATTERN2 = /^gemini-(\d+(?:\.\d+)*)-(flash|argon)-(low|medium|high|xhigh)$/;
-var MAX_OBSERVED_MODEL_CHARS = 256;
-function buildIdentity(cli) {
-  if (cli.installed && cli.version !== null && EFFECTIVE_MODEL_ABSENT_VERSIONS.includes(cli.version)) {
-    return {
-      model: "not-observable",
-      effort: "not-observable",
-      detail: "agy does not report the effective model or effort in this version; stream-json init.model only repeats the requested --model value and carries no effort field."
-    };
-  }
-  return {
-    model: "unknown",
-    effort: "unknown",
-    detail: "Effective model and effort observability is not verified for this CLI version; agy does not report the effective model or effort in checked versions, where stream-json init.model only repeats the requested --model value."
-  };
-}
-function aliasNotListedDetail(alias) {
-  if (alias === "argon") {
-    return "User-declared access to Argon is preserved, but this CLI does not list any gemini-<n>-argon-<effort> ID in agy models; no model ID was substituted or invented.";
-  }
-  return "This CLI does not list any gemini-<n>-flash-<effort> ID in agy models; no model ID was substituted or invented.";
-}
-function resolveModelAlias(input2) {
-  const base = {
-    alias: input2.alias,
-    requestedEffort: input2.effort,
-    effortEncoding: "model-id-suffix",
-    identity: buildIdentity(input2.cli)
-  };
-  if (!input2.cli.installed) {
-    return {
-      ...base,
-      status: "cli-absent",
-      modelId: null,
-      candidates: [],
-      availableEfforts: [],
-      detail: "Antigravity CLI (agy) is not installed or could not be queried; cannot resolve model alias."
-    };
-  }
-  if (input2.models === null) {
-    return {
-      ...base,
-      status: "list-unavailable",
-      modelId: null,
-      candidates: [],
-      availableEfforts: [],
-      detail: input2.listError?.code ? `Could not list models from agy (${input2.listError.code}); cannot resolve model alias.` : "Could not list models from agy; cannot resolve model alias.",
-      ...input2.listError?.code ? { errorCode: input2.listError.code } : {}
-    };
-  }
-  const candidateIds = /* @__PURE__ */ new Set();
-  const families = /* @__PURE__ */ new Map();
-  for (const model of input2.models) {
-    const match = MODEL_ID_PATTERN2.exec(model.id);
-    if (!match)
-      continue;
-    const version3 = match[1];
-    const alias = match[2];
-    const effort = match[3];
-    if (alias !== input2.alias)
-      continue;
-    candidateIds.add(model.id);
-    let efforts2 = families.get(version3);
-    if (!efforts2) {
-      efforts2 = /* @__PURE__ */ new Map();
-      families.set(version3, efforts2);
-    }
-    if (!efforts2.has(effort)) {
-      efforts2.set(effort, model.id);
-    }
-  }
-  const candidates = Array.from(candidateIds).sort();
-  if (families.size === 0) {
-    return {
-      ...base,
-      status: "alias-not-listed",
-      modelId: null,
-      candidates: [],
-      availableEfforts: [],
-      detail: aliasNotListedDetail(input2.alias)
-    };
-  }
-  if (families.size > 1) {
-    const versions = Array.from(families.keys()).sort();
-    return {
-      ...base,
-      status: "ambiguous",
-      modelId: null,
-      candidates,
-      availableEfforts: [],
-      detail: `Multiple ${input2.alias} model versions are listed (${versions.join(", ")}); refusing to select one automatically.`
-    };
-  }
-  const [version2, efforts] = Array.from(families.entries())[0];
-  const availableEfforts = SUFFIX_EFFORT_ORDER.filter((effort) => efforts.has(effort));
-  const resolvedId = input2.effort === "max" ? void 0 : efforts.get(input2.effort);
-  if (resolvedId === void 0) {
-    return {
-      ...base,
-      status: "effort-unavailable",
-      modelId: null,
-      candidates,
-      availableEfforts,
-      detail: `Requested effort "${input2.effort}" is not available for ${input2.alias} (version ${version2}); available efforts: ${availableEfforts.join(", ")}. Refusing to downgrade effort or substitute another model.`
-    };
-  }
-  return {
-    ...base,
-    status: "resolved",
-    modelId: resolvedId,
-    candidates,
-    availableEfforts,
-    detail: `Resolved ${input2.alias} (${input2.effort}) to listed model ID ${resolvedId}.`
-  };
-}
-function classifyInitModel(requested, initModel) {
-  if (typeof initModel !== "string") {
-    return { observed: { model: null, status: "not-observable" }, echo: false, mismatch: false };
-  }
-  const trimmed = initModel.trim();
-  if (!trimmed) {
-    return { observed: { model: null, status: "not-observable" }, echo: false, mismatch: false };
-  }
-  if (requested !== null && trimmed === requested) {
-    return { observed: { model: null, status: "not-observable" }, echo: true, mismatch: false };
-  }
-  return {
-    observed: { model: trimmed.slice(0, MAX_OBSERVED_MODEL_CHARS), status: "observed" },
-    echo: false,
-    mismatch: requested !== null
-  };
-}
-function evaluateModelProof(execution) {
-  if (execution.observed.status === "not-observable" || execution.observed.model === null) {
-    return {
-      verdict: "not-observable",
-      detail: "Effective model identity is not observable; model proof is neither established nor failed."
-    };
-  }
-  if (execution.requested.model === null) {
-    return {
-      verdict: "no-request",
-      detail: `Observed model "${execution.observed.model}" was reported when no specific model was requested.`
-    };
-  }
-  if (execution.observed.model === execution.requested.model) {
-    return {
-      verdict: "not-observable",
-      detail: `Observed value "${execution.observed.model}" matches the requested model, cannot be distinguished from an echo, and is not proof.`
-    };
-  }
-  return {
-    verdict: "mismatch",
-    detail: `Model proof failed: requested "${execution.requested.model}", but observed "${execution.observed.model}".`
-  };
-}
-
-// dist/src/output-schemas.js
-var hash2 = external_exports.string().regex(/^[a-f0-9]{64}$/);
-var id = external_exports.string().uuid();
-var count2 = external_exports.number().int().nonnegative();
-var deniedReadsSchema2 = external_exports.object({
-  total: count2,
-  items: external_exports.array(external_exports.object({
-    toolName: external_exports.string().max(128),
-    path: external_exports.string().max(1e3).optional(),
-    reason: external_exports.string().max(500)
-  }).strict()).max(50)
-}).strict();
-var timestamp = external_exports.string().datetime();
-var status = external_exports.enum(["queued", "starting", "running", "streaming", "completed", "failed", "cancelled", "timeout"]);
-var verificationStatus = external_exports.enum(["passed", "failed", "unverified"]);
-var portableNodeIdentity = external_exports.object({ buildId: external_exports.string(), nodeVersion: external_exports.string(), libuvVersion: external_exports.string(), sha256: hash2 }).strict();
-var antiAiCraftStatusSchema = external_exports.object({
-  enabled: external_exports.literal(true),
-  source: external_exports.enum(["bundled", "override"]),
-  ready: external_exports.boolean(),
-  revision: external_exports.string().regex(/^[a-f0-9]{40}$/).optional(),
-  version: external_exports.string().optional(),
-  manifestSha256: hash2.optional(),
-  expectedManifestSha256: hash2.optional(),
-  files: count2.optional(),
-  totalBytes: count2.optional(),
-  skills: external_exports.array(external_exports.string()).optional(),
-  permanent: external_exports.array(external_exports.string()).optional(),
-  optOutRejected: external_exports.literal(true).optional(),
-  migration: external_exports.string().optional(),
-  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
-}).strict();
-var testEvidenceSchema = external_exports.object({
-  command: external_exports.string(),
-  exitCode: external_exports.number().int().min(0).max(4294967295),
-  output: external_exports.string(),
-  sha256: hash2,
-  beforeSha256: hash2.optional(),
-  recordedAt: timestamp,
-  source: external_exports.enum(["client-reported", "agy-tool", "windows-executor", "linux-executor"]),
-  treeSha256: hash2.optional(),
-  beforeTreeSha256: hash2.optional(),
-  executionError: external_exports.string().optional(),
-  truncated: external_exports.boolean().optional(),
-  attempt: count2.optional(),
-  testTaskId: id.optional(),
-  sandbox: external_exports.enum(["agy-native-requested", "windows-lpac", "windows-processcontainer", "linux-bwrap"]).optional(),
-  sandboxSelection: sandboxSelectionSchema.optional(),
-  sandboxPolicySha256: hash2.optional(),
-  portableNode: portableNodeIdentity.optional(),
-  processContainer: processContainerReceiptSchema.optional()
-}).strict();
-var verification = external_exports.object({
-  sha256: hash2,
-  checkedAt: timestamp,
-  status: verificationStatus,
-  checks: external_exports.array(external_exports.object({ criterionId: external_exports.string(), status: verificationStatus, observation: external_exports.string() }).strict()),
-  review: external_exports.object({ source: external_exports.literal("client-reported"), evidence: external_exports.array(reviewEvidenceSchema) }).strict(),
-  fileHashes: external_exports.record(external_exports.string(), hash2.nullable())
-}).strict();
-var tokenUsage = external_exports.object({
-  scope: external_exports.literal("task"),
-  source: external_exports.enum(["session-total", "session-delta", "local-executor", "unavailable"]),
-  counters: usageCountersSchema,
-  available: external_exports.boolean(),
-  partial: external_exports.boolean(),
-  warnings: external_exports.array(external_exports.string())
-}).strict();
-var report = external_exports.discriminatedUnion("role", [
-  external_exports.object({ role: external_exports.literal("planner"), source: external_exports.literal("agy-reported"), data: plannerReportSchema }).strict(),
-  external_exports.object({ role: external_exports.literal("reviewer"), source: external_exports.enum(["agy-reported", "opencode-reported"]), data: reviewerReportSchema, citationsChecked: external_exports.literal(true) }).strict()
-]);
-var taskRecordSchema = external_exports.object({
-  group: external_exports.lazy(() => groupAssignmentSchema).optional(),
-  memory: external_exports.array(external_exports.lazy(() => memorySummarySchema)).max(8).optional(),
-  deliveryMode: deliveryModeSchema.optional(),
-  providedSkills: stagedSkillsSchema.optional(),
-  taskId: id,
-  workingDirectory: external_exports.string(),
-  status,
-  createdAt: timestamp,
-  prompt: external_exports.string().optional(),
-  sessionId: external_exports.string().optional(),
-  pid: external_exports.number().int().positive().optional(),
-  model: external_exports.string().optional(),
-  startedAt: timestamp.optional(),
-  completedAt: timestamp.optional(),
-  exitCode: external_exports.number().int().nullable().optional(),
-  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional(),
-  usage: external_exports.unknown().optional(),
-  result: external_exports.unknown().optional(),
-  copyDirectory: external_exports.string().optional(),
-  includedFiles: external_exports.array(external_exports.string()).optional(),
-  integratedAt: timestamp.optional(),
-  discardedAt: timestamp.optional(),
-  mode: external_exports.enum(["write", "read-only"]).optional(),
-  tests: external_exports.array(testEvidenceSchema).optional(),
-  acceptanceCriteria: external_exports.array(criterionSchema).optional(),
-  verification: verification.optional(),
-  role: roleSchema.optional(),
-  report: report.optional(),
-  usageIsResume: external_exports.boolean().optional(),
-  usageBaseline: usageCountersSchema.optional(),
-  tokenUsage: tokenUsage.optional(),
-  usageProvenance: external_exports.literal("local-executor").optional(),
-  lastObservedCliUsage: usageCountersSchema.optional(),
-  handoff: handoffSchema.optional(),
-  comparison: comparisonSchema.optional(),
-  roleDefinition: roleDefinitionSchema.optional(),
-  continuationTaskId: id.optional(),
-  parentTaskId: id.optional(),
-  providedSkillSummaries: external_exports.array(external_exports.object({ name: external_exports.string(), sha256: external_exports.string().regex(/^[a-f0-9]{64}$/), fileCount: count2 }).strict()).max(8).optional(),
-  effort: effortSchema.optional(),
-  outputSchema: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
-  artifactPaths: external_exports.array(external_exports.string()).optional(),
-  structuredResult: external_exports.object({ value: external_exports.unknown(), sha256: hash2 }).strict().optional(),
-  artifacts: external_exports.array(external_exports.object({ path: external_exports.string(), sha256: hash2, bytes: count2 }).strict()).optional(),
-  structuredResultSha256: hash2.optional(),
-  artifactCount: count2.optional(),
-  agentPolicy: resolvedAgentPolicySchema.optional(),
-  agentPolicyReceipt: external_exports.object({ sha256: hash2, decisionCount: count2, deniedCount: count2, deniedReadCount: count2.optional() }).strict().optional(),
-  deniedReads: deniedReadsSchema2.optional(),
-  toolErrors: deniedReadsSchema2.optional(),
-  openCodeCredentialCheck: openCodeCredentialCheckSchema.optional(),
-  processCleanup: external_exports.object({ verified: external_exports.boolean(), spawnedAt: timestamp, checkedAt: timestamp, remaining: count2, containment: external_exports.enum(["contained", "tracked", "none"]).optional(), start: external_exports.string().min(1).max(64).optional() }).strict().optional(),
-  craft: external_exports.object({ revision: external_exports.string(), manifestSha256: hash2, permanent: external_exports.array(external_exports.string()), catalog: external_exports.array(external_exports.string()) }).strict().optional(),
-  craftLoad: craftLoadSchema.optional()
-}).strict();
-var waitCommandSchema = external_exports.object({ argv: external_exports.array(external_exports.string().min(1)).min(5).max(37), sh: external_exports.string().min(1), recommendedMode: external_exports.enum(WAIT_MODES), reason: external_exports.enum(WAIT_MODE_REASONS) }).strict();
-var task = external_exports.object({ task: taskRecordSchema }).strict();
-var startedTask = external_exports.object({ task: taskRecordSchema, waitCommand: waitCommandSchema.optional() }).strict();
-var file2 = external_exports.object({ status: external_exports.enum(["A", "M", "D"]), path: external_exports.string() }).strict();
-var fileSummary = file2.extend({ insertions: count2.nullable(), deletions: count2.nullable(), binary: external_exports.boolean() });
-var previewShape = {
-  files: external_exports.array(file2),
-  fileSummaries: external_exports.array(fileSummary),
-  summary: external_exports.object({ filesChanged: count2, added: count2, modified: count2, deleted: count2, insertions: count2, deletions: count2, binaryFiles: count2 }).strict(),
-  patch: external_exports.string(),
-  sha256: hash2,
-  sourceDirectory: external_exports.string(),
-  copyDirectory: external_exports.string(),
-  encodingWarnings: external_exports.array(external_exports.string()).optional()
-};
-var chunkShape = {
-  text: external_exports.string(),
-  offset: count2,
-  length: count2,
-  totalLength: count2,
-  nextOffset: count2,
-  hasMore: external_exports.boolean(),
-  contentSha256: hash2,
-  offsetUnit: external_exports.literal("utf16-code-units")
-};
-var usageRow = external_exports.object({ taskId: id, sessionId: external_exports.string().nullable(), model: external_exports.string().nullable(), status, ...tokenUsage.shape }).strict();
-var sandboxPolicySnapshot = external_exports.object({ version: external_exports.literal(1), policy: sandboxPolicySchema, sha256: hash2 }).strict();
-var capabilityObservation = external_exports.enum(CAPABILITY_OBSERVATIONS);
-var capabilitySource = external_exports.enum(CAPABILITY_SOURCES);
-var capabilityEntry = external_exports.object({ status: capabilityObservation, source: capabilitySource, detail: external_exports.string() }).strict();
-var editToolRestriction = external_exports.object({
-  tool: external_exports.string(),
-  restriction: external_exports.string(),
-  status: capabilityObservation,
-  source: external_exports.literal("recorded"),
-  verifiedVersions: external_exports.array(external_exports.string()),
-  bridgeMitigation: external_exports.string()
-}).strict();
-var registryCapabilitiesSchema = external_exports.object(Object.fromEntries(REGISTRY_CAPABILITIES.map((key) => [key, capabilityEntry]))).strict();
-var cliCapabilityRecord = external_exports.object({
-  cli: external_exports.literal("agy"),
-  adapterId: external_exports.string(),
-  adapterVersion: external_exports.string(),
-  installed: external_exports.boolean(),
-  version: external_exports.string().nullable(),
-  platform: external_exports.string(),
-  arch: external_exports.string(),
-  queriedWith: external_exports.array(external_exports.string()),
-  capabilities: registryCapabilitiesSchema,
-  effectiveModel: capabilityEntry,
-  editToolRestrictions: external_exports.array(editToolRestriction),
-  error: external_exports.string().optional()
-}).strict();
-var modelResolutionSchema = external_exports.object({
-  alias: external_exports.enum(MODEL_ALIASES),
-  requestedEffort: effortSchema,
-  status: external_exports.enum(RESOLUTION_STATUSES),
-  modelId: external_exports.string().nullable(),
-  candidates: external_exports.array(external_exports.string()),
-  availableEfforts: external_exports.array(effortSchema),
-  effortEncoding: external_exports.literal("model-id-suffix"),
-  detail: external_exports.string(),
-  identity: external_exports.object({
-    model: external_exports.enum(IDENTITY_STATUSES),
-    effort: external_exports.enum(IDENTITY_STATUSES),
-    detail: external_exports.string()
-  }).strict(),
-  errorCode: external_exports.string().optional()
-}).strict();
-var quarantinedTaskSchema = external_exports.object({
-  taskId: id,
-  reason: external_exports.enum(QUARANTINE_REASONS)
-}).strict();
-var executorStatusSchema = external_exports.object({
-  provider: external_exports.string(),
-  adapterId: external_exports.string().optional(),
-  adapterVersion: external_exports.string().optional(),
-  primary: external_exports.boolean(),
-  available: external_exports.boolean(),
-  reason: external_exports.string().optional(),
-  version: external_exports.string().optional()
-}).strict();
-var executionCapabilitySupport = external_exports.enum(["supported", "unsupported", "unknown"]);
-var executionCapabilitiesSchema = external_exports.object({
-  read: executionCapabilitySupport.optional(),
-  write: executionCapabilitySupport.optional(),
-  sandbox: executionCapabilitySupport.optional(),
-  network: executionCapabilitySupport.optional(),
-  skills: executionCapabilitySupport.optional(),
-  resources: executionCapabilitySupport.optional(),
-  structuredOutput: executionCapabilitySupport.optional(),
-  cancel: executionCapabilitySupport.optional(),
-  resume: executionCapabilitySupport.optional(),
-  observableUsage: executionCapabilitySupport.optional(),
-  modelList: executionCapabilitySupport.optional()
-}).strict();
-var successOutputSchemas = {
-  black_gravity_wait_many: external_exports.object({ ready: external_exports.boolean(), timedOut: external_exports.boolean(), hasMoreMessages: external_exports.boolean(), tasks: external_exports.array(jointWaitTaskSchema).max(32), waitCommand: waitCommandSchema.optional() }).strict(),
-  black_gravity_workflow_result: external_exports.object({
-    groupId: id,
-    finalNode: external_exports.string(),
-    taskId: id,
-    outputSha256: hash2,
-    summary: external_exports.string().max(2e3).optional(),
-    reference: external_exports.object({ tool: external_exports.literal("black_gravity_read_result"), taskId: id, contentSha256: hash2 }).strict()
-  }).strict(),
-  black_gravity_peer_receipts: peerReceiptsPageSchema,
-  black_gravity_group_create: external_exports.object({ group: groupSummarySchema }).strict(),
-  black_gravity_group_start: external_exports.object({ group: groupSummarySchema, waitCommand: waitCommandSchema.optional() }).strict(),
-  black_gravity_group_status: external_exports.object({ group: groupSummarySchema }).strict(),
-  black_gravity_groups: external_exports.object({ groups: external_exports.array(groupSummarySchema).max(100) }).strict(),
-  black_gravity_group_wait: external_exports.object({ group: groupSummarySchema, ready: external_exports.boolean(), timedOut: external_exports.boolean(), hasMoreMessages: external_exports.boolean(), tasks: external_exports.array(jointWaitTaskSchema).max(32) }).strict(),
-  black_gravity_group_cancel: external_exports.object({ group: groupSummarySchema }).strict(),
-  black_gravity_memory_list: external_exports.object({ memories: external_exports.array(memorySummarySchema), limits: external_exports.object({ maxEntries: count2, maxBytes: count2, maxEntryBytes: count2 }).strict() }).strict(),
-  black_gravity_memory_read: external_exports.object({ memory: memorySummarySchema, ...chunkShape }).strict(),
-  black_gravity_memory_write: external_exports.object({ memory: memorySummarySchema }).strict(),
-  black_gravity_memory_remove: external_exports.object({ removed: external_exports.literal(true) }).strict(),
-  black_gravity_health: external_exports.object({
-    toolProfile: toolProfileSchema.optional(),
-    approvalMode: external_exports.enum(["auto", "ask"]).optional(),
-    configurationIssues: external_exports.array(external_exports.object({ variable: external_exports.string(), index: count2.optional(), reason: external_exports.enum(["invalid-json", "not-a-list", "too-many-entries", "not-a-string", "not-absolute", "not-found", "access-denied", "not-a-directory", "volume-root", "unresolvable", "not-an-object", "legacy-format", "invalid-format", "invalid-name", "forbidden-name", "invalid-pattern", "invalid-entry", "duplicate", "too-large", "unsafe-file", "link", "not-directory", "unusable", "opt-out-unsupported", "legacy-state-busy", "legacy-state-conflict", "legacy-state-migration-failed"]) }).strict()).optional(),
-    maintenanceIssues: external_exports.array(external_exports.object({ operation: external_exports.literal("copy-cleanup"), code: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), since: external_exports.string(), failures: count2 }).strict()).optional(),
-    quarantinedTasks: external_exports.array(quarantinedTaskSchema).optional(),
-    installed: external_exports.boolean(),
-    path: external_exports.string(),
-    version: external_exports.string().optional(),
-    authenticated: external_exports.boolean().nullable(),
-    capabilities: external_exports.object({
-      structuredOutput: external_exports.boolean(),
-      streaming: external_exports.boolean(),
-      sandbox: external_exports.boolean(),
-      readOnlyMode: external_exports.boolean(),
-      models: external_exports.boolean(),
-      modelSelection: external_exports.boolean(),
-      resume: external_exports.boolean(),
-      sessionsList: external_exports.boolean(),
-      cancel: external_exports.boolean()
-    }).strict(),
-    error: external_exports.string().optional(),
-    integrationApproval: external_exports.object({
-      available: external_exports.boolean(),
-      mode: external_exports.enum(["auto", "ask"]).optional(),
-      method: external_exports.enum(["automatic", "mcp-form-elicitation", "project-preauthorization-or-mcp-form"]),
-      preauthorizedProjectCount: count2.optional()
-    }).strict(),
-    bridgeLimitations: external_exports.object({
-      interactiveReplies: external_exports.object({ available: external_exports.literal(false), reason: external_exports.string() }).strict(),
-      preflightTokenCount: external_exports.object({ available: external_exports.literal(false), exactTokens: external_exports.null(), reason: external_exports.string() }).strict()
-    }).strict().optional(),
-    windowsRuntime: external_exports.object({
-      requestedMode: external_exports.enum(["system", "portable"]),
-      supported: external_exports.boolean(),
-      ready: external_exports.boolean(),
-      buildId: external_exports.string(),
-      nodeVersion: external_exports.string(),
-      libuvVersion: external_exports.string(),
-      sha256: hash2.nullable(),
-      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
-    }).strict().optional(),
-    testExecutor: external_exports.object({
-      selected: external_exports.enum(TEST_EXECUTORS),
-      explicit: external_exports.boolean(),
-      linuxBwrap: external_exports.object({
-        available: external_exports.boolean(),
-        path: external_exports.string().optional(),
-        version: external_exports.string().optional(),
-        code: external_exports.string().optional(),
-        reason: external_exports.string().optional()
-      }).strict().optional()
-    }).strict().optional(),
-    antiAiCraft: antiAiCraftStatusSchema.optional(),
-    executors: external_exports.array(executorStatusSchema).optional(),
-    waitCommand: waitCommandSchema.optional()
-  }).strict(),
-  black_gravity_list_models: external_exports.object({ models: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() }).strict()) }).strict(),
-  black_gravity_capabilities: external_exports.object({
-    clis: external_exports.array(cliCapabilityRecord),
-    executors: external_exports.array(executorStatusSchema.extend({ capabilities: executionCapabilitiesSchema }).strict()).optional()
-  }).strict(),
-  black_gravity_resolve_model: external_exports.object({ resolution: modelResolutionSchema }).strict(),
-  black_gravity_get_agent_policy: external_exports.object({ allowedTools: nativeToolsSchema, mcpServers: external_exports.array(external_exports.object({ id: external_exports.string(), description: external_exports.string().nullable(), nativeServerName: external_exports.string(), tools: external_exports.array(mcpCatalogToolSchema) }).strict()).max(20) }).strict(),
-  black_gravity_get_model: external_exports.object({ model: external_exports.string().nullable(), provider: external_exports.string().optional() }).strict(),
-  black_gravity_get_sandbox_policy: sandboxPolicySnapshot,
-  black_gravity_roles: external_exports.object({ roles: external_exports.array(external_exports.object({
-    name: roleSchema,
-    baseRole: builtinRoleSchema,
-    description: external_exports.string().nullable(),
-    custom: external_exports.boolean(),
-    instructionChars: count2,
-    defaultModel: external_exports.string().nullable().optional(),
-    defaultEffort: effortSchema.optional(),
-    defaultTimeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
-    defaultDeliveryMode: deliveryModeSchema.optional(),
-    defaultIncludePaths: external_exports.array(external_exports.string()).optional(),
-    defaultArtifactPaths: external_exports.array(external_exports.string()).optional(),
-    defaultSkillSummaries: external_exports.array(external_exports.object({ name: external_exports.string(), sha256: hash2, resourceCount: count2 }).strict()).optional(),
-    defaultMemory: external_exports.lazy(() => memorySelectionSchema).optional(),
-    defaultAllowedTools: nativeToolsSchema.optional(),
-    defaultMcpServers: mcpSelectionSchema.optional(),
-    outputSchemaSha256: hash2.optional()
-  }).strict()) }).strict(),
-  black_gravity_set_model: external_exports.object({ model: external_exports.string().nullable(), provider: external_exports.string().optional() }).strict(),
-  black_gravity_set_sandbox_policy: sandboxPolicySnapshot,
-  black_gravity_usage: external_exports.object({
-    scope: external_exports.literal("retained-tasks"),
-    taskCount: count2,
-    measuredTaskCount: count2,
-    counters: usageCountersSchema,
-    byTask: external_exports.array(usageRow),
-    byModel: external_exports.array(external_exports.object({ model: external_exports.string().nullable(), taskCount: count2, counters: usageCountersSchema }).strict()),
-    bySession: external_exports.array(external_exports.object({ sessionId: external_exports.string(), taskCount: count2, counters: usageCountersSchema, observedCumulative: usageCountersSchema.nullable() }).strict())
-  }).strict(),
-  black_gravity_list_project_files: external_exports.object({ files: external_exports.array(external_exports.string()) }).strict(),
-  black_gravity_run: startedTask,
-  black_gravity_dispatch: external_exports.object({ task: taskRecordSchema, executor: external_exports.object({ provider: external_exports.string(), adapterId: external_exports.string(), adapterVersion: external_exports.string() }).strict(), waitCommand: waitCommandSchema.optional() }).strict(),
-  black_gravity_resume: startedTask,
-  black_gravity_handoff: startedTask,
-  black_gravity_context: external_exports.object({
-    taskId: id,
-    treeSha256: hash2,
-    role: roleSchema,
-    report: report.nullable(),
-    handoff: handoffSchema.nullable(),
-    acceptanceCriteria: external_exports.array(criterionSchema),
-    includedFiles: external_exports.array(external_exports.string())
-  }).strict(),
-  black_gravity_compare: external_exports.object({
-    comparisonId: id,
-    taskIds: external_exports.array(id),
-    models: comparisonSchema.shape.models,
-    startErrors: comparisonSchema.shape.startErrors,
-    waitCommand: waitCommandSchema.optional()
-  }).strict(),
-  black_gravity_comparison: comparisonSchema.extend({
-    ready: external_exports.boolean(),
-    complete: external_exports.boolean(),
-    missingModels: external_exports.array(external_exports.string()),
-    contextStale: external_exports.boolean(),
-    opinions: external_exports.array(external_exports.object({
-      taskId: id,
-      model: external_exports.string(),
-      status,
-      contextMatches: external_exports.boolean().nullable(),
-      report: report.nullable(),
-      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().nullable(),
-      tokenUsage: tokenUsage.optional()
-    }).strict()),
-    findings: external_exports.array(comparisonFindingSchema),
-    warnings: external_exports.array(external_exports.string())
-  }).strict(),
-  black_gravity_preview: external_exports.object({
-    ...previewShape,
-    patch: external_exports.string().optional(),
-    patchLength: count2,
-    tests: external_exports.array(testEvidenceSchema.extend({ stale: external_exports.boolean() })),
-    verification: verification.extend({ stale: external_exports.boolean() }).nullable()
-  }).strict(),
-  black_gravity_read_patch: external_exports.object({ taskId: id, sha256: hash2, path: external_exports.string().nullable(), ...chunkShape }).strict(),
-  black_gravity_read_result: external_exports.object({
-    ready: external_exports.boolean(),
-    taskId: id,
-    status,
-    text: external_exports.string().optional(),
-    offset: count2.optional(),
-    length: count2.optional(),
-    totalLength: count2.optional(),
-    nextOffset: count2.optional(),
-    hasMore: external_exports.boolean().optional(),
-    contentSha256: hash2.optional(),
-    offsetUnit: external_exports.literal("utf16-code-units").optional()
-  }).strict().refine((value) => !value.ready || Object.keys(chunkShape).every((key) => value[key] !== void 0), "Ready results require all chunk fields").meta({ allOf: [{ if: { properties: { ready: { const: true } }, required: ["ready"] }, then: { required: Object.keys(chunkShape) } }] }),
-  black_gravity_verify: verification,
-  black_gravity_test: task,
-  black_gravity_record_test: testEvidenceSchema,
-  black_gravity_integrate: external_exports.object({ ...previewShape, restoredByteOrderMarks: external_exports.array(external_exports.string()).optional(), leftoverFiles: external_exports.array(external_exports.string()).optional() }).strict(),
-  black_gravity_discard: task,
-  black_gravity_cleanup: external_exports.object({ discardedTaskIds: external_exports.array(id) }).strict(),
-  black_gravity_status: task,
-  black_gravity_tasks: external_exports.object({
-    tasks: external_exports.array(taskRecordSchema),
-    quarantinedTasks: external_exports.array(quarantinedTaskSchema).optional()
-  }).strict(),
-  black_gravity_events: external_exports.object({
-    events: external_exports.array(external_exports.object({ taskId: id, sequence: external_exports.number().int().positive(), timestamp, type: external_exports.string(), data: external_exports.unknown(), raw: external_exports.unknown().optional() }).strict()),
-    nextCursor: count2,
-    oldestAvailable: external_exports.number().int().positive(),
-    truncated: external_exports.boolean()
-  }).strict(),
-  black_gravity_result: external_exports.object({
-    task: taskRecordSchema,
-    ready: external_exports.boolean(),
-    resultAvailable: external_exports.boolean().optional(),
-    reportAvailable: external_exports.boolean().optional(),
-    includedFileCount: count2.optional(),
-    handoffAvailable: external_exports.boolean().optional(),
-    roleDefinitionAvailable: external_exports.boolean().optional(),
-    structuredResultAvailable: external_exports.boolean().optional(),
-    artifactCount: count2.optional()
-  }).strict(),
-  black_gravity_wait: external_exports.object({
-    taskId: id,
-    status,
-    ready: external_exports.boolean(),
-    timedOut: external_exports.boolean(),
-    tokenUsage: tokenUsage.optional(),
-    deliveryMode: deliveryModeSchema.optional(),
-    cursorReset: external_exports.boolean().optional(),
-    messages: external_exports.array(bridgeMessageSchema).max(50).optional(),
-    events: external_exports.array(external_exports.object({ taskId: id, sequence: external_exports.number().int().positive(), timestamp, type: external_exports.string(), data: external_exports.unknown(), raw: external_exports.unknown().optional() }).strict()).optional(),
-    continuationTaskId: id.optional(),
-    continuationPending: external_exports.boolean().optional(),
-    nextCursor: count2,
-    oldestAvailable: external_exports.number().int().positive(),
-    truncated: external_exports.boolean()
-  }).strict().refine((value) => value.deliveryMode === "messages" ? Array.isArray(value.messages) && value.events === void 0 : Array.isArray(value.events) && value.messages === void 0, "Delivery mode must match its payload").meta({ anyOf: [
-    { properties: { deliveryMode: { const: "messages" } }, required: ["deliveryMode", "messages"], not: { required: ["events"] } },
-    { properties: { deliveryMode: { const: "events" } }, required: ["events"], not: { required: ["messages"] } }
-  ] }),
-  black_gravity_set_delivery_mode: external_exports.object({ taskId: id, deliveryMode: deliveryModeSchema }).strict(),
-  black_gravity_cancel: task,
-  black_gravity_sessions: external_exports.object({ sessions: external_exports.array(external_exports.object({ sessionId: external_exports.string(), taskIds: external_exports.array(id) }).strict()), scope: external_exports.literal("local bridge state") }).strict(),
-  black_gravity_send_message: external_exports.object({
-    receipt: external_exports.object({
-      messageId: id,
-      taskId: id,
-      state: external_exports.enum(["queued", "sent", "failed", "cancelled"]),
-      continuationTaskId: id.optional(),
-      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
-    }).strict()
-  }).strict(),
-  black_gravity_read_structured_result: external_exports.object({
-    taskId: id,
-    ...chunkShape
-  }).strict(),
-  black_gravity_artifacts: external_exports.object({
-    taskId: id,
-    artifacts: external_exports.array(external_exports.object({
-      path: external_exports.string(),
-      sha256: hash2,
-      bytes: count2
-    }).strict())
-  }).strict(),
-  black_gravity_read_artifact: external_exports.object({
-    taskId: id,
-    path: external_exports.string(),
-    sha256: hash2,
-    bytes: count2,
-    offset: count2,
-    nextOffset: count2,
-    hasMore: external_exports.boolean(),
-    encoding: external_exports.literal("base64"),
-    content: external_exports.string(),
-    offsetUnit: external_exports.literal("bytes")
-  }).strict()
-};
-var errorResponse = external_exports.object({ error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict() }).strict();
-function withError(schema) {
-  const error62 = schema.shape.error ? external_exports.union([schema.shape.error, errorResponse.shape.error]) : errorResponse.shape.error;
-  return external_exports.object(schema.shape).partial().extend({ error: error62.optional() }).strict().superRefine((value, context) => {
-    const checked = (typeof value.error === "object" && value.error !== null ? errorResponse : schema).safeParse(value);
-    if (!checked.success)
-      context.addIssue({ code: "custom", message: "Response must match the success or error contract" });
-  }).meta({ anyOf: [external_exports.toJSONSchema(schema), external_exports.toJSONSchema(errorResponse)] });
-}
-var outputSchemas = Object.fromEntries(Object.entries(successOutputSchemas).map(([name, schema]) => [name, withError(schema)]));
-
-// dist/src/tool-annotations.js
-var TOOL_ANNOTATIONS = {
-  black_gravity_health: { title: "Check Antigravity CLI", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  black_gravity_list_models: { title: "List Antigravity models", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  black_gravity_capabilities: { title: "Report CLI capabilities", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  black_gravity_resolve_model: { title: "Resolve Flash or Argon model ID", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  black_gravity_get_model: { title: "Get selected model", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_get_sandbox_policy: { title: "Get Windows test sandbox policy", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_usage: { title: "Read observed token usage", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_list_project_files: { title: "List files eligible for a project copy", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_set_model: { title: "Select Antigravity model", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-  black_gravity_set_sandbox_policy: { title: "Set Windows test sandbox policy", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  black_gravity_roles: { title: "List configured task roles", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_get_agent_policy: { title: "List delegated tool ceilings", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_memory_list: { title: "List private project memory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_memory_read: { title: "Read private memory in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_memory_write: { title: "Write reviewed private memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  black_gravity_memory_remove: { title: "Remove private memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  black_gravity_workflow_result: { title: "Read the validated workflow synthesis", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_peer_receipts: { title: "Inspect compact peer delivery receipts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_group_create: { title: "Create a dependency group", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_group_start: { title: "Start or resume a dependency group", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-  black_gravity_group_status: { title: "Inspect group state", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_groups: { title: "List retained groups", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_group_wait: { title: "Wait for compact group progress", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_group_cancel: { title: "Cancel a dependency group", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_wait_many: { title: "Wait for several tasks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_run: { title: "Run Antigravity task", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_dispatch: { title: "Dispatch task to a selected executor", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_resume: { title: "Resume Antigravity conversation", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_context: { title: "Inspect role handoff context", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_handoff: { title: "Transfer work to another role", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_compare: { title: "Request independent model opinions", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_comparison: { title: "Compare model review evidence", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_preview: { title: "Preview isolated changes", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_read_patch: { title: "Read patch by file or chunk", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_read_result: { title: "Read result in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_verify: { title: "Verify task acceptance criteria", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_test: { title: "Run tests in the bridge sandbox", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_record_test: { title: "Record review test evidence", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_integrate: { title: "Integrate reviewed changes", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_discard: { title: "Discard an isolated copy", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-  black_gravity_cleanup: { title: "Clean expired isolated copies", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  black_gravity_send_message: { title: "Send a caller message to an agy session", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_set_delivery_mode: { title: "Choose delivery to the caller", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  black_gravity_status: { title: "Get Black Gravity task status", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_tasks: { title: "List persisted tasks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_events: { title: "Read Black Gravity events", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_wait: { title: "Wait for real task progress", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  black_gravity_result: { title: "Get Black Gravity result", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_cancel: { title: "Cancel Black Gravity task", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_sessions: { title: "List known Black Gravity sessions", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_read_structured_result: { title: "Read structured result in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_artifacts: { title: "List recorded task artifacts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  black_gravity_read_artifact: { title: "Read artifact in bounded chunks", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
-};
-function toolAnnotationRow(name) {
-  const row = Object.hasOwn(TOOL_ANNOTATIONS, name) ? TOOL_ANNOTATIONS[name] : void 0;
-  if (!row)
-    throw new Error(`Tool ${name} has no row in TOOL_ANNOTATIONS`);
-  return row;
-}
-function toolAnnotations(name) {
-  const { readOnlyHint, destructiveHint, idempotentHint, openWorldHint } = toolAnnotationRow(name);
-  return { readOnlyHint, destructiveHint, idempotentHint, openWorldHint };
-}
-
-// dist/src/wait-command.js
-import { lstatSync as lstatSync11, readFileSync as readFileSync9 } from "node:fs";
-import path32 from "node:path";
-import { setTimeout as setTimeout2 } from "node:timers/promises";
-var WAIT_EXIT_CODES = {
-  completed: 0,
-  error: 1,
-  failed: 2,
-  cancelled: 3,
-  timeout: 4,
-  question: 5,
-  blocker: 6,
-  "unknown-task": 7,
-  "wait-deadline": 8,
-  "owner-stopped": 9,
-  "unknown-group": 10,
-  "group-paused": 11,
-  "group-ended": 12
-};
-var DEFAULT_WAIT_TIMEOUT_SECONDS = 1800;
-var MAX_WAIT_TIMEOUT_SECONDS = 86400;
-var WAIT_POLL_INTERVAL_MS = 500;
-var taskIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-var decimalPattern = /^[0-9]+$/;
-var errorCodePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
-var maxTaskStateBytes = 70000000n;
-var maxGroupStateBytes = BigInt(5 * 1024 * 1024);
-var maxPositionalTargets = 32;
-var maxContinuationHops = 64;
-var waitSnapshotSchema = taskOwnerSchema.extend({
-  version: external_exports.literal(1),
-  record: external_exports.object({
-    taskId: external_exports.string(),
-    status: external_exports.enum(["queued", "starting", "running", "streaming", "completed", "failed", "cancelled", "timeout"]),
-    error: external_exports.object({ code: external_exports.string() }).passthrough().optional(),
-    messageCursor: external_exports.number().int().nonnegative().optional(),
-    messages: external_exports.array(external_exports.object({
-      sequence: external_exports.number().int().positive(),
-      kind: external_exports.enum(["message", "question", "blocker", "final", "error"])
-    }).passthrough()).optional(),
-    continuationTaskId: external_exports.string().uuid().optional()
-  }).passthrough()
-}).passthrough();
-var waitGroupSchema = external_exports.object({
-  version: external_exports.literal(1),
-  groupId: external_exports.string(),
-  state: external_exports.enum(["created", "running", "paused", "completed", "failed", "cancelled"]),
-  definition: external_exports.object({
-    jobs: external_exports.array(external_exports.object({
-      key: external_exports.string()
-    }).passthrough())
-  }).passthrough(),
-  nodes: external_exports.record(external_exports.string(), external_exports.object({
-    state: external_exports.string(),
-    taskId: external_exports.string().uuid().optional()
-  }).passthrough()),
-  ownerPid: external_exports.number().int().positive().optional(),
-  error: external_exports.object({ code: external_exports.string() }).passthrough().optional()
-}).passthrough();
-function inspectStateDirectory(stateDirectory) {
-  let dirStat;
-  try {
-    dirStat = lstatSync11(stateDirectory);
-  } catch (error62) {
-    const code = error62.code;
-    return code === "ENOENT" ? "missing" : "invalid";
-  }
-  return dirStat.isSymbolicLink() || !dirStat.isDirectory() ? "invalid" : "ok";
-}
-function createFileReader(file3, maxBytes, requireSingleLink, parse4) {
-  let lastKey;
-  let current;
-  let failures = 0;
-  return {
-    get value() {
-      return current;
-    },
-    read() {
-      let stat4;
-      try {
-        stat4 = lstatSync11(file3, { bigint: true });
-      } catch (error62) {
-        const code = error62.code;
-        return code === "ENOENT" ? { status: "missing" } : { status: "invalid" };
-      }
-      if (stat4.isSymbolicLink() || !stat4.isFile() || requireSingleLink && stat4.nlink !== 1n || stat4.size > maxBytes) {
-        return { status: "invalid" };
-      }
-      const key = `${stat4.dev}:${stat4.ino}:${stat4.size}:${stat4.mtimeNs}`;
-      if (key !== lastKey || !current) {
-        try {
-          current = parse4(JSON.parse(readFileSync9(file3, "utf8")));
-          lastKey = key;
-          failures = 0;
-        } catch {
-          failures++;
-          return { status: failures >= 3 ? "invalid" : "transient" };
-        }
-      }
-      return { status: "ok", value: current };
-    }
-  };
-}
-function createTaskReader(stateDirectory, taskId) {
-  return createFileReader(path32.join(stateDirectory, `${taskId}.json`), maxTaskStateBytes, false, (raw) => {
-    const parsed = waitSnapshotSchema.parse(raw);
-    if (parsed.record.taskId !== taskId)
-      throw new Error("Task ID mismatch");
-    return parsed;
-  });
-}
-function isTerminalStatus(status2) {
-  return status2 === "completed" || status2 === "failed" || status2 === "cancelled" || status2 === "timeout";
-}
-function failureReason(status2, error62) {
-  const code = error62?.code;
-  return status2 === "failed" && code && errorCodePattern.test(code) ? code : null;
-}
-function findPromptMessage(record2, after) {
-  let promptMessage;
-  for (const message of record2.messages ?? []) {
-    if (message.sequence > after && (message.kind === "question" || message.kind === "blocker")) {
-      if (!promptMessage || message.sequence < promptMessage.sequence) {
-        promptMessage = { sequence: message.sequence, kind: message.kind };
-      }
-    }
-  }
-  return promptMessage;
-}
-function waitCommandArgv(stateDirectory, entry2 = process.argv[1], node2 = process.execPath) {
-  if (!entry2)
-    return void 0;
-  return [node2, path32.resolve(entry2), "wait", "--state-directory", stateDirectory];
-}
-function shellCommand(argv) {
-  return argv.map((arg) => `'${arg.split("'").join("'\\''")}'`).join(" ");
-}
-function waitCommandInfo(prefix, taskId) {
-  const argv = taskId !== void 0 ? [...prefix, taskId] : [...prefix];
-  return { argv, sh: shellCommand(argv) };
-}
-async function runWaitCommand(args, env, write, options = {}) {
-  let after = 0;
-  let timeout = DEFAULT_WAIT_TIMEOUT_SECONDS;
-  let stateDirectoryArg;
-  let groupId = null;
-  let seenAfter = false;
-  let seenTimeout = false;
-  let seenStateDirectory = false;
-  let seenGroup = false;
-  let seenColon = false;
-  let invalidArgs = false;
-  let positionalCount = 0;
-  const parsedPositionals = [];
-  const seenTaskIds = /* @__PURE__ */ new Set();
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--after") {
-      const value = args[++i];
-      const parsed = value !== void 0 && decimalPattern.test(value) ? Number(value) : NaN;
-      if (seenAfter || value === void 0 || !Number.isSafeInteger(parsed) || parsed < 0)
-        invalidArgs = true;
-      else
-        after = parsed;
-      seenAfter = true;
-    } else if (arg === "--timeout") {
-      const value = args[++i];
-      const parsed = value !== void 0 && decimalPattern.test(value) ? Number(value) : NaN;
-      if (seenTimeout || value === void 0 || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_WAIT_TIMEOUT_SECONDS)
-        invalidArgs = true;
-      else
-        timeout = parsed;
-      seenTimeout = true;
-    } else if (arg === "--state-directory") {
-      const value = args[++i];
-      if (seenStateDirectory || value === void 0)
-        invalidArgs = true;
-      else
-        stateDirectoryArg = value;
-      seenStateDirectory = true;
-    } else if (arg === "--group") {
-      const value = args[++i];
-      const lower = value?.toLowerCase();
-      if (seenGroup || !lower || !taskIdPattern.test(lower))
-        invalidArgs = true;
-      else
-        groupId = lower;
-      seenGroup = true;
-    } else if (arg.startsWith("-")) {
-      invalidArgs = true;
-    } else {
-      positionalCount++;
-      const colon = arg.indexOf(":");
-      if (colon !== -1) {
-        seenColon = true;
-        const lower = arg.slice(0, colon).toLowerCase();
-        const afterStr = arg.slice(colon + 1);
-        const parsedAfter = decimalPattern.test(afterStr) ? Number(afterStr) : NaN;
-        if (!taskIdPattern.test(lower) || !Number.isSafeInteger(parsedAfter) || parsedAfter < 0 || seenTaskIds.has(lower)) {
-          invalidArgs = true;
-        } else {
-          seenTaskIds.add(lower);
-          parsedPositionals.push({ taskId: lower, after: parsedAfter, hasColon: true });
-        }
-      } else {
-        const lower = arg.toLowerCase();
-        if (!taskIdPattern.test(lower) || seenTaskIds.has(lower)) {
-          invalidArgs = true;
-        } else {
-          seenTaskIds.add(lower);
-          parsedPositionals.push({ taskId: lower, after: 0, hasColon: false });
-        }
-      }
-    }
-  }
-  const useMultiShape = seenGroup || positionalCount > 1 || seenColon;
-  if (!useMultiShape) {
-    const taskId = parsedPositionals[0]?.taskId ?? null;
-    let reader;
-    const finish = (outcome, reason, cursorOverride) => {
-      const exitCode = WAIT_EXIT_CODES[outcome];
-      const record2 = reader?.value?.record;
-      write(JSON.stringify({
-        taskId,
-        outcome,
-        exitCode,
-        status: record2?.status ?? null,
-        reason,
-        after,
-        cursor: cursorOverride ?? (record2 ? record2.messageCursor ?? 0 : null),
-        ...record2?.continuationTaskId ? { continuationTaskId: record2.continuationTaskId } : {}
-      }));
-      return exitCode;
-    };
-    if (invalidArgs || taskId === null)
-      return finish("error", "INVALID_ARGUMENTS");
-    const stateDirectory2 = stateDirectoryArg ?? stateDirectoryFrom(env);
-    if (!validateStateDirectory(stateDirectory2).valid) {
-      return finish("error", "INVALID_STATE_DIRECTORY");
-    }
-    const deadline2 = Date.now() + timeout * 1e3;
-    const interval2 = Math.max(1, options.pollIntervalMs ?? WAIT_POLL_INTERVAL_MS);
-    reader = createTaskReader(stateDirectory2, taskId);
-    for (; ; ) {
-      const dirStatus = inspectStateDirectory(stateDirectory2);
-      if (dirStatus === "missing")
-        return finish("unknown-task", "TASK_NOT_FOUND");
-      if (dirStatus === "invalid")
-        return finish("error", "INVALID_STATE_DIRECTORY");
-      const res = reader.read();
-      if (res.status === "missing")
-        return finish("unknown-task", "TASK_NOT_FOUND");
-      if (res.status === "invalid")
-        return finish("error", "INVALID_STATE");
-      if (res.status === "transient") {
-        if (Date.now() >= deadline2)
-          return finish("wait-deadline", "WAIT_DEADLINE");
-        await setTimeout2(Math.min(interval2, Math.max(1, deadline2 - Date.now())));
-        continue;
-      }
-      const { record: record2 } = res.value;
-      if (isTerminalStatus(record2.status)) {
-        return finish(record2.status, failureReason(record2.status, record2.error));
-      }
-      const promptMessage = findPromptMessage(record2, after);
-      if (promptMessage)
-        return finish(promptMessage.kind, null, promptMessage.sequence);
-      if (taskOwnerExitProven(res.value))
-        return finish("owner-stopped", "OWNER_STOPPED");
-      if (Date.now() >= deadline2)
-        return finish("wait-deadline", "WAIT_DEADLINE");
-      await setTimeout2(Math.min(interval2, Math.max(1, deadline2 - Date.now())));
-    }
-  }
-  let groupSnapshot;
-  let targets = [];
-  const finishMulti = (outcome, reason, cause, cursorOverride) => {
-    const exitCode = WAIT_EXIT_CODES[outcome];
-    const causeRecord = cause?.snapshot?.record;
-    write(JSON.stringify({
-      taskId: cause ? cause.taskId : null,
-      groupId,
-      outcome,
-      exitCode,
-      status: causeRecord?.status ?? null,
-      groupState: groupSnapshot?.state ?? null,
-      reason,
-      after: cause ? cause.after : null,
-      cursor: cursorOverride ?? (causeRecord ? causeRecord.messageCursor ?? 0 : null),
-      targets: targets.map((target) => {
-        const record2 = target.snapshot?.record;
-        return {
-          taskId: target.taskId,
-          ...target.nodeKey !== void 0 ? { nodeKey: target.nodeKey } : {},
-          status: record2?.status ?? null,
-          after: target.after,
-          resumeAfter: (outcome === "question" || outcome === "blocker") && cause === target && cursorOverride !== void 0 ? cursorOverride : target.after,
-          cursor: record2 ? record2.messageCursor ?? 0 : null,
-          ...record2?.continuationTaskId ? { continuationTaskId: record2.continuationTaskId } : {}
-        };
-      })
-    }));
-    return exitCode;
-  };
-  if (invalidArgs || seenAfter || positionalCount > maxPositionalTargets || !seenGroup && positionalCount === 0 || seenGroup && parsedPositionals.some((p) => !p.hasColon)) {
-    return finishMulti("error", "INVALID_ARGUMENTS");
-  }
-  if (!seenGroup) {
-    targets = parsedPositionals.map((p) => ({ taskId: p.taskId, after: p.after }));
-  }
-  const seeds = new Map(parsedPositionals.map((p) => [p.taskId, p.after]));
-  const stateDirectory = stateDirectoryArg ?? stateDirectoryFrom(env);
-  if (!validateStateDirectory(stateDirectory).valid) {
-    return finishMulti("error", "INVALID_STATE_DIRECTORY");
-  }
-  const deadline = Date.now() + timeout * 1e3;
-  const interval = Math.max(1, options.pollIntervalMs ?? WAIT_POLL_INTERVAL_MS);
-  const taskReaders = /* @__PURE__ */ new Map();
-  const getTaskReader = (id2) => {
-    let reader = taskReaders.get(id2);
-    if (!reader) {
-      reader = createTaskReader(stateDirectory, id2);
-      taskReaders.set(id2, reader);
-    }
-    return reader;
-  };
-  const groupReader = groupId !== null ? createFileReader(path32.join(stateDirectory, `group-${groupId}.json`), maxGroupStateBytes, true, (raw) => {
-    const parsed = waitGroupSchema.parse(raw);
-    if (parsed.groupId.toLowerCase() !== groupId)
-      throw new Error("Group ID mismatch");
-    return parsed;
-  }) : void 0;
-  for (; ; ) {
-    const dirStatus = inspectStateDirectory(stateDirectory);
-    if (dirStatus === "invalid")
-      return finishMulti("error", "INVALID_STATE_DIRECTORY");
-    if (dirStatus === "missing") {
-      if (groupReader) {
-        groupSnapshot = void 0;
-        targets = [];
-        return finishMulti("unknown-group", "GROUP_NOT_FOUND");
-      }
-      return finishMulti("unknown-task", "TASK_NOT_FOUND", targets[0]);
-    }
-    let transient = false;
-    let invalidState = false;
-    let missingTarget;
-    if (groupReader) {
-      const groupRes = groupReader.read();
-      if (groupRes.status === "missing") {
-        groupSnapshot = void 0;
-        targets = [];
-        return finishMulti("unknown-group", "GROUP_NOT_FOUND");
-      }
-      if (groupRes.status === "invalid")
-        return finishMulti("error", "INVALID_STATE");
-      if (groupRes.status === "transient") {
-        if (Date.now() >= deadline)
-          return finishMulti("wait-deadline", "WAIT_DEADLINE");
-        await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
-        continue;
-      }
-      groupSnapshot = groupRes.value;
-      const nextTargets = [];
-      for (const job of groupSnapshot.definition.jobs) {
-        const node2 = Object.hasOwn(groupSnapshot.nodes, job.key) ? groupSnapshot.nodes[job.key] : void 0;
-        const rootTaskId = node2?.taskId?.toLowerCase();
-        if (!rootTaskId)
-          continue;
-        const rootReader = getTaskReader(rootTaskId);
-        const rootRes = rootReader.read();
-        if (rootRes.status !== "ok") {
-          const target = {
-            taskId: rootTaskId,
-            nodeKey: job.key,
-            after: seeds.get(rootTaskId) ?? 0,
-            snapshot: rootRes.status === "missing" ? void 0 : rootReader.value
-          };
-          if (rootRes.status === "missing")
-            missingTarget ??= target;
-          else if (rootRes.status === "invalid")
-            invalidState = true;
-          else
-            transient = true;
-          nextTargets.push(target);
-          continue;
-        }
-        let currentId = rootTaskId;
-        let currentSnapshot = rootRes.value;
-        let hops = 0;
-        while (currentSnapshot?.record.continuationTaskId) {
-          const contId = currentSnapshot.record.continuationTaskId.toLowerCase();
-          const contReader = getTaskReader(contId);
-          const contRes = contReader.read();
-          if (contRes.status === "missing")
-            break;
-          hops++;
-          if (hops > maxContinuationHops) {
-            invalidState = true;
-            break;
-          }
-          if (contRes.status === "invalid") {
-            invalidState = true;
-            currentId = contId;
-            currentSnapshot = contReader.value;
-            break;
-          }
-          if (contRes.status === "transient") {
-            transient = true;
-            currentId = contId;
-            currentSnapshot = contReader.value;
-            break;
-          }
-          currentId = contId;
-          currentSnapshot = contRes.value;
-        }
-        nextTargets.push({
-          taskId: currentId,
-          nodeKey: job.key,
-          after: seeds.get(currentId) ?? 0,
-          snapshot: currentSnapshot
-        });
-      }
-      targets = nextTargets;
-    } else {
-      for (const target of targets) {
-        const reader = getTaskReader(target.taskId);
-        const res = reader.read();
-        if (res.status === "missing") {
-          target.snapshot = void 0;
-          missingTarget ??= target;
-        } else if (res.status === "invalid") {
-          target.snapshot = reader.value;
-          invalidState = true;
-        } else if (res.status === "transient") {
-          target.snapshot = reader.value;
-          transient = true;
-        } else {
-          target.snapshot = res.value;
-        }
-      }
-    }
-    if (invalidState)
-      return finishMulti("error", "INVALID_STATE");
-    if (missingTarget)
-      return finishMulti("unknown-task", "TASK_NOT_FOUND", missingTarget);
-    if (transient) {
-      if (Date.now() >= deadline)
-        return finishMulti("wait-deadline", "WAIT_DEADLINE");
-      await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
-      continue;
-    }
-    for (const target of targets) {
-      const promptMessage = findPromptMessage(target.snapshot.record, target.after);
-      if (promptMessage) {
-        return finishMulti(promptMessage.kind, null, target, promptMessage.sequence);
-      }
-    }
-    for (const target of targets) {
-      const { status: status2, error: error62 } = target.snapshot.record;
-      if (status2 === "failed" || status2 === "cancelled" || status2 === "timeout") {
-        return finishMulti(status2, failureReason(status2, error62), target);
-      }
-    }
-    if (groupSnapshot && (groupSnapshot.state === "failed" || groupSnapshot.state === "cancelled")) {
-      const code = groupSnapshot.error?.code;
-      const reason = code && errorCodePattern.test(code) ? code : groupSnapshot.state === "failed" ? "GROUP_FAILED" : "GROUP_CANCELLED";
-      return finishMulti("group-ended", reason);
-    }
-    if (groupSnapshot) {
-      if (groupSnapshot.state === "completed" && targets.every((t) => t.snapshot?.record.status === "completed")) {
-        return finishMulti("completed", null);
-      }
-      if (groupSnapshot.state === "paused") {
-        return finishMulti("group-paused", "GROUP_PAUSED");
-      }
-      if (groupSnapshot.state === "running" && groupSnapshot.ownerPid !== void 0 && !processAlive3(groupSnapshot.ownerPid)) {
-        return finishMulti("group-paused", "OWNER_STOPPED");
-      }
-    } else if (targets.length > 0 && targets.every((t) => t.snapshot?.record.status === "completed")) {
-      return finishMulti("completed", null);
-    }
-    for (const target of targets) {
-      if (!isTerminalStatus(target.snapshot.record.status) && taskOwnerExitProven(target.snapshot)) {
-        return finishMulti("owner-stopped", "OWNER_STOPPED", target);
-      }
-    }
-    if (Date.now() >= deadline)
-      return finishMulti("wait-deadline", "WAIT_DEADLINE");
-    await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
-  }
-}
-
-// dist/src/server-icons.js
-var SERVER_ICONS = [
-  {
-    src: "data:image/png;base64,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",
-    mimeType: "image/png",
-    sizes: ["48x48"],
-    theme: "light"
-  },
-  {
-    src: "data:image/png;base64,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",
-    mimeType: "image/png",
-    sizes: ["96x96"],
-    theme: "light"
-  },
-  {
-    src: "data:image/png;base64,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",
-    mimeType: "image/png",
-    sizes: ["48x48"],
-    theme: "dark"
-  },
-  {
-    src: "data:image/png;base64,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",
-    mimeType: "image/png",
-    sizes: ["96x96"],
-    theme: "dark"
-  }
-];
-
-// dist/src/mcp-server.js
-function response(value) {
-  const structuredContent = value && typeof value === "object" && !Array.isArray(value) ? value : { value };
-  return { structuredContent, content: [{ type: "text", text: JSON.stringify(value) }] };
-}
-function failure2(error62) {
-  const code = error62 instanceof BridgeError ? error62.code : "AGY_PROCESS_FAILED";
-  const message = redactDiagnostic(error62 instanceof Error ? error62.message : String(error62));
-  return { isError: true, ...response({ error: { code, message } }) };
-}
-function safe(operation) {
-  return async () => {
-    try {
-      return response(await operation());
-    } catch (error62) {
-      return failure2(error62);
-    }
-  };
-}
-function sandboxPolicyConfirmation(previous, proposed) {
-  const describe3 = (snapshot) => JSON.stringify({
-    version: snapshot.version,
-    sha256: snapshot.sha256,
-    readRoots: snapshot.policy.readRoots,
-    writeRoots: snapshot.policy.writeRoots,
-    network: snapshot.policy.network,
-    childProcesses: snapshot.policy.childProcesses,
-    maxOutputChars: snapshot.policy.maxOutputChars
-  });
-  return "Update the global sandbox ceiling for Windows LPAC tests?\nPrevious policy (version and digest): " + describe3(previous) + "\nNormalized proposal (version and digest): " + describe3(proposed) + "\nHuman confirmation authorizes only this global ceiling; the agent calling the MCP selects narrower grants per test and the delegated Gemini cannot authorize or change them.\nEnabled network grants internet access and inbound and outbound LAN connections to the LPAC process. localhost remains subject to the operating system restrictions. Child processes and the output limit above will be applied as a ceiling. Confirm only the reviewed canonical paths, capabilities and output limit.";
-}
-function redactMessage(message) {
-  if ("error" in message) {
-    const redacted = redactDiagnostic(message.error.message);
-    return redacted === message.error.message ? message : { ...message, error: { ...message.error, message: redacted } };
-  }
-  if (!("result" in message) || message.result.isError !== true || message.result.structuredContent || !Array.isArray(message.result.content))
-    return message;
-  let changed = false;
-  const content = message.result.content.map((item) => {
-    if (!item || typeof item !== "object" || item.type !== "text" || typeof item.text !== "string")
-      return item;
-    const text = redactDiagnostic(item.text);
-    if (text === item.text)
-      return item;
-    changed = true;
-    return { ...item, text };
-  });
-  return changed ? { ...message, result: { ...message.result, content } } : message;
-}
-function redactingTransport(transport) {
-  const send = transport.send.bind(transport);
-  transport.send = (message, options) => send(redactMessage(message), options);
-  return transport;
-}
-function createMcpServer(adapter, tasks, options = {}) {
-  const approvalInstructions = tasks.approvalMode === "auto" ? "On Windows, global sandbox ceilings default to automatic authorization for validated proposals in automatic mode (BRIDGE_APPROVAL_MODE=auto), or require human form confirmation when configured with BRIDGE_APPROVAL_MODE=ask; the MCP caller chooses only a narrower test selection, and delegated Gemini cannot authorize or change it. Report task.tokenUsage or black_gravity_usage to the user, identifying unavailable or partial counters; resumed CLI usage is cumulative and must not be summed repeatedly. Integration requires current verification and the reviewed SHA-256; under default automatic approval mode (BRIDGE_APPROVAL_MODE=auto), verified integration is authorized automatically without human forms. When configured with BRIDGE_APPROVAL_MODE=ask, human confirmation forms are always required even for previously preauthorized or remembered project roots. The original project changes only through verified integration." : "On Windows, human confirmation forms are always required to update global sandbox ceilings under BRIDGE_APPROVAL_MODE=ask; the MCP caller chooses only a narrower test selection, and delegated Gemini cannot authorize or change it. Report task.tokenUsage or black_gravity_usage to the user, identifying unavailable or partial counters; resumed CLI usage is cumulative and must not be summed repeatedly. Integration requires current verification and the reviewed SHA-256; human confirmation forms are always required under BRIDGE_APPROVAL_MODE=ask, even if projects were previously preauthorized in server configuration or remembered. The original project changes only through confirmed integration.";
-  const instructions = "For normal delegation prefer deliveryMode messages: wait returns compact public questions, blockers and final result references instead of tool history; use chunk readers for details. Omission preserves legacy events. Carry cursorMode with the previous delivery mode when waiting so a delivery mode change resets the cursor safely. Messages are agy-reported data, not verification or permission approval. Define acceptanceCriteria for every requirement before a write task. Tasks run with agy --sandbox in a temporary copy filtered by Git ignores; includePaths narrows it. Planner and reviewer roles use read-only mode. CLI SUCCESS and completed mean execution ended; prove requirements against actual artifacts and grounded review with black_gravity_verify before claiming completion. Read previews with includePatch false and results with includeResult false, then use the chunk readers for all required content. Run actual tests with black_gravity_test and inspect receipts, exit codes and stale evidence. " + approvalInstructions;
-  const server = new McpServer({ name: "black-gravity", version: "0.9.0", icons: SERVER_ICONS }, { instructions });
-  const statelessTools = /* @__PURE__ */ new Set(["black_gravity_health", "black_gravity_capabilities", "black_gravity_list_models", "black_gravity_resolve_model", "black_gravity_roles"]);
-  const originalRegisterTool = server.registerTool.bind(server);
-  server.registerTool = ((name, ...args) => {
-    const row = toolAnnotationRow(name);
-    args[0] = { ...args[0], title: row.title, annotations: toolAnnotations(name) };
-    if (!statelessTools.has(name)) {
-      const handlerIndex = args.length - 1;
-      const handler = args[handlerIndex];
-      if (typeof handler === "function") {
-        const originalHandler = handler;
-        args[handlerIndex] = async (...handlerArgs) => {
-          if (!tasks.isStateDirectoryUsable()) {
-            return failure2(new BridgeError("INVALID_STATE_DIRECTORY", "BRIDGE_STATE_DIRECTORY is invalid. See configurationIssues in black_gravity_health."));
-          }
-          return originalHandler(...handlerArgs);
-        };
-      }
-    }
-    return originalRegisterTool(name, ...args);
-  });
-  const configuredRoleSchema = external_exports.enum(tasks.roles().map((role) => role.name));
-  const waitCommand = (args = []) => options.waitCommand ? {
-    waitCommand: {
-      ...waitCommandInfo([...options.waitCommand, ...args]),
-      ...recommendWaitMode(server.server.getClientVersion())
-    }
-  } : {};
-  const providerEnum = external_exports.enum(tasks.executorProviders);
-  if (toolEnabled(tasks.toolProfile, "black_gravity_health"))
-    server.registerTool("black_gravity_health", {
-      outputSchema: outputSchemas.black_gravity_health,
-      description: "Inspect installed agy version, authentication, supported capabilities, and registered executor availability.",
-      inputSchema: {}
-    }, safe(async () => {
-      const hasElicitation = Boolean(server.server.getClientCapabilities()?.elicitation?.form);
-      const integrateEnabled = toolEnabled(tasks.toolProfile, "black_gravity_integrate");
-      const autoMode = tasks.approvalMode === "auto";
-      const available = integrateEnabled && (autoMode || hasElicitation);
-      const method = autoMode ? "automatic" : "mcp-form-elicitation";
-      const agyHealth = await adapter.health();
-      const executors = await tasks.executorStatus({
-        installed: agyHealth.installed,
-        version: agyHealth.version,
-        error: agyHealth.error
-      });
-      return {
-        ...agyHealth,
-        toolProfile: tasks.toolProfile,
-        approvalMode: tasks.approvalMode,
-        configurationIssues: tasks.configurationIssues,
-        maintenanceIssues: tasks.maintenanceIssues,
-        ...tasks.isStateDirectoryUsable() ? { quarantinedTasks: tasks.currentQuarantinedTasks() } : {},
-        windowsRuntime: await tasks.windowsRuntimeStatus(),
-        testExecutor: tasks.testExecutorStatus(),
-        antiAiCraft: await tasks.antiAiCraftStatus(),
-        executors,
-        ...tasks.isStateDirectoryUsable() ? waitCommand() : {},
-        bridgeLimitations: {
-          interactiveReplies: { available: false, reason: "The verified agy headless protocol rejects control_request/control_response. This bridge cannot answer pending permission requests; use supported sandbox permissions and inspect failures." },
-          preflightTokenCount: { available: false, exactTokens: null, reason: "No verified agy command counts tokens before sending. Observe result usage after execution; do not infer exact tokens from character counts." }
-        },
-        integrationApproval: {
-          available,
-          mode: tasks.approvalMode,
-          method,
-          preauthorizedProjectCount: tasks.preauthorizedProjectCount
-        }
-      };
-    }));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_list_models"))
-    server.registerTool("black_gravity_list_models", {
-      outputSchema: outputSchemas.black_gravity_list_models,
-      description: "List model IDs returned by the selected provider (defaults to the primary executor).",
-      inputSchema: { provider: providerEnum.optional() }
-    }, async ({ provider: provider2 }) => safe(async () => ({ models: await tasks.listModels(provider2) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_capabilities"))
-    server.registerTool("black_gravity_capabilities", {
-      outputSchema: outputSchemas.black_gravity_capabilities,
-      description: "Report which capabilities each installed CLI and registered executor exposes, using only version, help, and adapter metadata. Starts no task and no login. Unknown is not support.",
-      inputSchema: {}
-    }, safe(async () => {
-      const agyRecord = await adapter.capabilityRecord({ id: "agy", version: AGY_ADAPTER_VERSION });
-      const executors = await tasks.executorCapabilities(agyRecord);
-      return { clis: [agyRecord], executors };
-    }));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_resolve_model"))
-    server.registerTool("black_gravity_resolve_model", {
-      outputSchema: outputSchemas.black_gravity_resolve_model,
-      description: "Resolve the Flash or Argon alias to an exact model ID returned by agy models for the requested effort, never substituting another model or effort. Starts no task. Reports whether the CLI exposes the effective model.",
-      inputSchema: { alias: external_exports.enum(MODEL_ALIASES), effort: effortSchema.optional() }
-    }, async ({ alias, effort }) => safe(async () => {
-      const capabilities = await adapter.capabilityRecord({ id: "agy", version: AGY_ADAPTER_VERSION });
-      let models = null;
-      let listError;
-      if (capabilities.installed) {
-        try {
-          models = await adapter.listModels();
-        } catch (error62) {
-          if (error62 instanceof BridgeError) {
-            models = null;
-            listError = { code: error62.code };
-          } else {
-            throw error62;
-          }
-        }
-      }
-      return {
-        resolution: resolveModelAlias({
-          alias,
-          effort: effort ?? "high",
-          cli: { installed: capabilities.installed, version: capabilities.version },
-          models,
-          ...listError ? { listError } : {}
-        })
-      };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_get_model"))
-    server.registerTool("black_gravity_get_model", {
-      outputSchema: outputSchemas.black_gravity_get_model,
-      description: "Return the default model selected for subsequent bridge tasks of the selected provider (defaults to primary). Null means the provider chooses its own default.",
-      inputSchema: { provider: providerEnum.optional() }
-    }, async ({ provider: provider2 }) => safe(() => ({ model: tasks.getModel(provider2) ?? null, ...provider2 !== void 0 ? { provider: provider2 } : {} }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_get_sandbox_policy"))
-    server.registerTool("black_gravity_get_sandbox_policy", {
-      outputSchema: outputSchemas.black_gravity_get_sandbox_policy,
-      description: "Read the normalized global ceiling for bridge-owned Windows LPAC test selections.",
-      inputSchema: {}
-    }, safe(() => tasks.getSandboxPolicy()));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_usage"))
-    server.registerTool("black_gravity_usage", {
-      outputSchema: outputSchemas.black_gravity_usage,
-      description: "Consolidate final CLI usage by retained task, session and requested model. Resumed task counters are session deltas, not repeated cumulative totals. Missing counters stay null. This does not report account quota or billing; disclose partial or unavailable usage to the user.",
-      inputSchema: { taskId: external_exports.string().uuid().optional(), sessionId: external_exports.string().min(1).max(128).optional(), model: external_exports.string().min(1).max(128).optional() }
-    }, async (filters) => safe(() => tasks.usage(filters))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_list_project_files"))
-    server.registerTool("black_gravity_list_project_files", {
-      outputSchema: outputSchemas.black_gravity_list_project_files,
-      description: "List tracked and untracked files excluding Git ignore, local exclude matches, and the active secret policy.",
-      inputSchema: { workingDirectory: external_exports.string().min(1) }
-    }, async ({ workingDirectory }) => safe(async () => ({ files: await tasks.listProjectFiles(workingDirectory) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_set_model"))
-    server.registerTool("black_gravity_set_model", {
-      outputSchema: outputSchemas.black_gravity_set_model,
-      description: "Persist an exact model ID from the selected provider's model list as the bridge default (defaults to primary). Null resets to the provider default (for primary, overrides BRIDGE_DEFAULT_MODEL). Does not alter CLI global settings.",
-      inputSchema: { model: external_exports.string().min(1).max(128).nullable(), provider: providerEnum.optional() }
-    }, async ({ model, provider: provider2 }) => safe(async () => ({ model: await tasks.setModel(model, provider2), ...provider2 !== void 0 ? { provider: provider2 } : {} }))());
-  if (tasks.toolProfile === "full" || tasks.toolProfile === "implementation")
-    server.registerTool("black_gravity_set_sandbox_policy", {
-      outputSchema: outputSchemas.black_gravity_set_sandbox_policy,
-      description: "Propose a normalized global ceiling for bridge-owned Windows LPAC tests. In automatic mode (default), validated proposals are applied automatically. With BRIDGE_APPROVAL_MODE=ask, a human must confirm the exact prior and proposed digests through an MCP form.",
-      inputSchema: { policy: sandboxPolicySchema, expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
-    }, async ({ policy, expectedSha256 }) => safe(() => tasks.setSandboxPolicy(policy, expectedSha256, tasks.approvalMode === "auto" ? void 0 : async (previous, proposed) => {
-      if (!server.server.getClientCapabilities()?.elicitation?.form) {
-        throw new BridgeError("APPROVAL_UNAVAILABLE", "The MCP client must support form elicitation to update the sandbox policy");
-      }
-      const answer = await server.server.elicitInput({
-        mode: "form",
-        message: sandboxPolicyConfirmation(previous, proposed),
-        requestedSchema: { type: "object", properties: { confirm: { type: "boolean", title: "I confirm this sandbox policy", default: false } }, required: ["confirm"] }
-      }, { timeout: 3e5 }).catch(() => {
-        throw new BridgeError("APPROVAL_FAILED", "Sandbox policy confirmation failed or timed out; no changes were applied");
-      });
-      return answer.action === "accept" && answer.content?.confirm === true;
-    }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_roles"))
-    server.registerTool("black_gravity_roles", {
-      outputSchema: outputSchemas.black_gravity_roles,
-      description: "List built-in and custom role names, base contracts and descriptions. Custom roles are configured in BRIDGE_CUSTOM_ROLES; instructions are snapshotted per task and inherited by resume. Planning/review bases remain read-only with existing structured reports.",
-      inputSchema: {}
-    }, safe(() => ({ roles: tasks.roles() })));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_get_agent_policy"))
-    server.registerTool("black_gravity_get_agent_policy", {
-      outputSchema: outputSchemas.black_gravity_get_agent_policy,
-      description: "Read human-configured native tool ceilings and trusted MCP IDs/tools. Select allowedTools and mcpServers per task; credentials and transports are private. MCP also requires a native agy allow-rule for the exact server/tool. The bridge does not grant it or modify global settings.",
-      inputSchema: {}
-    }, safe(() => tasks.agentPolicyCatalog()));
-  const memoryInput = { workingDirectory: external_exports.string().min(1), specialist: external_exports.string().regex(/^[a-z][a-z0-9-]{0,63}$/) };
-  const memoryHash = external_exports.string().regex(/^[a-f0-9]{64}$/);
-  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_list"))
-    server.registerTool("black_gravity_memory_list", {
-      outputSchema: outputSchemas.black_gravity_memory_list,
-      description: "List private specialist memory metadata and limits for this exact Git root. No stored text is returned or imported automatically.",
-      inputSchema: { workingDirectory: memoryInput.workingDirectory }
-    }, async ({ workingDirectory }) => safe(() => tasks.listMemory(workingDirectory))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_read"))
-    server.registerTool("black_gravity_memory_read", {
-      outputSchema: outputSchemas.black_gravity_memory_read,
-      description: "Read the selected memory version as revisable data. Use its sha256 from memory_list for every chunk; contentSha256 identifies text only.",
-      inputSchema: { ...memoryInput, expectedSha256: memoryHash, offset: external_exports.number().int().nonnegative().optional(), limit: external_exports.number().int().min(2).max(5e4).optional() }
-    }, async ({ workingDirectory, specialist, expectedSha256, offset, limit }) => safe(() => tasks.readMemory(workingDirectory, specialist, expectedSha256, offset, limit))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_write"))
-    server.registerTool("black_gravity_memory_write", {
-      outputSchema: outputSchemas.black_gravity_memory_write,
-      description: "Store caller-reviewed memory outside the project. Null expectedSha256 creates only; replacing existing content requires its current hash. Does not send text to agy.",
-      inputSchema: { ...memoryInput, text: external_exports.string().min(1).max(1024 * 1024), expectedSha256: memoryHash.nullable() }
-    }, async ({ workingDirectory, specialist, text, expectedSha256 }) => safe(() => tasks.writeMemory(workingDirectory, specialist, text, expectedSha256))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_remove"))
-    server.registerTool("black_gravity_memory_remove", {
-      outputSchema: outputSchemas.black_gravity_memory_remove,
-      description: "Remove exactly the reviewed memory version. Existing task snapshots remain immutable until their retained task state is removed.",
-      inputSchema: { ...memoryInput, expectedSha256: memoryHash }
-    }, async ({ workingDirectory, specialist, expectedSha256 }) => safe(() => tasks.removeMemory(workingDirectory, specialist, expectedSha256))());
-  const groupIdInput = { groupId: external_exports.string().uuid() };
-  if (toolEnabled(tasks.toolProfile, "black_gravity_workflow_result"))
-    server.registerTool("black_gravity_workflow_result", {
-      outputSchema: outputSchemas.black_gravity_workflow_result,
-      description: "Revalidate retained workflow checkpoints and return only the final public summary and hashed result reference. Intermediate outputs remain private. Completion does not authorize integration.",
-      inputSchema: groupIdInput
-    }, async ({ groupId }) => safe(() => tasks.groups.workflowResult(groupId))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_peer_receipts"))
-    server.registerTool("black_gravity_peer_receipts", {
-      outputSchema: outputSchemas.black_gravity_peer_receipts,
-      description: "Read a bounded snapshot page of public agy peer-message delivery metadata and hashes. Bodies stay in private state. queued waits for a turn; sent means a continuation was accepted, not that the model read or approved anything. Re-read a page to inspect changed receipt states.",
-      inputSchema: { ...groupIdInput, after: external_exports.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), limit: external_exports.number().int().min(1).max(20).optional() }
-    }, async ({ groupId, after, limit }) => safe(() => tasks.groups.peerReceipts(groupId, after, limit))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_group_create"))
-    server.registerTool("black_gravity_group_create", {
-      outputSchema: outputSchemas.black_gravity_group_create,
-      description: "Persist a bounded group with configured specialist owners and dependencies. Use a stable client-generated UUID; repeating the same definition returns the existing group, a different definition is rejected. No model starts until group_start.",
-      inputSchema: { ...groupIdInput, definition: groupDefinitionSchema }
-    }, async ({ groupId, definition }) => safe(async () => ({ group: await tasks.groups.create(groupId, definition) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_group_start"))
-    server.registerTool("black_gravity_group_start", {
-      outputSchema: outputSchemas.black_gravity_group_start,
-      description: "Start pending nodes whose prerequisites completed. Bind to the saved definition hash. Explicit resume recovers accepted task IDs and never repeats terminal nodes. Interrupted provider tasks remain failed; no automatic provider replay.",
-      inputSchema: { ...groupIdInput, expectedDefinitionSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
-    }, async ({ groupId, expectedDefinitionSha256 }) => safe(() => {
-      const group = tasks.groups.start(groupId, expectedDefinitionSha256);
-      return { group, ...waitCommand(["--group", group.groupId]) };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_group_status"))
-    server.registerTool("black_gravity_group_status", {
-      outputSchema: outputSchemas.black_gravity_group_status,
-      description: "Return node owners, dependencies, statuses and task references without task prompts, file histories or intermediate results. Group completion is execution state, not patch verification.",
-      inputSchema: groupIdInput
-    }, async ({ groupId }) => safe(() => ({ group: tasks.groups.status(groupId) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_groups"))
-    server.registerTool("black_gravity_groups", {
-      outputSchema: outputSchemas.black_gravity_groups,
-      description: "List retained group metadata. Group definitions and task prompts stay in private server state.",
-      inputSchema: {}
-    }, safe(() => ({ groups: tasks.groups.list() })));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_group_wait"))
-    server.registerTool("black_gravity_group_wait", {
-      outputSchema: outputSchemas.black_gravity_group_wait,
-      description: "Wait up to60 seconds for public messages or group completion. At most4 messages total, one per task; return per-task cursors and truncation indicators. Waiting cancellation leaves tasks running. No raw tool history.",
-      inputSchema: { ...groupIdInput, cursors: waitCursorsSchema.optional(), timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
-    }, async ({ groupId, cursors, timeoutSeconds }, extra) => safe(() => tasks.groups.wait(groupId, cursors, timeoutSeconds, extra.signal))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_group_cancel"))
-    server.registerTool("black_gravity_group_cancel", {
-      outputSchema: outputSchemas.black_gravity_group_cancel,
-      description: "Stop future nodes and cancel tasks in the coordinating server. Partial copies remain for inspection. Other live servers retain ownership of their tasks.",
-      inputSchema: groupIdInput
-    }, async ({ groupId }) => safe(async () => ({ group: await tasks.groups.cancel(groupId) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_wait_many"))
-    server.registerTool("black_gravity_wait_many", {
-      outputSchema: outputSchemas.black_gravity_wait_many,
-      description: "Wait jointly for1..32 retained task IDs with independent message cursors. Returns at most4 public messages total, no tool history. Missing tasks are explicit per-target errors. ready means all targets ended, not that they succeeded.",
-      inputSchema: { targets: waitTargetsSchema, timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
-    }, async ({ targets, timeoutSeconds }, extra) => safe(async () => {
-      const result = await tasks.waitMany(targets, timeoutSeconds, extra.signal);
-      const waitArgs = result.tasks.filter((task2) => !task2.error).map((task2) => `${task2.taskId}:${task2.nextCursor}`);
-      return { ...result, ...waitArgs.length > 0 ? waitCommand(waitArgs) : {} };
-    })());
-  const runSchema = {
-    prompt: external_exports.string().min(1),
-    model: external_exports.string().min(1).max(128).nullable().optional(),
-    workingDirectory: external_exports.string().min(1),
-    sessionId: external_exports.string().min(1).max(128).optional(),
-    timeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
-    isolateWorktree: external_exports.boolean().optional(),
-    includePaths: external_exports.array(external_exports.string().min(1)).min(1).optional(),
-    memory: memorySelectionSchema.optional(),
-    skills: providedSkillsSchema.optional(),
-    deliveryMode: deliveryModeSchema.optional(),
-    mode: external_exports.enum(["write", "read-only"]).optional(),
-    acceptanceCriteria: criteriaSchema.optional(),
-    role: configuredRoleSchema.optional(),
-    effort: effortSchema.optional(),
-    allowedTools: nativeToolsSchema.optional(),
-    mcpServers: mcpSelectionSchema.optional(),
-    outputSchema: structuredResultInputSchema.optional(),
-    artifactPaths: artifactPathsSchema.optional()
-  };
-  const startTask = async (args) => {
-    const task2 = await tasks.run(args);
-    return { task: task2, ...waitCommand([task2.taskId]) };
-  };
-  if (toolEnabled(tasks.toolProfile, "black_gravity_run"))
-    server.registerTool("black_gravity_run", {
-      outputSchema: outputSchemas.black_gravity_run,
-      description: "Copy non-ignored project files to a temporary directory and run agy --sandbox there. includePaths narrows copied files or folders. Returns a taskId; source is unchanged.",
-      inputSchema: runSchema
-    }, async (args) => safe(async () => {
-      const { task: task2, ...wait } = await startTask({ ...args, provider: tasks.executorIdentity.provider });
-      return { task: clientTask(task2), ...wait };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_dispatch"))
-    server.registerTool("black_gravity_dispatch", {
-      outputSchema: outputSchemas.black_gravity_dispatch,
-      description: "Start a task through the provider-neutral entry: select an executor from the registered providers (each provider's availability is reported in black_gravity_health) and pass the same task fields as black_gravity_run. The input is strict and rejected before dispatch when invalid; the response is compact and large content stays behind the result and patch readers.",
-      inputSchema: external_exports.object({ provider: providerEnum, ...runSchema }).strict()
-    }, async ({ provider: provider2, ...args }) => safe(async () => {
-      const { task: task2, ...wait } = await startTask({ ...args, provider: provider2 });
-      const execution = task2.execution;
-      return {
-        task: compactTask(task2),
-        executor: execution ? { provider: execution.provider, adapterId: execution.adapterId, adapterVersion: execution.adapterVersion } : { provider: tasks.executorIdentity.provider, adapterId: tasks.executorIdentity.id, adapterVersion: tasks.executorIdentity.version },
-        ...wait
-      };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_resume"))
-    server.registerTool("black_gravity_resume", {
-      outputSchema: outputSchemas.black_gravity_resume,
-      description: "Continue a completed session in its existing isolated copy. Pass exactly one: taskId (preferred) or a sessionId obtained from black_gravity_status. A task that is unknown, running, failed (except TEST_FAILED), integrated or from another project is refused before anything starts.",
-      inputSchema: { ...runSchema, taskId: external_exports.string().uuid().optional(), sessionId: external_exports.string().min(1).max(128).optional() }
-    }, async ({ taskId, ...args }) => safe(async () => {
-      const task2 = await tasks.resume(args, taskId);
-      return { task: clientTask(task2), ...waitCommand([task2.taskId]) };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_context"))
-    server.registerTool("black_gravity_context", {
-      outputSchema: outputSchemas.black_gravity_context,
-      description: "Inspect the current tree hash, structured report, criteria and inherited decisions of a completed task before transferring it to another role. Reports and decisions remain claims; a hash proves content identity only.",
-      inputSchema: { taskId: external_exports.string().uuid() }
-    }, async ({ taskId }) => safe(() => tasks.context(taskId))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_handoff"))
-    server.registerTool("black_gravity_handoff", {
-      outputSchema: outputSchemas.black_gravity_handoff,
-      description: "Start a new conversation in an independent copy of a completed task, carrying its structured report, decisions, criteria and test provenance, optionally on another registered provider. Bind to the treeSha256 from context. Reviewers inspect modified files without altering the implementation copy. Verification and human integration approval remain required.",
-      inputSchema: {
-        sourceTaskId: external_exports.string().uuid(),
-        expectedContextSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-        provider: providerEnum.optional(),
-        memory: memorySelectionSchema.optional(),
-        allowedTools: nativeToolsSchema.optional(),
-        mcpServers: mcpSelectionSchema.optional(),
-        prompt: external_exports.string().min(1),
-        role: configuredRoleSchema,
-        effort: effortSchema.optional(),
-        model: external_exports.string().min(1).max(128).nullable().optional(),
-        decisions: decisionsSchema.optional(),
-        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional()
-      }
-    }, async ({ sourceTaskId, ...args }) => safe(async () => {
-      const source = tasks.status(sourceTaskId);
-      const task2 = await tasks.run({ ...args, contextTaskId: sourceTaskId, workingDirectory: source.workingDirectory });
-      return { task: clientTask(task2), ...waitCommand([task2.taskId]) };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_compare"))
-    server.registerTool("black_gravity_compare", {
-      outputSchema: outputSchemas.black_gravity_compare,
-      description: "Start read-only reviewer tasks with 2 to 4 distinct agy model IDs against independent copies of the same hashed context. Each model consumes quota. Returns task IDs and comparison ID; inspect start errors and wait for each task before synthesizing.",
-      inputSchema: {
-        sourceTaskId: external_exports.string().uuid(),
-        expectedContextSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-        models: comparisonModelsSchema,
-        prompt: external_exports.string().min(1),
-        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional()
-      }
-    }, async ({ sourceTaskId, expectedContextSha256, models, prompt, timeoutSeconds }) => safe(async () => {
-      const result = await tasks.compare(sourceTaskId, expectedContextSha256, models, prompt, timeoutSeconds);
-      return { ...result, ...result.taskIds.length > 0 ? waitCommand(result.taskIds) : {} };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_comparison"))
-    server.registerTool("black_gravity_comparison", {
-      outputSchema: outputSchemas.black_gravity_comparison,
-      description: "Read retained comparison opinions, per-model failures, token usage and findings grouped by exact file/line/quote. Distinguish identical findings, different interpretations and findings not reported by every model. Missing or failed opinions are not agreement. Check contextStale, complete and unverified fields; Codex must inspect and synthesize the evidence. No integration is performed.",
-      inputSchema: { comparisonId: external_exports.string().uuid() }
-    }, async ({ comparisonId }) => safe(() => tasks.comparison(comparisonId))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_preview"))
-    server.registerTool("black_gravity_preview", {
-      outputSchema: outputSchemas.black_gravity_preview,
-      description: "Return A/M/D files, per-file line statistics, totals, binary markers, patch, SHA-256 and client-reported test evidence with stale markers. Requires a finished task.",
-      inputSchema: { taskId: external_exports.string().uuid(), includePatch: external_exports.boolean().optional() }
-    }, async ({ taskId, includePatch }) => safe(() => tasks.preview(taskId, includePatch))());
-  const chunkInput = { offset: external_exports.number().int().min(0).optional(), limit: external_exports.number().int().min(2).max(5e4).optional() };
-  if (toolEnabled(tasks.toolProfile, "black_gravity_read_patch"))
-    server.registerTool("black_gravity_read_patch", {
-      outputSchema: outputSchemas.black_gravity_read_patch,
-      description: "Read at most 50000 UTF-16 units of the current patch, optionally selecting a changed path. Bind every read to the full preview hash. Follow nextOffset until hasMore is false. Use preview with includePatch false for metadata.",
-      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/), path: external_exports.string().min(1).max(1e3).optional(), ...chunkInput }
-    }, async ({ taskId, expectedSha256, path: path37, offset, limit }) => safe(() => tasks.readPatch(taskId, expectedSha256, path37, offset, limit))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_read_result"))
-    server.registerTool("black_gravity_read_result", {
-      outputSchema: outputSchemas.black_gravity_read_result,
-      description: "Read the final CLI result serialized as JSON in bounded chunks. Returns ready false while active. Keep contentSha256 for subsequent requests and reconstruct the JSON by concatenating text.",
-      inputSchema: { taskId: external_exports.string().uuid(), expectedContentSha256: external_exports.string().regex(/^[a-f0-9]{64}$/).optional(), ...chunkInput }
-    }, async ({ taskId, offset, limit, expectedContentSha256 }) => safe(() => tasks.readResult(taskId, offset, limit, expectedContentSha256))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_verify"))
-    server.registerTool("black_gravity_verify", {
-      outputSchema: outputSchemas.black_gravity_verify,
-      description: "Check actual artifacts and ground Codex review quotes in file lines. Requires criteria defined before the task. A CLI SUCCESS or unsupported claim is not verification; client review remains client-reported.",
-      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/), reviews: reviewSchema.optional() }
-    }, async ({ taskId, expectedSha256, reviews }) => safe(() => tasks.verify(taskId, expectedSha256, reviews))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_test"))
-    server.registerTool("black_gravity_test", {
-      outputSchema: outputSchemas.black_gravity_test,
-      description: "Start an asynchronous exact-command test. Windows defaults to the bridge-owned LPAC executor and supports explicit ProcessContainer selection on x64 Windows with PSEC. The explicit legacy agy backend keeps its native sandbox flow. Within a human-authorized global ceiling, the MCP caller chooses the narrower test selection; delegated Gemini cannot authorize or change it. Captures actual output, exit status and file fingerprints. Optionally permits up to three repair retries. Use the returned taskId for events, result, review and integration.",
-      inputSchema: {
-        taskId: external_exports.string().uuid(),
-        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-        command: testCommandSchema,
-        retries: external_exports.number().int().min(0).max(3).optional(),
-        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
-        sandbox: sandboxSelectionInputSchema.optional()
-      }
-    }, async ({ taskId, expectedSha256, command: command2, retries, timeoutSeconds, sandbox }) => safe(async () => ({ task: clientTask(await tasks.startTests(taskId, expectedSha256, command2, retries, timeoutSeconds, sandbox)) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_record_test"))
-    server.registerTool("black_gravity_record_test", {
-      outputSchema: outputSchemas.black_gravity_record_test,
-      description: "Record a test already executed by the client in the isolated copy. Bind command, exit code and output to the reviewed patch. These are client-reported results; the bridge does not execute or independently verify the command. Do not include secrets in output.",
-      inputSchema: {
-        taskId: external_exports.string().uuid(),
-        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-        command: external_exports.string().min(1).max(1e3),
-        exitCode: external_exports.number().int().min(0).max(255),
-        output: external_exports.string().max(4e3).optional()
-      }
-    }, async ({ taskId, expectedSha256, command: command2, exitCode, output: output2 }) => safe(() => tasks.recordTest(taskId, expectedSha256, command2, exitCode, output2))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_integrate"))
-    server.registerTool("black_gravity_integrate", {
-      outputSchema: outputSchemas.black_gravity_integrate,
-      description: "Apply a currently verified patch bound to its preview SHA-256. In automatic mode (default), verified integration is authorized automatically. With BRIDGE_APPROVAL_MODE=ask, an MCP confirmation form is always required even for previously authorized or remembered roots. Caller text or tool arguments cannot grant authorization.",
-      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
-    }, async ({ taskId, expectedSha256 }) => safe(() => tasks.integrate(taskId, expectedSha256, tasks.approvalMode === "auto" ? void 0 : async (preview) => {
-      if (!server.server.getClientCapabilities()?.elicitation?.form) {
-        throw new BridgeError("APPROVAL_UNAVAILABLE", "The MCP client must support form elicitation to confirm integration");
-      }
-      const files = preview.fileSummaries.map((file3) => `${file3.status} ${JSON.stringify(file3.path)} (${file3.binary ? "binary" : "+" + file3.insertions + " -" + file3.deletions})`).join("\n");
-      const answer = await server.server.elicitInput({
-        mode: "form",
-        message: `Apply ${preview.summary.filesChanged} file(s) to the original project?
-Source: ${JSON.stringify(preview.sourceDirectory)}
-Task: ${taskId}
-Reviewed SHA-256: ${preview.sha256}
-${files}
-Integration modifies the original. Confirm only after reviewing the patch and the tests.`,
-        requestedSchema: { type: "object", properties: {
-          confirm: { type: "boolean", title: "I confirm the integration of this patch", default: false }
-        }, required: ["confirm"] }
-      }, { timeout: 3e5 }).catch(() => {
-        throw new BridgeError("APPROVAL_FAILED", "Client confirmation failed or timed out; no changes were applied");
-      });
-      return { confirmed: answer.action === "accept" && answer.content?.confirm === true };
-    }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_discard"))
-    server.registerTool("black_gravity_discard", {
-      outputSchema: outputSchemas.black_gravity_discard,
-      description: "Delete the copy and baseline of a finished task, including resumed tasks sharing that copy. Active copies are refused. The source project is preserved.",
-      inputSchema: { taskId: external_exports.string().uuid() }
-    }, async ({ taskId }) => safe(async () => ({ task: clientTask(await tasks.discard(taskId)) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_cleanup"))
-    server.registerTool("black_gravity_cleanup", {
-      outputSchema: outputSchemas.black_gravity_cleanup,
-      description: "Remove finished copies older than COPY_RETENTION_HOURS. Active copies are preserved.",
-      inputSchema: {}
-    }, safe(() => tasks.cleanup()));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_send_message"))
-    server.registerTool("black_gravity_send_message", {
-      outputSchema: outputSchemas.black_gravity_send_message,
-      description: "Queue bounded caller text for the retained conversation. A running turn finishes first; then the bridge starts an official session continuation. Sent means the bridge accepted that new task, not proof the model read it. Cannot approve permissions or integration.",
-      inputSchema: { taskId: external_exports.string().uuid(), messageId: external_exports.string().uuid(), text: external_exports.string().min(1).max(2e3) }
-    }, async ({ taskId, messageId, text }) => safe(() => tasks.sendMessage(taskId, messageId, text))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_set_delivery_mode"))
-    server.registerTool("black_gravity_set_delivery_mode", {
-      outputSchema: outputSchemas.black_gravity_set_delivery_mode,
-      description: "Select compact public messages or legacy full events. This changes local task metadata, not agy permissions. Cursors belong to their delivery mode; restart after zero when switching.",
-      inputSchema: { taskId: external_exports.string().uuid(), deliveryMode: deliveryModeSchema }
-    }, async ({ taskId, deliveryMode }) => safe(() => tasks.setDeliveryMode(taskId, deliveryMode))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_status"))
-    server.registerTool("black_gravity_status", {
-      outputSchema: outputSchemas.black_gravity_status,
-      description: "Return task metadata, status, process ID and isolated copy path when available.",
-      inputSchema: { taskId: external_exports.string().uuid() }
-    }, async ({ taskId }) => safe(() => ({ task: clientTask(tasks.status(taskId)) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_tasks"))
-    server.registerTool("black_gravity_tasks", {
-      outputSchema: outputSchemas.black_gravity_tasks,
-      description: "Recover task IDs and metadata from local bridge state, including tasks from earlier server processes and quarantined snapshots.",
-      inputSchema: {}
-    }, safe(() => ({
-      tasks: tasks.list().map((task2) => {
-        const delivered = clientTask(task2);
-        if ("prompt" in delivered) {
-          const { prompt: _prompt, ...metadata } = delivered;
-          return metadata;
-        }
-        return delivered;
-      }),
-      quarantinedTasks: tasks.lastQuarantinedTasks()
-    })));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_events"))
-    server.registerTool("black_gravity_events", {
-      outputSchema: outputSchemas.black_gravity_events,
-      description: "Read live normalized agy events after a sequence cursor. Includes original agy event payloads.",
-      inputSchema: { taskId: external_exports.string().uuid(), after: external_exports.number().int().min(0).optional(), limit: external_exports.number().int().min(1).max(1e3).optional() }
-    }, async ({ taskId, after, limit }) => safe(() => tasks.readEvents(taskId, after, limit))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_wait"))
-    server.registerTool("black_gravity_wait", {
-      outputSchema: outputSchemas.black_gravity_wait,
-      description: "Wait up to 60 seconds. In messages mode, return early on a compact public question/blocker and exclude raw events/progress notifications. In legacy events mode, retain observed event progress and bounded history. Carry cursorMode from the previous response to reset safely after a delivery change. A wait timeout/cancellation leaves the task running; disclose truncated history.",
-      inputSchema: { taskId: external_exports.string().uuid(), cursorMode: deliveryModeSchema.optional(), after: external_exports.number().int().min(0).optional(), timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
-    }, async ({ taskId, after, timeoutSeconds, cursorMode }, extra) => safe(() => tasks.wait(taskId, after, timeoutSeconds, extra.signal, extra._meta?.progressToken === void 0 ? void 0 : async (event) => {
-      await extra.sendNotification({ method: "notifications/progress", params: {
-        progressToken: extra._meta.progressToken,
-        progress: event.sequence,
-        message: taskId + ": " + event.type
-      } });
-    }, cursorMode))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_result"))
-    server.registerTool("black_gravity_result", {
-      outputSchema: outputSchemas.black_gravity_result,
-      description: "Return terminal result, usage and error once the task finishes. Use black_gravity_preview for the patch.",
-      inputSchema: { taskId: external_exports.string().uuid(), includeResult: external_exports.boolean().optional() }
-    }, async ({ taskId, includeResult }) => safe(() => {
-      const result = tasks.result(taskId);
-      if (includeResult !== false && result.task.deliveryMode !== "messages")
-        return { ...result, task: clientTask(result.task) };
-      const { prompt, result: output2, includedFiles, report: report2, handoff: handoff2, roleDefinition, messages, messageCursor, inbox, dispatching, sourceMessage, peerRequests, peerRequestsTruncated, outputSchema, artifactPaths, structuredResult, artifacts, ...metadata } = result.task;
-      void messages;
-      void messageCursor;
-      void inbox;
-      void dispatching;
-      void sourceMessage;
-      void peerRequests;
-      void peerRequestsTruncated;
-      void outputSchema;
-      void artifactPaths;
-      void structuredResult;
-      void artifacts;
-      return {
-        ...result,
-        task: result.task.deliveryMode === "messages" ? compactTask(result.task) : metadata,
-        resultAvailable: output2 !== void 0,
-        reportAvailable: report2 !== void 0,
-        handoffAvailable: handoff2 !== void 0,
-        roleDefinitionAvailable: roleDefinition !== void 0,
-        includedFileCount: includedFiles?.length ?? 0,
-        structuredResultAvailable: result.task.structuredResult !== void 0,
-        artifactCount: result.task.artifacts?.length
-      };
-    })());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_cancel"))
-    server.registerTool("black_gravity_cancel", {
-      outputSchema: outputSchemas.black_gravity_cancel,
-      description: "Cancel a queued task or terminate its local agy process.",
-      inputSchema: { taskId: external_exports.string().uuid() }
-    }, async ({ taskId }) => safe(async () => ({ task: clientTask(await tasks.cancel(taskId)) }))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_sessions"))
-    server.registerTool("black_gravity_sessions", {
-      outputSchema: outputSchemas.black_gravity_sessions,
-      description: "List conversation IDs recovered from local persisted tasks. agy does not advertise a session-list command.",
-      inputSchema: {}
-    }, safe(() => ({ sessions: tasks.sessions(), scope: "local bridge state" })));
-  if (toolEnabled(tasks.toolProfile, "black_gravity_read_structured_result"))
-    server.registerTool("black_gravity_read_structured_result", {
-      outputSchema: outputSchemas.black_gravity_read_structured_result,
-      description: "Read the independently validated structured result JSON in bounded chunks. Completed tasks only. Bind reads to contentSha256 and follow nextOffset until hasMore is false.",
-      inputSchema: { taskId: external_exports.string().uuid(), expectedContentSha256: external_exports.string().regex(/^[a-f0-9]{64}$/).optional(), ...chunkInput }
-    }, async ({ taskId, offset, limit, expectedContentSha256 }) => safe(() => tasks.readStructuredResult(taskId, offset, limit, expectedContentSha256))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_artifacts"))
-    server.registerTool("black_gravity_artifacts", {
-      outputSchema: outputSchemas.black_gravity_artifacts,
-      description: "List artifacts recorded for a completed task with their SHA-256 and byte sizes.",
-      inputSchema: { taskId: external_exports.string().uuid() }
-    }, async ({ taskId }) => safe(() => tasks.listArtifacts(taskId))());
-  if (toolEnabled(tasks.toolProfile, "black_gravity_read_artifact"))
-    server.registerTool("black_gravity_read_artifact", {
-      outputSchema: outputSchemas.black_gravity_read_artifact,
-      description: "Read recorded artifact bytes encoded as base64 in bounded chunks. Bound reads to the recorded artifact SHA-256.",
-      inputSchema: {
-        taskId: external_exports.string().uuid(),
-        path: external_exports.string().min(1).max(1e3),
-        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
-        offset: external_exports.number().int().min(0).optional(),
-        limit: external_exports.number().int().min(1).max(65536).optional()
-      }
-    }, async ({ taskId, path: path37, expectedSha256, offset, limit }) => safe(() => tasks.readArtifact(taskId, path37, expectedSha256, offset, limit))());
-  const connect = server.connect.bind(server);
-  server.connect = (transport) => connect(redactingTransport(transport));
-  return server;
-}
-
 // dist/src/group-store.js
-import { lstatSync as lstatSync12, readdirSync as readdirSync7, readFileSync as readFileSync10, realpathSync as realpathSync13, rmSync as rmSync9, writeFileSync as writeFileSync10 } from "node:fs";
-import { randomUUID as randomUUID17 } from "node:crypto";
-import path33 from "node:path";
 var GroupStore = class {
   state;
   root;
   identity;
   constructor(directory) {
     this.state = new StateStore(directory);
-    this.root = realpathSync13.native(directory);
+    this.root = realpathSync12.native(directory);
     this.identity = this.directoryIdentity();
   }
   directoryIdentity() {
     let current = this.root;
     for (; ; ) {
-      const stat5 = lstatSync12(current);
+      const stat5 = lstatSync10(current);
       if (!stat5.isDirectory() || stat5.isSymbolicLink())
         throw new BridgeError("INVALID_STATE", "Unsafe group storage ancestry");
-      const parent = path33.dirname(current);
+      const parent = path31.dirname(current);
       if (parent === current)
         break;
       current = parent;
     }
-    const stat4 = lstatSync12(this.root, { bigint: true });
+    const stat4 = lstatSync10(this.root, { bigint: true });
     return stat4.dev.toString() + ":" + stat4.ino.toString();
   }
   file(groupId) {
@@ -67097,15 +64195,15 @@ var GroupStore = class {
       throw new BridgeError("INVALID_STATE", "Group storage identity changed");
     if (!/^[a-f0-9-]{36}$/i.test(groupId))
       throw new BridgeError("INVALID_GROUP", "Invalid group ID");
-    return path33.join(this.root, "group-" + groupId.toLowerCase() + ".json");
+    return path31.join(this.root, "group-" + groupId.toLowerCase() + ".json");
   }
   read(groupId) {
     const file3 = this.file(groupId);
     try {
-      const stat4 = lstatSync12(file3);
+      const stat4 = lstatSync10(file3);
       if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1 || stat4.size > 5 * 1024 * 1024)
         throw Error("Unsafe group file");
-      const record2 = groupRecordSchema.parse(JSON.parse(readFileSync10(file3, "utf8")));
+      const record2 = groupRecordSchema.parse(JSON.parse(readFileSync9(file3, "utf8")));
       if (record2.groupId.toLowerCase() !== groupId.toLowerCase() || record2.definitionSha256 !== groupDefinitionSha256(record2.definition))
         throw Error("Group identity or definition changed");
       for (const node2 of Object.values(record2.nodes))
@@ -67123,11 +64221,11 @@ var GroupStore = class {
     }
   }
   list() {
-    this.file(randomUUID17());
+    this.file(randomUUID16());
     return readdirSync7(this.root).filter((name) => /^group-[a-f0-9-]{36}\.json$/.test(name)).map((name) => this.read(name.slice(6, -5)));
   }
   write(record2) {
-    const validated = groupRecordSchema.parse(record2), file3 = this.file(record2.groupId), temporary = file3 + "." + randomUUID17() + ".tmp";
+    const validated = groupRecordSchema.parse(record2), file3 = this.file(record2.groupId), temporary = file3 + "." + randomUUID16() + ".tmp";
     try {
       try {
         this.read(record2.groupId);
@@ -67144,12 +64242,12 @@ var GroupStore = class {
 };
 
 // dist/src/group-manager.js
-import { createHash as createHash27, randomUUID as randomUUID18 } from "node:crypto";
+import { createHash as createHash26, randomUUID as randomUUID17 } from "node:crypto";
 import { setTimeout as delay3 } from "node:timers/promises";
-import path34 from "node:path";
-import { fileURLToPath as fileURLToPath4 } from "node:url";
+import path32 from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 var finished = /* @__PURE__ */ new Set(["completed", "failed", "cancelled"]);
-var bridgeDirectory = path34.dirname(fileURLToPath4(import.meta.url));
+var bridgeDirectory = path32.dirname(fileURLToPath3(import.meta.url));
 function coordinationCause(error62) {
   const name = error62 instanceof Error ? error62.constructor?.name : void 0;
   const cause = { errorClass: typeof name === "string" && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : error62 instanceof Error ? "Error" : "NonError" };
@@ -67169,15 +64267,15 @@ function coordinationCause(error62) {
     let file3 = match[2];
     if (file3.startsWith("file:")) {
       try {
-        file3 = fileURLToPath4(file3);
+        file3 = fileURLToPath3(file3);
       } catch {
         continue;
       }
     }
-    if (!path34.isAbsolute(file3))
+    if (!path32.isAbsolute(file3))
       continue;
-    const relative2 = path34.relative(bridgeDirectory, file3);
-    if (!relative2 || relative2.startsWith("..") || path34.isAbsolute(relative2) || relative2.split(/[\\/]/).includes("node_modules"))
+    const relative2 = path32.relative(bridgeDirectory, file3);
+    if (!relative2 || relative2.startsWith("..") || path32.isAbsolute(relative2) || relative2.split(/[\\/]/).includes("node_modules"))
       continue;
     if (match[1].length <= 128 && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(match[1])) {
       cause.frame = match[1];
@@ -67187,7 +64285,7 @@ function coordinationCause(error62) {
   return cause;
 }
 function profileHash(value) {
-  return createHash27("sha256").update(JSON.stringify(value)).digest("hex");
+  return createHash26("sha256").update(JSON.stringify(value)).digest("hex");
 }
 function graph(record2) {
   return { nodes: record2.definition.jobs.map(({ key, owner, dependsOn }) => ({ key, owner, dependsOn })) };
@@ -67206,7 +64304,7 @@ var GroupManager = class {
   tasks;
   config;
   store;
-  ownerId = randomUUID18();
+  ownerId = randomUUID17();
   loops = /* @__PURE__ */ new Map();
   stopped = false;
   waiting = 0;
@@ -67307,8 +64405,8 @@ var GroupManager = class {
           messageId,
           toNode: input2.toNode,
           text: input2.text,
-          sha256: createHash27("sha256").update(input2.text).digest("hex"),
-          transportId: randomUUID18(),
+          sha256: createHash26("sha256").update(input2.text).digest("hex"),
+          transportId: randomUUID17(),
           state: allowed ? "pending" : "failed",
           ...!allowed ? { error: { code: "PEER_ROUTE_DENIED", message: "This directed peer route was not selected" } } : {}
         });
@@ -67607,7 +64705,7 @@ var GroupManager = class {
         taskId: input2.taskId,
         outputSha256: input2.outputSha256,
         ...summary ? { summary: summary.slice(0, 2e3) } : {},
-        reference: { tool: "black_gravity_read_result", taskId: task2.taskId, contentSha256: createHash27("sha256").update(JSON.stringify(task2.result ?? null)).digest("hex") }
+        reference: { tool: "black_gravity_read_result", taskId: task2.taskId, contentSha256: createHash26("sha256").update(JSON.stringify(task2.result ?? null)).digest("hex") }
       };
     } finally {
       registry2?.();
@@ -67856,16 +64954,16 @@ var GroupManager = class {
 
 // dist/src/task-manager.js
 import { createHash as createHash30, randomUUID as randomUUID20 } from "node:crypto";
-import { createReadStream as createReadStream6, existsSync as existsSync4, lstatSync as lstatSync14, renameSync as renameSync8, rmSync as rmSync10, writeFileSync as writeFileSync11 } from "node:fs";
+import { createReadStream as createReadStream6, existsSync as existsSync4, lstatSync as lstatSync13, renameSync as renameSync8, rmSync as rmSync10, writeFileSync as writeFileSync11 } from "node:fs";
 import { lstat as lstat20, readdir as readdir15, readFile as readFile12, writeFile as writeFile10 } from "node:fs/promises";
-import path36 from "node:path";
+import path35 from "node:path";
 import os13 from "node:os";
 
 // dist/src/workspace-archive.js
-import { createHash as createHash28, randomUUID as randomUUID19 } from "node:crypto";
-import { lstatSync as lstatSync13, realpathSync as realpathSync14, renameSync as renameSync7 } from "node:fs";
-import { chmod as chmod4, lstat as lstat19, mkdir as mkdir11, open as open11, readdir as readdir14, readFile as readFile11, realpath as realpath13, rm as rm10, writeFile as writeFile9 } from "node:fs/promises";
-import path35 from "node:path";
+import { createHash as createHash27, randomUUID as randomUUID18 } from "node:crypto";
+import { lstatSync as lstatSync11, realpathSync as realpathSync13, renameSync as renameSync7 } from "node:fs";
+import { chmod as chmod4, lstat as lstat18, mkdir as mkdir11, open as open10, readdir as readdir14, readFile as readFile11, realpath as realpath13, rm as rm10, writeFile as writeFile9 } from "node:fs/promises";
+import path33 from "node:path";
 var ARCHIVE_MANIFEST_FILE_NAME = "manifest.json";
 var ARCHIVE_PATCH_FILE_NAME = "patch.diff";
 var ARCHIVE_RECEIPT_FILE_NAME = "receipt.jsonl";
@@ -67943,33 +65041,33 @@ function archiveDirectoryFor(stateDirectory, taskId) {
   if (!UUID_RE.test(taskId)) {
     throw new BridgeError("INVALID_STATE", "Invalid taskId for archive path");
   }
-  const canonicalState = realpathSync14.native(stateDirectory);
-  return path35.join(canonicalState, TASK_ARCHIVES_DIR_NAME, taskId.toLowerCase());
+  const canonicalState = realpathSync13.native(stateDirectory);
+  return path33.join(canonicalState, TASK_ARCHIVES_DIR_NAME, taskId.toLowerCase());
 }
 function hasTaskArchive(stateDirectory, taskId) {
   if (!UUID_RE.test(taskId))
     return false;
   try {
     const dir = archiveDirectoryFor(stateDirectory, taskId);
-    const stat4 = lstatSync13(path35.join(dir, ARCHIVE_MANIFEST_FILE_NAME));
+    const stat4 = lstatSync11(path33.join(dir, ARCHIVE_MANIFEST_FILE_NAME));
     return stat4.isFile() && !stat4.isSymbolicLink();
   } catch {
     return false;
   }
 }
 async function writeImmutableBlob(blobsDir, sha2562, bytes) {
-  const actual = createHash28("sha256").update(bytes).digest("hex");
+  const actual = createHash27("sha256").update(bytes).digest("hex");
   if (actual !== sha2562) {
     throw new BridgeError("CHECKPOINT_INVALID", "Blob hash mismatch while archiving checkpoint");
   }
-  const target = path35.join(blobsDir, sha2562);
+  const target = path33.join(blobsDir, sha2562);
   try {
-    const existing = await lstat19(target);
+    const existing = await lstat18(target);
     if (!existing.isFile() || existing.isSymbolicLink() || existing.size !== bytes.length) {
       throw new BridgeError("CHECKPOINT_INVALID", "Existing archive blob is corrupted or linked");
     }
     const disk = await readFile11(target);
-    if (createHash28("sha256").update(disk).digest("hex") !== sha2562) {
+    if (createHash27("sha256").update(disk).digest("hex") !== sha2562) {
       throw new BridgeError("CHECKPOINT_INVALID", "Existing archive blob digest mismatch");
     }
     return;
@@ -67977,7 +65075,7 @@ async function writeImmutableBlob(blobsDir, sha2562, bytes) {
     if (error62.code !== "ENOENT")
       throw error62;
   }
-  const temp = path35.join(blobsDir, `${sha2562}.${randomUUID19()}.tmp`);
+  const temp = path33.join(blobsDir, `${sha2562}.${randomUUID18()}.tmp`);
   try {
     await writeFile9(temp, bytes, { flag: "wx", mode: 384 });
     renameSync7(temp, target);
@@ -67987,7 +65085,7 @@ async function writeImmutableBlob(blobsDir, sha2562, bytes) {
   }
 }
 function computeManifestDigest(payload) {
-  return createHash28("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+  return createHash27("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
 }
 function managedAuxPathsForArchive(project) {
   const aux = new Set((project.providedSkills ?? []).flatMap((skill) => skill.files.map((file3) => validRelative(file3.path))));
@@ -68007,14 +65105,14 @@ async function archiveProvidedSkillBlobs(stateDirectory, taskId, copyDirectory, 
     return;
   const canonicalState = await realpath13(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
-  const skillBlobsDir = path35.join(archiveDir, ARCHIVE_SKILLS_DIR_NAME);
+  const skillBlobsDir = path33.join(archiveDir, ARCHIVE_SKILLS_DIR_NAME);
   await mkdir11(skillBlobsDir, { recursive: true, mode: 448 });
   await assertNoLinkAncestryAsync(skillBlobsDir, canonicalState);
   for (const skill of providedSkills) {
     for (const file3 of skill.files) {
       const source = await checkedPath(copyDirectory, validRelative(file3.path), true);
       const bytes = await readFile11(source);
-      if (createHash28("sha256").update(bytes).digest("hex") !== file3.sha256) {
+      if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
         throw new BridgeError("PROVIDED_SKILL_CHANGED", `Provided skill digest mismatch while archiving: ${file3.path}`);
       }
       await writeImmutableBlob(skillBlobsDir, file3.sha256, bytes);
@@ -68026,7 +65124,7 @@ async function archiveTaskCheckpoint(params) {
   const { project, taskId, lineageId, mode } = params;
   const archiveDir = archiveDirectoryFor(params.stateDirectory, taskId);
   if (params.requireFreshArchive) {
-    const existingArchive = await lstat19(archiveDir).catch((error62) => {
+    const existingArchive = await lstat18(archiveDir).catch((error62) => {
       if (error62.code === "ENOENT")
         return void 0;
       throw error62;
@@ -68060,7 +65158,7 @@ async function archiveTaskCheckpoint(params) {
     entries2.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry2 of entries2) {
       const rel = prefix ? `${prefix}/${entry2.name}` : entry2.name;
-      const full = path35.join(dir, entry2.name);
+      const full = path33.join(dir, entry2.name);
       if (entry2.isSymbolicLink()) {
         throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace contains a symbolic link: " + rel);
       }
@@ -68070,13 +65168,13 @@ async function archiveTaskCheckpoint(params) {
         if (auxPaths.has(rel))
           continue;
         const relValid = validRelative(rel);
-        const stat4 = await lstat19(full);
+        const stat4 = await lstat18(full);
         workingTotalBytes += stat4.size;
         if (workingBlobs.length + 1 > limits.maxCopyFiles || workingTotalBytes > limits.maxCopyBytes) {
           throw new BridgeError("COPY_LIMIT_EXCEEDED", "Workspace exceeds copy limits while archiving");
         }
         const bytes = await readFile11(full);
-        const sha2562 = createHash28("sha256").update(bytes).digest("hex");
+        const sha2562 = createHash27("sha256").update(bytes).digest("hex");
         workingBlobs.push({ path: relValid, sha256: sha2562, mode: stat4.mode & 511, bytes });
       } else {
         throw new BridgeError("UNSAFE_PROJECT_PATH", "Workspace contains a non-regular file: " + rel);
@@ -68100,7 +65198,7 @@ async function archiveTaskCheckpoint(params) {
   if (project.executionPolicy) {
     const receiptPath = project.executionPolicy.receiptPath;
     await assertNoLinkAncestryAsync(receiptPath);
-    const stat4 = await lstat19(receiptPath, { bigint: true });
+    const stat4 = await lstat18(receiptPath, { bigint: true });
     if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1n || stat4.dev.toString() !== project.executionPolicy.receiptIdentity.dev || stat4.ino.toString() !== project.executionPolicy.receiptIdentity.ino) {
       throw new BridgeError("INVALID_RECEIPT", "Execution policy receipt identity mismatch while archiving");
     }
@@ -68108,13 +65206,13 @@ async function archiveTaskCheckpoint(params) {
     receiptSnapshot = {
       executionId: project.executionPolicy.executionId,
       receiptPath,
-      sha256: createHash28("sha256").update(receiptBytes).digest("hex"),
+      sha256: createHash27("sha256").update(receiptBytes).digest("hex"),
       bytes: receiptBytes.length
     };
   }
-  const blobsDir = path35.join(archiveDir, ARCHIVE_BLOBS_DIR_NAME);
+  const blobsDir = path33.join(archiveDir, ARCHIVE_BLOBS_DIR_NAME);
   await mkdir11(blobsDir, { recursive: true, mode: 448 });
-  await assertNoLinkAncestryAsync(blobsDir, realpathSync14.native(params.stateDirectory));
+  await assertNoLinkAncestryAsync(blobsDir, realpathSync13.native(params.stateDirectory));
   for (const entry2 of baselineBlobs) {
     await writeImmutableBlob(blobsDir, entry2.sha256, entry2.bytes);
   }
@@ -68123,11 +65221,11 @@ async function archiveTaskCheckpoint(params) {
   }
   await archiveProvidedSkillBlobs(params.stateDirectory, taskId, project.copyDirectory, project.providedSkills);
   const patchBytes = Buffer.from(preview.patch, "utf8");
-  if (createHash28("sha256").update(patchBytes).digest("hex") !== preview.sha256) {
+  if (createHash27("sha256").update(patchBytes).digest("hex") !== preview.sha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Preview patch digest mismatch while archiving");
   }
-  const patchPath = path35.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
-  const patchTmp = `${patchPath}.${randomUUID19()}.tmp`;
+  const patchPath = path33.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
+  const patchTmp = `${patchPath}.${randomUUID18()}.tmp`;
   try {
     await writeFile9(patchTmp, patchBytes, { flag: "wx", mode: 384 });
     renameSync7(patchTmp, patchPath);
@@ -68136,8 +65234,8 @@ async function archiveTaskCheckpoint(params) {
     });
   }
   if (receiptBytes) {
-    const receiptArchivePath = path35.join(archiveDir, ARCHIVE_RECEIPT_FILE_NAME);
-    const receiptTmp = `${receiptArchivePath}.${randomUUID19()}.tmp`;
+    const receiptArchivePath = path33.join(archiveDir, ARCHIVE_RECEIPT_FILE_NAME);
+    const receiptTmp = `${receiptArchivePath}.${randomUUID18()}.tmp`;
     try {
       await writeFile9(receiptTmp, receiptBytes, { flag: "wx", mode: 384 });
       renameSync7(receiptTmp, receiptArchivePath);
@@ -68181,8 +65279,8 @@ async function archiveTaskCheckpoint(params) {
     ...payload,
     manifestSha256: computeManifestDigest(payload)
   });
-  const manifestPath = path35.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
-  const manifestTmp = `${manifestPath}.${randomUUID19()}.tmp`;
+  const manifestPath = path33.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
+  const manifestTmp = `${manifestPath}.${randomUUID18()}.tmp`;
   try {
     await writeFile9(manifestTmp, JSON.stringify(manifest) + "\n", { flag: "wx", mode: 384 });
     renameSync7(manifestTmp, manifestPath);
@@ -68200,10 +65298,10 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
   const canonicalState = await realpath13(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   await assertNoLinkAncestryAsync(archiveDir, canonicalState);
-  const manifestPath = path35.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
+  const manifestPath = path33.join(archiveDir, ARCHIVE_MANIFEST_FILE_NAME);
   let manifestText;
   try {
-    const stat4 = await lstat19(manifestPath);
+    const stat4 = await lstat18(manifestPath);
     if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.size > 5e7) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived checkpoint manifest is unsafe or oversized");
     }
@@ -68232,11 +65330,11 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
   if (options?.expectedManifestSha256 && options.expectedManifestSha256 !== manifestSha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Archived checkpoint manifest does not match task record digest");
   }
-  const patchPath = path35.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
+  const patchPath = path33.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
   await assertNoLinkAncestryAsync(patchPath, archiveDir);
   let patchBuf;
   try {
-    const stat4 = await lstat19(patchPath);
+    const stat4 = await lstat18(patchPath);
     if (!stat4.isFile() || stat4.isSymbolicLink()) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived patch is not a regular file");
     }
@@ -68246,15 +65344,15 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
       throw error62;
     throw new BridgeError("CHECKPOINT_INVALID", "Archived patch file is missing or unreadable");
   }
-  if (createHash28("sha256").update(patchBuf).digest("hex") !== manifest.patchSha256 || manifest.preview.sha256 !== manifest.patchSha256) {
+  if (createHash27("sha256").update(patchBuf).digest("hex") !== manifest.patchSha256 || manifest.preview.sha256 !== manifest.patchSha256) {
     throw new BridgeError("CHECKPOINT_INVALID", "Archived patch hash mismatch");
   }
   if (manifest.receipt) {
-    const receiptPath = path35.join(archiveDir, ARCHIVE_RECEIPT_FILE_NAME);
+    const receiptPath = path33.join(archiveDir, ARCHIVE_RECEIPT_FILE_NAME);
     await assertNoLinkAncestryAsync(receiptPath, archiveDir);
     let receiptBuf;
     try {
-      const stat4 = await lstat19(receiptPath);
+      const stat4 = await lstat18(receiptPath);
       if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.size !== manifest.receipt.bytes) {
         throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt file identity or size mismatch");
       }
@@ -68264,22 +65362,22 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
         throw error62;
       throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt file is missing or unreadable");
     }
-    if (createHash28("sha256").update(receiptBuf).digest("hex") !== manifest.receipt.sha256) {
+    if (createHash27("sha256").update(receiptBuf).digest("hex") !== manifest.receipt.sha256) {
       throw new BridgeError("CHECKPOINT_INVALID", "Archived receipt hash mismatch");
     }
   }
   if (options?.verifyAllBlobs !== false) {
-    const blobsDir = path35.join(archiveDir, ARCHIVE_BLOBS_DIR_NAME);
+    const blobsDir = path33.join(archiveDir, ARCHIVE_BLOBS_DIR_NAME);
     const seen = /* @__PURE__ */ new Set();
     for (const entry2 of [...manifest.baseline, ...manifest.files]) {
       if (seen.has(entry2.sha256))
         continue;
       seen.add(entry2.sha256);
-      const blobPath = path35.join(blobsDir, entry2.sha256);
+      const blobPath = path33.join(blobsDir, entry2.sha256);
       await assertNoLinkAncestryAsync(blobPath, archiveDir);
       let stat4;
       try {
-        stat4 = await lstat19(blobPath);
+        stat4 = await lstat18(blobPath);
       } catch {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob is missing for ${entry2.path}`);
       }
@@ -68287,23 +65385,23 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob size/type mismatch for ${entry2.path}`);
       }
       const bytes = await readFile11(blobPath);
-      if (createHash28("sha256").update(bytes).digest("hex") !== entry2.sha256) {
+      if (createHash27("sha256").update(bytes).digest("hex") !== entry2.sha256) {
         throw new BridgeError("CHECKPOINT_INVALID", `Archived checkpoint blob hash mismatch for ${entry2.path}`);
       }
     }
     if (manifest.providedSkills?.length) {
-      const skillBlobsDir = path35.join(archiveDir, ARCHIVE_SKILLS_DIR_NAME);
+      const skillBlobsDir = path33.join(archiveDir, ARCHIVE_SKILLS_DIR_NAME);
       const seenSkills = /* @__PURE__ */ new Set();
       for (const skill of manifest.providedSkills) {
         for (const file3 of skill.files) {
           if (seenSkills.has(file3.sha256))
             continue;
           seenSkills.add(file3.sha256);
-          const skillPath = path35.join(skillBlobsDir, file3.sha256);
+          const skillPath = path33.join(skillBlobsDir, file3.sha256);
           await assertNoLinkAncestryAsync(skillPath, archiveDir);
           let stat4;
           try {
-            stat4 = await lstat19(skillPath);
+            stat4 = await lstat18(skillPath);
           } catch {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob is missing for ${file3.path}`);
           }
@@ -68311,7 +65409,7 @@ async function loadVerifiedTaskArchive(stateDirectory, taskId, options) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob size/type mismatch for ${file3.path}`);
           }
           const bytes = await readFile11(skillPath);
-          if (createHash28("sha256").update(bytes).digest("hex") !== file3.sha256) {
+          if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob hash mismatch for ${file3.path}`);
           }
         }
@@ -68378,16 +65476,16 @@ async function readArtifactFromArchive(archive, reference, expectedSha256, offse
   if (!archived || archived.sha256 !== parsedRef.sha256 || archived.bytes !== parsedRef.bytes) {
     throw new BridgeError("CONTENT_CHANGED", "Archived artifact metadata does not match reference");
   }
-  const blobPath = path35.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, archived.sha256);
+  const blobPath = path33.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, archived.sha256);
   await assertNoLinkAncestryAsync(blobPath, archive.archiveDirectory);
-  const handle = await open11(blobPath, "r");
+  const handle = await open10(blobPath, "r");
   try {
     const stat4 = await handle.stat();
     if (!stat4.isFile() || stat4.size !== parsedRef.bytes) {
       throw new BridgeError("CONTENT_CHANGED", "Archived artifact blob size mismatch");
     }
     const bytes = await handle.readFile();
-    const actualSha256 = createHash28("sha256").update(bytes).digest("hex");
+    const actualSha256 = createHash27("sha256").update(bytes).digest("hex");
     if (actualSha256 !== parsedRef.sha256 || actualSha256 !== expectedSha256) {
       throw new BridgeError("CONTENT_CHANGED", "Archived artifact blob hash mismatch");
     }
@@ -68431,9 +65529,9 @@ async function verifyCriteriaFromArchive(archive, sha2562, criteria = [], review
     if (entry2.bytes > 1e7) {
       throw new BridgeError("VERIFICATION_TOO_LARGE", "Verification file exceeds 10 MB");
     }
-    const blobPath = path35.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, entry2.sha256);
+    const blobPath = path33.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME, entry2.sha256);
     const bytes = await readFile11(blobPath);
-    const actualSha = createHash28("sha256").update(bytes).digest("hex");
+    const actualSha = createHash27("sha256").update(bytes).digest("hex");
     if (actualSha !== entry2.sha256) {
       throw new BridgeError("CHECKPOINT_INVALID", `Archived verification blob hash mismatch for ${valid}`);
     }
@@ -68501,7 +65599,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
   assertLegacyWorkspaceMoved(workspace);
   await assertNoLinkAncestryAsync(workspace.copyDirectory, workspace.stateDirectory);
   await assertNoLinkAncestryAsync(workspace.gitDirectory, workspace.stateDirectory);
-  const existingGit = await lstat19(workspace.gitDirectory).catch((error62) => {
+  const existingGit = await lstat18(workspace.gitDirectory).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -68519,7 +65617,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       throw new BridgeError("LINE_ENDINGS_UNRESTORED", "Cannot restore workspace while line endings remain unrestored");
     }
   }
-  const existingCopy = await lstat19(workspace.copyDirectory).catch((error62) => {
+  const existingCopy = await lstat18(workspace.copyDirectory).catch((error62) => {
     if (error62.code === "ENOENT")
       return void 0;
     throw error62;
@@ -68534,7 +65632,7 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
   params.checkBeforeInvalidate?.();
   invalidateWorkspaceOccupant(workspace, manifest.sourceDirectory, "restore");
   await params.onStage?.("after-invalidate");
-  const blobsDir = path35.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME);
+  const blobsDir = path33.join(archive.archiveDirectory, ARCHIVE_BLOBS_DIR_NAME);
   const baselineMap = new Map(manifest.baseline.map((entry2) => [entry2.path, entry2.sha256]));
   const restoredProject = {
     sourceDirectory: manifest.sourceDirectory,
@@ -68556,16 +65654,16 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       await ensureFixedWorkspaceLpacPermissions(workspace, manifest.sourceDirectory);
     }
     await copyGit(restoredProject, ["-c", "init.templateDir=", "init", "--bare", "--quiet", workspace.gitDirectory]);
-    await mkdir11(path35.join(workspace.gitDirectory, "info"), { recursive: true });
-    await writeFile9(path35.join(workspace.gitDirectory, "info", "attributes"), "* -text !working-tree-encoding -ident\n", { flag: "wx", mode: 384 });
-    const baselineWorktree = path35.join(workspace.gitDirectory, "restore-baseline-" + randomUUID19());
+    await mkdir11(path33.join(workspace.gitDirectory, "info"), { recursive: true });
+    await writeFile9(path33.join(workspace.gitDirectory, "info", "attributes"), "* -text !working-tree-encoding -ident\n", { flag: "wx", mode: 384 });
+    const baselineWorktree = path33.join(workspace.gitDirectory, "restore-baseline-" + randomUUID18());
     await mkdir11(baselineWorktree, { mode: 448 });
     try {
       for (const entry2 of manifest.baseline) {
-        const target = path35.join(baselineWorktree, ...validRelative(entry2.path).split("/"));
-        await mkdir11(path35.dirname(target), { recursive: true });
-        const blob = await readFile11(path35.join(blobsDir, entry2.sha256));
-        if (createHash28("sha256").update(blob).digest("hex") !== entry2.sha256) {
+        const target = path33.join(baselineWorktree, ...validRelative(entry2.path).split("/"));
+        await mkdir11(path33.dirname(target), { recursive: true });
+        const blob = await readFile11(path33.join(blobsDir, entry2.sha256));
+        if (createHash27("sha256").update(blob).digest("hex") !== entry2.sha256) {
           throw new BridgeError("CHECKPOINT_INVALID", `Baseline blob hash mismatch during restore: ${entry2.path}`);
         }
         await writeFile9(target, blob, { flag: "wx", mode: entry2.mode & 511 });
@@ -68591,10 +65689,10 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
       await rm10(baselineWorktree, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     for (const entry2 of manifest.files) {
-      const target = path35.join(workspace.copyDirectory, ...validRelative(entry2.path).split("/"));
-      await mkdir11(path35.dirname(target), { recursive: true });
-      const blob = await readFile11(path35.join(blobsDir, entry2.sha256));
-      if (createHash28("sha256").update(blob).digest("hex") !== entry2.sha256) {
+      const target = path33.join(workspace.copyDirectory, ...validRelative(entry2.path).split("/"));
+      await mkdir11(path33.dirname(target), { recursive: true });
+      const blob = await readFile11(path33.join(blobsDir, entry2.sha256));
+      if (createHash27("sha256").update(blob).digest("hex") !== entry2.sha256) {
         throw new BridgeError("CHECKPOINT_INVALID", `Working blob hash mismatch during restore: ${entry2.path}`);
       }
       await writeFile9(target, blob, { flag: "wx", mode: entry2.mode & 511 });
@@ -68608,13 +65706,13 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
         restoredProject.providedSkills = staged;
       await verifyProvidedSkills(workspace.copyDirectory, staged);
     } else if (manifest.providedSkills?.length) {
-      const archivedSkillBlobsDir = path35.join(archive.archiveDirectory, ARCHIVE_SKILLS_DIR_NAME);
+      const archivedSkillBlobsDir = path33.join(archive.archiveDirectory, ARCHIVE_SKILLS_DIR_NAME);
       for (const skill of manifest.providedSkills) {
         for (const file3 of skill.files) {
-          const target = path35.join(workspace.copyDirectory, ...validRelative(file3.path).split("/"));
-          await mkdir11(path35.dirname(target), { recursive: true });
-          const bytes = await readFile11(path35.join(archivedSkillBlobsDir, file3.sha256));
-          if (createHash28("sha256").update(bytes).digest("hex") !== file3.sha256) {
+          const target = path33.join(workspace.copyDirectory, ...validRelative(file3.path).split("/"));
+          await mkdir11(path33.dirname(target), { recursive: true });
+          const bytes = await readFile11(path33.join(archivedSkillBlobsDir, file3.sha256));
+          if (createHash27("sha256").update(bytes).digest("hex") !== file3.sha256) {
             throw new BridgeError("CHECKPOINT_INVALID", `Archived skill blob mismatch: ${file3.path}`);
           }
           await writeFile9(target, bytes, { flag: "wx", mode: 384 });
@@ -68671,9 +65769,9 @@ async function restoreTaskCheckpointIntoWorkspace(params) {
 }
 
 // dist/src/chunks.js
-import { createHash as createHash29 } from "node:crypto";
+import { createHash as createHash28 } from "node:crypto";
 function textChunk(text, offset = 0, limit = 1e4, expectedSha256) {
-  const sha2562 = createHash29("sha256").update(text).digest("hex");
+  const sha2562 = createHash28("sha256").update(text).digest("hex");
   if (expectedSha256 !== void 0 && expectedSha256 !== sha2562)
     throw new BridgeError("CONTENT_CHANGED", "The result changed; restart reading from offset zero");
   if (!Number.isInteger(offset) || offset < 0 || offset > text.length || !Number.isInteger(limit) || limit < 2 || limit > 5e4) {
@@ -68700,6 +65798,1144 @@ function textChunk(text, offset = 0, limit = 1e4, expectedSha256) {
 
 // dist/src/task-manager.js
 import { setTimeout as delay4 } from "node:timers/promises";
+
+// dist/src/handoff.js
+var decisionsSchema = external_exports.array(external_exports.string().min(1).max(2e3)).max(20);
+var handoffSchema = external_exports.object({
+  sourceTaskId: external_exports.string().uuid(),
+  sourceRole: roleSchema,
+  sourceModel: external_exports.string().nullable(),
+  treeSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  patchSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  decisions: external_exports.object({ source: external_exports.literal("client-reported"), items: decisionsSchema }).strict(),
+  files: external_exports.array(external_exports.string().min(1).max(1e3)).max(1e4),
+  acceptanceCriteria: external_exports.array(criterionSchema).max(100),
+  reports: external_exports.array(external_exports.object({
+    taskId: external_exports.string().uuid(),
+    role: external_exports.enum(["planner", "reviewer"]),
+    data: external_exports.union([plannerReportSchema, reviewerReportSchema])
+  }).strict()).max(8),
+  tests: external_exports.array(external_exports.object({
+    command: external_exports.string(),
+    exitCode: external_exports.number().int(),
+    source: external_exports.enum(["client-reported", "agy-tool", "windows-executor", "linux-executor"]),
+    sha256: external_exports.string(),
+    stale: external_exports.boolean()
+  }).strict()).max(20)
+}).strict();
+
+// dist/src/comparison.js
+var comparisonModelsSchema = external_exports.array(external_exports.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/)).min(2).max(4).refine((models) => new Set(models).size === models.length, "Choose distinct model IDs");
+var comparisonSchema = external_exports.object({
+  comparisonId: external_exports.string().uuid(),
+  sourceTaskId: external_exports.string().uuid(),
+  treeSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+  models: comparisonModelsSchema,
+  startErrors: external_exports.array(external_exports.object({ model: external_exports.string(), code: external_exports.string(), message: external_exports.string() }).strict())
+}).strict();
+var comparisonFindingSchema = external_exports.object({
+  path: external_exports.string(),
+  line: external_exports.number().int().positive(),
+  quote: external_exports.string(),
+  agreement: external_exports.enum(["identical", "different", "not-reported-by-all"]),
+  opinions: external_exports.array(external_exports.object({ model: external_exports.string(), finding: reviewerReportSchema.shape.findings.element }).strict()),
+  notReportedBy: external_exports.array(external_exports.string())
+}).strict();
+function compareFindings(tasks, models) {
+  const groups = /* @__PURE__ */ new Map();
+  const valid = tasks.filter((task2) => task2.status === "completed" && task2.report?.role === "reviewer");
+  for (const task2 of valid) {
+    if (task2.report?.role !== "reviewer" || !task2.model)
+      continue;
+    for (const finding of task2.report.data.findings) {
+      const key = JSON.stringify([finding.path, finding.line, finding.quote]);
+      const group = groups.get(key) ?? [];
+      group.push({ model: task2.model, finding });
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()].map((opinions) => {
+    const { path: path37, line, quote } = opinions[0].finding;
+    const notReportedBy = models.filter((model) => !opinions.some((opinion) => opinion.model === model));
+    return {
+      path: path37,
+      line,
+      quote,
+      opinions,
+      notReportedBy,
+      agreement: notReportedBy.length ? "not-reported-by-all" : new Set(opinions.map((opinion) => JSON.stringify(opinion.finding))).size === 1 ? "identical" : "different"
+    };
+  });
+}
+
+// dist/src/windows-processcontainer.js
+import { execFile as execFile6, spawn as spawn9 } from "node:child_process";
+import { createHash as createHash29, randomUUID as randomUUID19 } from "node:crypto";
+import { constants as constants12, lstatSync as lstatSync12, realpathSync as realpathSync14 } from "node:fs";
+import { lstat as lstat19, mkdtemp as mkdtemp5, open as open11 } from "node:fs/promises";
+import os12 from "node:os";
+import path34 from "node:path";
+import { fileURLToPath as fileURLToPath4 } from "node:url";
+import { promisify as promisify5 } from "node:util";
+
+// dist/src/mxc-pin.js
+var mxc = {
+  version: "1.1.0",
+  url: "https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-1.1.0.tgz",
+  bytes: 40567504,
+  integrity: "sha512-tSOPZ14ddCiXHc4hVNQp5Yi22HSQEfXh58Z4O/tLzERi+23rfRmMrJoxVK5jZYhlll68u4eF/UlQSaXWyUMj4w==",
+  exe: {
+    path: "package/bin/x64/wxc-exec.exe",
+    name: "wxc-exec.exe",
+    bytes: 12700520,
+    sha256: "6d466c6b0109bab4bcace6738e11f886d801ea977346db49707488fcbd3afc8a"
+  },
+  license: { path: "package/LICENSE.md", name: "LICENSE.md", bytes: 1140 }
+};
+
+// dist/src/windows-processcontainer.js
+var probeMs = 5e3;
+var probeBytes = 64 * 1024;
+var logBytes = 1024 * 1024;
+var processContainerTimeoutGraceMs = 1500;
+var scratchPrefix = "black-gravity-scratch-";
+var logPrefix = "black-gravity-mxc-";
+var controls = /[\u0000-\u001f\u007f-\u009f]/;
+var powershell = promisify5(execFile6);
+var sha256 = external_exports.string().regex(/^[a-f0-9]{64}$/);
+var paths2 = external_exports.array(external_exports.string());
+var tier = "base-container";
+var tempLineLimit = 64 * 1024;
+var workloadUnavailableToken = "workload-unavailable";
+var tempPath = external_exports.string().max(32767).refine((value) => !controls.test(value));
+var tempEnvironment = external_exports.object({ TEMP: tempPath.nullable(), TMP: tempPath.nullable() }).strict();
+var observedTemp = tempEnvironment.extend({ tmpdir: tempPath });
+var tempReportSchema = external_exports.union([
+  external_exports.object({ delivered: tempEnvironment, observed: observedTemp }).strict(),
+  external_exports.object({ delivered: tempEnvironment, error: external_exports.enum(["scratch-unavailable", "environment-unavailable"]) }).strict()
+]);
+var processContainerReceiptSchema = external_exports.object({
+  policy: external_exports.object({
+    version: external_exports.literal("1.0.0"),
+    containerId: external_exports.string().regex(/^[a-f0-9]{32}$/),
+    containment: external_exports.literal("processcontainer"),
+    lifecycle: external_exports.object({ destroyOnExit: external_exports.literal(true), preservePolicy: external_exports.literal(false) }).strict(),
+    process: external_exports.object({
+      commandLine: external_exports.string(),
+      cwd: external_exports.string(),
+      env: external_exports.array(external_exports.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/)),
+      timeout: external_exports.number().int().positive()
+    }).strict(),
+    filesystem: external_exports.object({ readwritePaths: paths2, readonlyPaths: paths2, deniedPaths: external_exports.tuple([]) }).strict(),
+    network: external_exports.object({
+      egress: external_exports.object({ default: external_exports.enum(["allow", "deny"]) }).strict(),
+      ingress: external_exports.object({ default: external_exports.literal("deny"), hostLoopback: external_exports.literal("deny") }).strict()
+    }).strict(),
+    ui: external_exports.object({ disable: external_exports.literal(false), clipboard: external_exports.literal("none"), injection: external_exports.literal(false) }).strict(),
+    processContainer: external_exports.object({ leastPrivilege: external_exports.literal(false), capabilities: external_exports.tuple([]) }).strict()
+  }).strict(),
+  policySha256: sha256,
+  mxcVersion: external_exports.literal(mxc.version),
+  executableSha256: sha256,
+  node: external_exports.object({ path: external_exports.string(), version: external_exports.string() }).strict(),
+  tier: external_exports.literal(tier),
+  temp: external_exports.object({
+    policy: external_exports.object({ TEMP: tempPath, TMP: tempPath }).strict(),
+    delivered: tempEnvironment,
+    observed: observedTemp
+  }).strict(),
+  workloadCommandLine: external_exports.string()
+}).strict();
+function assertRunning(signal, deadline) {
+  if (signal?.aborted)
+    throw new BridgeError("TASK_CANCELLED", "Test stopped before the ProcessContainer command could start");
+  if (deadline !== void 0 && Date.now() >= deadline)
+    throw new BridgeError("TASK_TIMEOUT", "ProcessContainer test timed out during preparation");
+}
+function failProbe(message) {
+  throw new BridgeError("WINDOWS_PROCESSCONTAINER_PROBE_FAILED", `ProcessContainer probe failed: ${message}`);
+}
+function processContainerWatchdogTimeout() {
+  return new BridgeError("TASK_TIMEOUT", "ProcessContainer exceeded the Windows policy timeout and was stopped");
+}
+function requireWindowsPath(value) {
+  if (!/^[a-z]:\\[^\\]/i.test(value) || controls.test(value) || value.slice(3).split("\\").some((part) => !part || /[:/<>"|?*]|[. ]$/.test(part) || isWindowsDeviceName2(part))) {
+    throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer requires local physical Windows paths below a volume root");
+  }
+}
+function physicalPath(value) {
+  requireWindowsPath(value);
+  assertNoLinkAncestrySync(value);
+  const canonical = realpathSync14.native(value);
+  requireWindowsPath(canonical);
+  return canonical;
+}
+function contains5(root, target) {
+  const relative2 = path34.win32.relative(root, target);
+  return relative2 === "" || !path34.win32.isAbsolute(relative2) && relative2 !== ".." && !relative2.startsWith("..\\");
+}
+function overlaps5(left, right) {
+  return contains5(left, right) || contains5(right, left);
+}
+function quoteWindowsArgument(value) {
+  if (controls.test(value))
+    throw new BridgeError("INVALID_TEST_COMMAND", "ProcessContainer command arguments cannot contain control characters");
+  if (value && !/[ "]/.test(value))
+    return value;
+  return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&") + '"';
+}
+function isSystemNodeDirectory(executable, nodeDirectory) {
+  const { dirname: dirname3, isAbsolute: isAbsolute4, normalize, relative: relative2 } = path34.win32;
+  if (!isAbsolute4(executable))
+    return false;
+  try {
+    return relative2(nodeDirectory, physicalPath(dirname3(normalize(executable)))) === "";
+  } catch {
+    return false;
+  }
+}
+function installedNpmCli(cli) {
+  let stat4;
+  try {
+    stat4 = lstatSync12(cli);
+  } catch {
+  }
+  if (!stat4?.isFile()) {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Install npm in the signed system Node.js installation before running npm or npx");
+  }
+  return physicalPath(cli);
+}
+function processContainerCommand(command2, node2, resolveCli = installedNpmCli) {
+  const { basename: basename2, dirname: dirname3, join: join4 } = path34.win32;
+  const filename = basename2(command2.executable);
+  const kind2 = /^(node|npm|npx)(?:\.exe|\.cmd)?$/i.exec(filename)?.[1]?.toLowerCase();
+  if (kind2 && !controls.test(command2.executable)) {
+    const nodeDirectory = dirname3(node2);
+    if (filename === command2.executable || isSystemNodeDirectory(command2.executable, nodeDirectory)) {
+      if (command2.args.some(containsCredential)) {
+        throw new BridgeError("INVALID_TEST_COMMAND", "Remove credentials from ProcessContainer command arguments; Windows records the command line");
+      }
+      const cli = kind2 === "node" ? void 0 : resolveCli(join4(nodeDirectory, "node_modules", "npm", "bin", kind2 + "-cli.js"));
+      const args = cli === void 0 ? command2.args : [cli, ...command2.args];
+      return { args, commandLine: [node2, ...args].map(quoteWindowsArgument).join(" "), cli };
+    }
+  }
+  throw new BridgeError("WINDOWS_PROCESSCONTAINER_COMMAND_UNSUPPORTED", "Use node, npm, or npx from the signed system Node.js installation");
+}
+function minimalEnvironment(root) {
+  return { SystemRoot: root, WINDIR: root, PATH: path34.win32.join(root, "System32") };
+}
+function windowsPowerShellModulePath(root) {
+  const { join: join4, parse: parse4, delimiter } = path34.win32;
+  const programFiles = join4(parse4(root).root, "Program Files");
+  return [
+    join4(root, "System32", "WindowsPowerShell", "v1.0", "Modules"),
+    join4(programFiles, "PowerShell", "Modules"),
+    join4(programFiles, "PowerShell", "7", "Modules"),
+    join4(programFiles, "WindowsPowerShell", "Modules")
+  ].join(delimiter);
+}
+var nativeWindowsX64;
+async function inspectWindows(root, input2, signal, run = powershell) {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $inputData = $env:BG_MXC_INSPECT | ConvertFrom-Json
+    if ($inputData.listProcesses) {
+      Get-CimInstance Win32_Process | ForEach-Object {
+        $start = '?'
+        if ($_.CreationDate) { try { $start = $_.CreationDate.ToFileTimeUtc() } catch {} }
+        "$($_.ProcessId) $($_.ParentProcessId) $start"
+      }
+      exit
+    }
+    if ($inputData.orphanLogArgument) {
+      $controllers = @(Get-CimInstance Win32_Process -Filter "Name = 'wxc-exec.exe'")
+      foreach ($controller in $controllers) {
+        if (!$controller.CommandLine -or $controller.CommandLine.TrimEnd().EndsWith($inputData.orphanLogArgument)) { 'unconfirmed'; exit }
+      }
+      'absent'; exit
+    }
+    if ($inputData.architecture) {
+      try { $processors = @(Get-CimInstance Win32_Processor) }
+      catch { 'architecture-unverified'; exit }
+      if ($processors.Count -eq 0) { 'architecture-unverified'; exit }
+      if (@($processors | Where-Object { $_.Architecture -ne 9 }).Count -ne 0) { 'unsupported'; exit }
+    }
+    if ((Get-AuthenticodeSignature -LiteralPath $inputData.node).Status -ne 'Valid') { 'unsigned'; exit }
+    (Get-Item -LiteralPath $inputData.node).VersionInfo.ProductVersion
+  `;
+  const cwd = path34.win32.join(root, "System32");
+  const executable = path34.win32.join(cwd, "WindowsPowerShell", "v1.0", "powershell.exe");
+  const { stdout } = await run(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    cwd,
+    encoding: "utf8",
+    env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input2) },
+    windowsHide: true,
+    timeout: 15e3,
+    maxBuffer: "listProcesses" in input2 ? 16 * 1024 * 1024 : 8192,
+    signal
+  });
+  return stdout.trim();
+}
+async function inspectProcessContainerProcesses(signal) {
+  const root = await windowsInstallationRoot();
+  if (!root)
+    throw new Error("Could not resolve the Windows installation for the process listing");
+  signal?.throwIfAborted();
+  return inspectWindows(root, { listProcesses: true }, signal);
+}
+async function listProcessContainerIdentities(signal, inspect = inspectProcessContainerProcesses) {
+  const output2 = await inspect(signal);
+  return output2.split(/\r?\n/).map((line) => {
+    const fields2 = /^(\d+) (\d+) (\d+|\?)$/.exec(line);
+    if (!fields2)
+      throw new Error("Could not read the Windows process listing");
+    const pid = Number(fields2[1]), parentPid = Number(fields2[2]);
+    const createdAt = fields2[3] === "?" ? Number.NaN : Number(BigInt(fields2[3]) / 10000n) - 116444736e5;
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || fields2[3] !== "?" && !Number.isSafeInteger(createdAt)) {
+      throw new Error("Could not read the Windows process listing");
+    }
+    return { pid, parentPid, start: String(createdAt) };
+  });
+}
+function assertProcessContainerSelection(settings, platform = process.platform, arch = process.arch, nativeX64 = true) {
+  if (platform !== "win32" || arch !== "x64" || !nativeX64) {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Select windows-processcontainer only on native x64 Windows with x64 Node.js; x64 emulation on ARM64 is unsupported");
+  }
+  if (!settings.sandbox.childProcesses) {
+    throw new BridgeError("SANDBOX_PERMISSIONS_UNSUPPORTED", "ProcessContainer cannot enforce childProcesses: false; use LPAC for this test");
+  }
+  if (settings.managedMcpConfig) {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_MCP_CONFIG_UNSUPPORTED", "This copy has managed MCP configuration; select LPAC to keep it in custody during the test");
+  }
+}
+function canonicalProtectedPath2(value) {
+  try {
+    return realpathSync14.native(value);
+  } catch {
+    return path34.win32.resolve(value);
+  }
+}
+async function prepare(command2, settings) {
+  assertProcessContainerSelection(settings, process.platform, process.arch, nativeWindowsX64 !== false);
+  assertRunning(settings.signal);
+  const root = await windowsInstallationRoot();
+  if (!root)
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Could not resolve the Windows installation; verify the Windows system directory");
+  const cwd = physicalPath(settings.copyDirectory);
+  const unexpectedMcpConfig = await lstat19(path34.join(cwd, ".agents", "mcp_config.json")).then(() => true, (error62) => {
+    if (error62.code === "ENOENT")
+      return false;
+    throw error62;
+  });
+  if (unexpectedMcpConfig)
+    assertProcessContainerSelection({ ...settings, managedMcpConfig: true });
+  const state = physicalPath(settings.stateDirectory), temp = physicalPath(os12.tmpdir());
+  const home = physicalPath(os12.homedir());
+  const node2 = physicalPath(process.execPath), nodeDirectory = path34.win32.dirname(node2);
+  requireWindowsPath(nodeDirectory);
+  const protectedPaths2 = settings.protectedPaths.map(canonicalProtectedPath2);
+  if (path34.win32.basename(node2).toLowerCase() !== "node.exe" || nodeDirectory.includes(";") || [cwd, temp, ...protectedPaths2].some((target) => overlaps5(nodeDirectory, target)) || contains5(nodeDirectory, home) || contains5(cwd, temp) || contains5(cwd, state) || path34.win32.relative(temp, state) === "") {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Run the bridge with a signed system Node.js installation outside the copy, temporary storage, and protected paths");
+  }
+  const { args, commandLine } = processContainerCommand(command2, node2);
+  const installation = canonicalProtectedPath2(path34.win32.dirname(path34.win32.dirname(bundledImage())));
+  if (contains5(cwd, installation))
+    throw new BridgeError("UNSAFE_RUNTIME_PATH", "Install Black Gravity outside the isolated copy");
+  const grants = await grantPaths({
+    ...settings.sandbox,
+    readPaths: settings.sandbox.readPaths.map(physicalPath),
+    writePaths: settings.sandbox.writePaths.map(physicalPath)
+  }, [...protectedPaths2, state, temp, cwd, nodeDirectory, installation], settings.maxFiles);
+  assertRunning(settings.signal);
+  let version2;
+  try {
+    version2 = await inspectWindows(root, { node: node2, architecture: nativeWindowsX64 === void 0 }, settings.signal);
+  } catch (error62) {
+    assertRunning(settings.signal);
+    const failure3 = error62;
+    const message = failure3?.killed && failure3.signal === "SIGTERM" ? "Windows PowerShell timed out while verifying system Node.js" : "Could not verify system Node.js; check Windows PowerShell and the Node.js installation";
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", message);
+  }
+  if (version2 === "architecture-unverified") {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Could not verify native Windows architecture; check Windows CIM availability");
+  }
+  if (version2 === "unsupported") {
+    nativeWindowsX64 = false;
+    assertProcessContainerSelection(settings, process.platform, process.arch, nativeWindowsX64);
+  }
+  if (!/^v?\d+\.\d+\.\d+(?:[.+-][a-z0-9.+-]+)?$/i.test(version2)) {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", "Use a system node.exe with a valid Authenticode signature and a readable version");
+  }
+  nativeWindowsX64 = true;
+  assertRunning(settings.signal);
+  return { cwd, state, temp, root, node: { path: node2, version: version2 }, args, commandLine, grants };
+}
+function sameFile2(left, right) {
+  return left.isFile() && right.isFile() && left.nlink === 1n && right.nlink === 1n && left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+async function verifyMxcImage(file3, signal, pin = mxc.exe) {
+  try {
+    assertRunning(signal);
+    if (process.platform === "win32")
+      file3 = physicalPath(file3);
+    else
+      assertNoLinkAncestrySync(file3);
+    const before = await lstat19(file3, { bigint: true });
+    if (!sameFile2(before, before) || before.size !== BigInt(pin.bytes))
+      throw new Error("Invalid file");
+    const handle = await open11(file3, constants12.O_RDONLY | (constants12.O_NOFOLLOW ?? 0));
+    try {
+      if (!sameFile2(before, await handle.stat({ bigint: true })))
+        throw new Error("File replaced");
+      const hash3 = createHash29("sha256"), buffer = Buffer.alloc(64 * 1024);
+      let offset = 0;
+      while (offset < pin.bytes) {
+        assertRunning(signal);
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, pin.bytes - offset), offset);
+        if (!bytesRead)
+          throw new Error("File truncated");
+        hash3.update(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      if (hash3.digest("hex") !== pin.sha256 || !sameFile2(before, await handle.stat({ bigint: true })) || !sameFile2(before, await lstat19(file3, { bigint: true })))
+        throw new Error("File changed");
+    } finally {
+      await handle.close();
+    }
+    return file3;
+  } catch (error62) {
+    if (error62 instanceof BridgeError && error62.code === "TASK_CANCELLED")
+      throw error62;
+    if (error62.code === "ENOENT") {
+      throw new BridgeError("WINDOWS_PROCESSCONTAINER_BINARY_MISSING", "Reinstall Black Gravity with the packaged Microsoft wxc-exec.exe");
+    }
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_BINARY_INVALID", "Bundled wxc-exec.exe is not a regular pinned executable; reinstall Black Gravity");
+  }
+}
+function bundledImage() {
+  const module = fileURLToPath4(import.meta.url);
+  const here = path34.dirname(module);
+  const plugin = path34.basename(module) === "server.mjs" ? here : path34.resolve(here, "../../plugin");
+  return path34.join(plugin, "mxc", mxc.exe.name);
+}
+var restoreTempThenRun = String.raw`
+  const fs = require('node:fs');
+  const [scratch, marker] = process.argv.slice(1, 3);
+  const readTemp = () => ({ TEMP: process.env.TEMP ?? null, TMP: process.env.TMP ?? null });
+  const delivered = readTemp();
+  const report = values => fs.writeSync(1, marker + ' ' + JSON.stringify({ delivered, ...values }) + '\n');
+  let directory = false;
+  try { directory = fs.statSync(scratch).isDirectory(); } catch {}
+  if (!directory) {
+    report({ error: 'scratch-unavailable' });
+    process.exit(1);
+  }
+  let observed;
+  try {
+    if (delivered.TEMP !== scratch) process.env.TEMP = scratch;
+    if (delivered.TMP !== scratch) process.env.TMP = scratch;
+    observed = { ...readTemp(), tmpdir: require('node:os').tmpdir() };
+  } catch {
+    report({ error: 'environment-unavailable' });
+    process.exit(1);
+  }
+  report({ observed });
+  if (Object.values(observed).some(value => value !== scratch)) process.exit(1);
+  const child = require('node:child_process').spawnSync(process.execPath, process.argv.slice(3), {
+    stdio: 'inherit', windowsHide: true,
+  });
+  if (child.error || child.status === null) {
+    fs.writeSync(1, '\n' + marker + ' ${workloadUnavailableToken}\n');
+    fs.writeSync(2, 'ProcessContainer could not start the Node.js workload or obtain its exit status.\n');
+    process.exit(1);
+  }
+  process.exit(child.status | 0);
+`.trim().split(/\r?\n/).map((line) => line.trim()).join(" ");
+function processContainerLaunchArgs(args, scratch, marker) {
+  return ["-e", restoreTempThenRun, scratch, marker, ...args];
+}
+function makeProcessContainerPolicy(prepared, scratch, network, timeout, containerId, tempMarker) {
+  const system = minimalEnvironment(prepared.root), nodeDirectory = path34.win32.dirname(prepared.node.path);
+  const env = {
+    ...system,
+    PATH: nodeDirectory + ";" + system.PATH,
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    COMSPEC: path34.win32.join(system.PATH, "cmd.exe"),
+    TEMP: scratch,
+    TMP: scratch,
+    HOME: scratch,
+    USERPROFILE: scratch,
+    APPDATA: scratch,
+    LOCALAPPDATA: scratch
+  };
+  const commandLine = [prepared.node.path, ...processContainerLaunchArgs(prepared.args, scratch, tempMarker)].map(quoteWindowsArgument).join(" ");
+  return {
+    version: "1.0.0",
+    containerId,
+    containment: "processcontainer",
+    lifecycle: { destroyOnExit: true, preservePolicy: false },
+    process: { commandLine, cwd: prepared.cwd, env: Object.entries(env).map(([key, value]) => key + "=" + value), timeout },
+    filesystem: {
+      readwritePaths: [prepared.cwd, scratch, ...prepared.grants.filter((grant) => grant.rights === "modify").map((grant) => grant.path)],
+      readonlyPaths: [nodeDirectory, ...prepared.grants.filter((grant) => grant.rights === "read").map((grant) => grant.path)],
+      deniedPaths: []
+    },
+    network: { egress: { default: network ? "allow" : "deny" }, ingress: { default: "deny", hostLoopback: "deny" } },
+    ui: { disable: false, clipboard: "none", injection: false },
+    processContainer: { leastPrivilege: false, capabilities: [] }
+  };
+}
+function verifiedTempReport(text, scratch, exitCode, output2) {
+  const unverified2 = () => {
+    const detail = redactExecutionDiagnostic(output2.slice(-4e3)).trim();
+    return new BridgeError("TEST_EXECUTION_UNVERIFIED", `ProcessContainer stdout did not confirm the workload temporary directory (exit code ${exitCode})${detail ? ": " + detail : ""}`);
+  };
+  if (text === void 0)
+    throw unverified2();
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw unverified2();
+  }
+  const report2 = tempReportSchema.safeParse(value);
+  if (!report2.success)
+    throw unverified2();
+  const data = report2.data;
+  if ("error" in data && data.error === "scratch-unavailable") {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_TEMP_UNAVAILABLE", "ProcessContainer scratch storage is missing or is not an accessible directory; the workload was not started");
+  }
+  if ("error" in data || Object.values(data.observed).some((value2) => value2 !== scratch)) {
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_TEMP_UNAVAILABLE", "ProcessContainer could not set TEMP, TMP and os.tmpdir() to its scratch directory; the workload was not started");
+  }
+  return { policy: { TEMP: scratch, TMP: scratch }, ...data };
+}
+function windowsExitCode(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 4294967295 ? value >>> 0 : void 0;
+}
+function invalidProcessContainerLog() {
+  return new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer log did not confirm the base tier, network policy, process outcome, and teardown");
+}
+function parseProcessContainerTeardown(text) {
+  const expected = /* @__PURE__ */ new Set(["mxc.ProcessExited", "mxc.ProcessTimedOut", "mxc.NetworkPolicyApplied", "mxc.SandboxTornDown"]);
+  const events = /* @__PURE__ */ new Map();
+  if (!text.endsWith("\n"))
+    throw invalidProcessContainerLog();
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\[\d+\] (\{.*\})$/.exec(line);
+    if (!match)
+      continue;
+    let event;
+    try {
+      event = JSON.parse(match[1]);
+    } catch {
+      continue;
+    }
+    if (typeof event.event !== "string" || !expected.has(event.event))
+      continue;
+    if (events.has(event.event) || event.backend !== "processcontainer" || event.tier !== tier)
+      throw invalidProcessContainerLog();
+    events.set(event.event, event);
+  }
+  const applied = events.get("mxc.NetworkPolicyApplied"), tornDown = events.get("mxc.SandboxTornDown");
+  const exited = events.get("mxc.ProcessExited"), timedOut = events.get("mxc.ProcessTimedOut");
+  if (tornDown?.status !== "success" || typeof tornDown.pid !== "number" || !Number.isInteger(tornDown.pid) || tornDown.pid <= 0 || exited && exited.pid !== tornDown.pid || timedOut && timedOut.pid !== tornDown.pid)
+    throw invalidProcessContainerLog();
+  return { applied, exited, timedOut };
+}
+function processContainerOutcome({ applied, exited, timedOut }, code, network) {
+  const exitCode = windowsExitCode(code);
+  if (applied?.status !== "success" || !network && applied.default_policy !== "block" || exited && (exitCode === void 0 || windowsExitCode(exited.exit_code) !== exitCode))
+    throw invalidProcessContainerLog();
+  if (timedOut)
+    return "timeout";
+  if (!exited || exitCode === void 0)
+    throw invalidProcessContainerLog();
+  return "exited";
+}
+async function readPrivateLog(file3) {
+  try {
+    const before = await lstat19(file3, { bigint: true });
+    if (!sameFile2(before, before) || before.size > BigInt(logBytes))
+      throw new Error("Invalid log file");
+    const handle = await open11(file3, constants12.O_RDONLY | (constants12.O_NOFOLLOW ?? 0));
+    try {
+      if (!sameFile2(before, await handle.stat({ bigint: true })))
+        throw new Error("Log replaced");
+      const bytes = Buffer.alloc(Number(before.size));
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead)
+          throw new Error("Log truncated");
+        offset += bytesRead;
+      }
+      if (!sameFile2(before, await handle.stat({ bigint: true })))
+        throw new Error("Log changed");
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer log is missing, unreadable, or exceeds its byte limit");
+  }
+}
+async function ownedDirectory3(parent, prefix) {
+  const directory = await mkdtemp5(path34.join(parent, prefix));
+  const stat4 = await lstat19(directory, { bigint: true });
+  if (!stat4.isDirectory() || stat4.isSymbolicLink() || path34.relative(directory, realpathSync14.native(directory))) {
+    throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer temporary directory was replaced or linked");
+  }
+  return { directory, dev: String(stat4.dev), ino: String(stat4.ino), birthtimeNs: String(stat4.birthtimeNs) };
+}
+async function removeStorage(storage, parents) {
+  const directories = [["scratch", scratchPrefix], ["log", logPrefix]];
+  const removals = await Promise.allSettled(directories.map(async ([kind2, prefix]) => {
+    const entry2 = storage[kind2];
+    if (!entry2)
+      return;
+    if (path34.relative(parents[kind2], path34.dirname(entry2.directory)) || !path34.basename(entry2.directory).startsWith(prefix)) {
+      throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer cleanup directory is outside its trusted parent");
+    }
+    assertNoLinkAncestrySync(entry2.directory);
+    const stat4 = await lstat19(entry2.directory, { bigint: true }).catch((error62) => {
+      if (error62.code !== "ENOENT")
+        throw error62;
+      return void 0;
+    });
+    if (!stat4)
+      return;
+    if (String(stat4.dev) !== entry2.dev || String(stat4.ino) !== entry2.ino || String(stat4.birthtimeNs) !== entry2.birthtimeNs) {
+      throw new BridgeError("UNSAFE_RUNTIME_PATH", "ProcessContainer cleanup directory identity changed");
+    }
+    await removeOwned([[entry2.directory, prefix, stat4]], parents[kind2]);
+  }));
+  const failed = removals.find((result) => result.status === "rejected");
+  if (failed)
+    throw failed.reason;
+}
+var processContainerStartSkewMs = 1e3;
+async function confirmProcessContainerExit(launch, signal, reconcile = reconcileLaunchIdentity, list = processContainerExecutor.listIdentities) {
+  const pid = launch.pid;
+  if (pid === void 0 || !Number.isInteger(pid) || pid <= 1 || !Number.isFinite(launch.spawnedAt))
+    return false;
+  const listing = async () => {
+    const identities = await list(signal);
+    if (!identities.some((identity) => identity.pid === process.pid))
+      throw new Error("Could not verify the Windows process listing");
+    if (launch.start && identities.some((identity) => identity.parentPid === pid && !Number.isFinite(startOrder(identity, "win32")))) {
+      throw new Error("Could not verify the start time of a ProcessContainer child");
+    }
+    return identities;
+  };
+  if (!launch.start) {
+    const identities = await listing().catch(() => void 0);
+    if (!identities || signal?.aborted)
+      return false;
+    const earliest = launch.spawnedAt - processContainerStartSkewMs;
+    return !identities.some((identity) => {
+      if (identity.pid === pid)
+        return true;
+      if (identity.parentPid !== pid)
+        return false;
+      const start = startOrder(identity, "win32");
+      return !Number.isFinite(start) || start >= earliest;
+    });
+  }
+  const outcome = await reconcile(launch, {
+    platform: "win32",
+    currentStart: () => void 0,
+    graceMs: 0,
+    list: listing
+  });
+  return !signal?.aborted && outcome.verified;
+}
+async function controllerAbsentWithoutPid(log) {
+  const root = await windowsInstallationRoot();
+  if (!root)
+    return false;
+  return await inspectWindows(root, { orphanLogArgument: " --log-file " + quoteWindowsArgument(log) }) === "absent";
+}
+async function recoverProcessContainer(launch, stateDirectory, storage, reconcile = reconcileLaunchIdentity, controllerAbsent = controllerAbsentWithoutPid) {
+  if (!storage.exitConfirmed) {
+    const ended = launch.pid === void 0 ? await controllerAbsent(path34.join(storage.log.directory, "execution.log")) : await confirmProcessContainerExit(launch, void 0, reconcile);
+    if (!ended)
+      return false;
+  }
+  await removeStorage(storage, { scratch: path34.dirname(storage.scratch.directory), log: realpathSync14.native(stateDirectory) });
+  return true;
+}
+function createProcessContainerExecutor(deps = { prepare, bundledImage, verifyMxcImage, spawn: spawn9 }) {
+  async function invoke(prepared, makeArgs, settings) {
+    const bundled = deps.bundledImage();
+    settings.beforeLaunch?.();
+    const exe = await deps.verifyMxcImage(bundled, settings.signal);
+    const args = makeArgs();
+    if ([exe, ...args].map(quoteWindowsArgument).join(" ").length + 1 > 32767) {
+      throw new BridgeError("INVALID_TEST_COMMAND", "Encoded ProcessContainer policy exceeds the Windows command-line limit; shorten the command or paths");
+    }
+    assertRunning(settings.signal, settings.deadline);
+    return new Promise((resolve2, reject) => {
+      const launchFailure = () => new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "WINDOWS_PROCESSCONTAINER_LAUNCH_FAILED", "Could not launch the verified wxc-exec.exe; check that Windows permits this installed binary");
+      let child;
+      try {
+        child = deps.spawn(exe, args, {
+          cwd: path34.win32.join(prepared.root, "System32"),
+          env: minimalEnvironment(prepared.root),
+          windowsHide: true,
+          shell: false,
+          stdio: "pipe"
+        });
+      } catch {
+        reject(launchFailure());
+        return;
+      }
+      if (settings.workload)
+        settings.workload.started = true;
+      let stdout = "", output2 = "", length = 0, truncated = false, timedOut = false, launchError = false, streamError = false;
+      const tempPrefix = settings.tempMarker && settings.tempMarker + " ";
+      const unavailableLine = tempPrefix && "\n" + tempPrefix + workloadUnavailableToken + "\n";
+      let stdoutTail = "";
+      let firstLine = tempPrefix === void 0 ? void 0 : "";
+      let tempLine;
+      let stopTimer;
+      let stopped = false;
+      const controllerClosed = new AbortController();
+      const stop = () => {
+        if (stopTimer || stopped)
+          return;
+        try {
+          child.kill();
+        } catch {
+        }
+        stopTimer = setTimeout(() => {
+          stopped = true;
+          controllerClosed.abort();
+          settings.signal?.removeEventListener("abort", stop);
+          clearTimeout(timer);
+          child.unref();
+          reject(timedOut && !settings.probe ? processContainerWatchdogTimeout() : new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "PROCESS_CLEANUP_UNVERIFIED", "wxc-exec.exe did not close its process streams before the termination grace period expired"));
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, processContainerTimeoutGraceMs);
+        stopTimer.unref();
+      };
+      const timeout = settings.deadline !== void 0 && !settings.probe ? Math.max(1, settings.deadline - Date.now()) + processContainerTimeoutGraceMs : probeMs;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, timeout);
+      timer.unref();
+      settings.signal?.addEventListener("abort", stop, { once: true });
+      const appendOutput = (text) => {
+        if (output2.length + text.length > settings.limit)
+          truncated = true;
+        output2 = (output2 + text).slice(-settings.limit);
+      };
+      const append = (stream) => (chunk) => {
+        if (settings.probe) {
+          length += Buffer.byteLength(chunk);
+          if (length > settings.limit) {
+            truncated = true;
+            stop();
+            return;
+          }
+        }
+        let text = String(chunk);
+        if (settings.probe && stream === "stdout")
+          stdout += text;
+        if (stream === "stdout" && unavailableLine) {
+          stdoutTail = (stdoutTail + text.slice(-unavailableLine.length)).slice(-unavailableLine.length);
+        }
+        if (stream === "stdout" && tempPrefix && firstLine !== void 0) {
+          const newline = text.indexOf("\n");
+          if (firstLine.length + (newline < 0 ? text.length : newline) <= tempLineLimit) {
+            if (newline < 0) {
+              firstLine += text;
+              return;
+            }
+            const line = firstLine + text.slice(0, newline);
+            if (line.startsWith(tempPrefix)) {
+              tempLine = line.slice(tempPrefix.length);
+              text = text.slice(newline + 1);
+              firstLine = "";
+            }
+          }
+          appendOutput(firstLine);
+          firstLine = void 0;
+        }
+        appendOutput(text);
+      };
+      if (!settings.probe) {
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+      }
+      child.stdout.on("data", append("stdout"));
+      child.stderr.on("data", append("stderr"));
+      for (const stream of [child.stdout, child.stderr])
+        stream.on("error", () => {
+          streamError = true;
+          stop();
+        });
+      child.stdin.on("error", () => {
+      });
+      child.stdin.end();
+      child.once("error", () => {
+        launchError = true;
+      });
+      const registered = Promise.resolve().then(() => {
+        if (child.pid !== void 0)
+          return settings.onProcess?.(child, controllerClosed.signal);
+      }).catch((error62) => {
+        stop();
+        return { error: error62 };
+      });
+      child.once("close", async (code) => {
+        if (stopped)
+          return;
+        stopped = true;
+        controllerClosed.abort();
+        if (settings.workload) {
+          settings.workload.closed = true;
+          if (launchError && child.pid === void 0)
+            settings.workload.started = false;
+        }
+        clearTimeout(timer);
+        if (stopTimer)
+          clearTimeout(stopTimer);
+        settings.signal?.removeEventListener("abort", stop);
+        const registration = await registered;
+        if (registration) {
+          reject(registration.error);
+          return;
+        }
+        if (launchError) {
+          reject(launchFailure());
+          return;
+        }
+        if (streamError) {
+          reject(new BridgeError(settings.probe ? "WINDOWS_PROCESSCONTAINER_PROBE_FAILED" : "TEST_EXECUTION_UNVERIFIED", "Could not capture wxc-exec.exe output"));
+          return;
+        }
+        if (firstLine !== void 0)
+          appendOutput(firstLine);
+        const redacted = redactDiagnostic(output2, {});
+        resolve2({
+          code,
+          stdout,
+          output: redacted.slice(-settings.limit),
+          truncated: truncated || redacted.length > settings.limit,
+          timedOut,
+          tempLine,
+          workloadUnavailable: unavailableLine !== void 0 && stdoutTail.endsWith(unavailableLine)
+        });
+      });
+    });
+  }
+  async function probe(prepared, signal, deadline) {
+    const result = await invoke(prepared, () => ["--probe"], { limit: probeBytes, probe: true, signal, deadline });
+    assertRunning(signal, deadline);
+    if (result.timedOut)
+      failProbe("timed out");
+    if (result.truncated)
+      failProbe("output exceeded its byte limit");
+    if (result.code !== 0)
+      failProbe(`exit code ${result.code ?? "unavailable"}${result.output ? ": " + redactExecutionDiagnostic(result.output) : ""}`);
+    const shape = external_exports.object({
+      tier: external_exports.string().optional(),
+      warnings: external_exports.array(external_exports.string()),
+      probes: external_exports.object({ baseContainerApiPresent: external_exports.boolean() }),
+      error: external_exports.unknown().optional()
+    });
+    let value;
+    try {
+      value = JSON.parse(result.stdout);
+    } catch {
+      failProbe("invalid JSON");
+    }
+    const parsed = shape.safeParse(value);
+    if (!parsed.success)
+      failProbe("invalid response fields");
+    const data = parsed.data;
+    if (!data.probes.baseContainerApiPresent && data.tier === void 0) {
+      const detail = typeof data.error === "string" ? redactExecutionDiagnostic(data.error) : "";
+      throw new BridgeError("WINDOWS_PROCESSCONTAINER_PSEC_UNAVAILABLE", "ProcessContainer requires Windows PSEC. For Linux workloads, Microsoft MXC WSLC requires WSL 3.0.5 or newer." + (detail ? " " + detail : ""));
+    }
+    if (!data.probes.baseContainerApiPresent || data.tier !== tier || data.error !== void 0) {
+      failProbe("the base-container tier was not confirmed");
+    }
+  }
+  return {
+    listIdentities: listProcessContainerIdentities,
+    async preflight(command2, settings) {
+      await probe(await deps.prepare(command2, settings), settings.signal);
+    },
+    async execute(command2, settings) {
+      assertRunning(settings.signal, settings.deadline);
+      const prepared = await deps.prepare(command2, settings);
+      await probe(prepared, settings.signal, settings.deadline);
+      const storage = {};
+      const workload = { started: false, closed: false };
+      let recorded = false;
+      let interrupted = false;
+      let teardown;
+      try {
+        const scratch = storage.scratch = await ownedDirectory3(prepared.temp, scratchPrefix);
+        const logDirectory = storage.log = await ownedDirectory3(prepared.state, logPrefix);
+        const log = path34.join(logDirectory.directory, "execution.log");
+        assertRunning(settings.signal, settings.deadline);
+        const containerId = randomUUID19().replaceAll("-", "");
+        const tempMarker = "black-gravity-temp-" + randomUUID19();
+        const sent = {};
+        let logError;
+        const result = await invoke(prepared, () => {
+          const timeout = Math.max(1, settings.deadline - Date.now());
+          const policy2 = makeProcessContainerPolicy(prepared, scratch.directory, settings.sandbox.network, timeout, containerId, tempMarker);
+          const json2 = JSON.stringify(policy2);
+          sent.policy = policy2;
+          sent.sha256 = createHash29("sha256").update(json2).digest("hex");
+          return ["--config-base64", Buffer.from(json2).toString("base64"), "--log-file", log];
+        }, {
+          limit: settings.sandbox.maxOutputChars,
+          probe: false,
+          signal: settings.signal,
+          deadline: settings.deadline,
+          tempMarker,
+          beforeLaunch: () => {
+            settings.onLaunch({ scratch, log: logDirectory });
+            recorded = true;
+          },
+          onProcess: settings.onProcess,
+          workload
+        }).finally(async () => {
+          if (workload.started && workload.closed) {
+            try {
+              teardown = parseProcessContainerTeardown(await readPrivateLog(log));
+            } catch (error62) {
+              logError = error62;
+            }
+          }
+        });
+        if (result.timedOut)
+          throw processContainerWatchdogTimeout();
+        assertRunning(settings.signal);
+        if (!teardown)
+          throw logError ?? invalidProcessContainerLog();
+        if (processContainerOutcome(teardown, result.code, settings.sandbox.network) === "timeout") {
+          throw new BridgeError("TASK_TIMEOUT", "Windows ProcessContainer reported a workload timeout");
+        }
+        const { policy, sha256: policySha256 } = sent;
+        if (!policy || !policySha256)
+          throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "No ProcessContainer policy was recorded for this execution");
+        if (result.workloadUnavailable) {
+          throw new BridgeError("TEST_EXECUTION_UNVERIFIED", "ProcessContainer could not start the Node.js workload or obtain its exit status");
+        }
+        const exitCode = windowsExitCode(result.code);
+        const processContainer = processContainerReceiptSchema.parse({
+          policy: { ...policy, process: { ...policy.process, env: policy.process.env.map((entry2) => entry2.split("=", 1)[0]) } },
+          policySha256,
+          mxcVersion: mxc.version,
+          executableSha256: mxc.exe.sha256,
+          node: prepared.node,
+          tier,
+          temp: verifiedTempReport(result.tempLine, scratch.directory, exitCode, result.output),
+          workloadCommandLine: prepared.commandLine
+        });
+        return { exitCode, output: result.output, truncated: result.truncated, processContainer };
+      } catch (error62) {
+        interrupted = error62 instanceof BridgeError && (error62.code === "TASK_CANCELLED" || error62.code === "TASK_TIMEOUT");
+        throw error62;
+      } finally {
+        if (!workload.started || teardown || workload.closed && await settings.confirmExit?.().catch(() => false)) {
+          try {
+            if (recorded)
+              settings.onExitConfirmed?.();
+            await removeStorage(storage, { scratch: prepared.temp, log: prepared.state });
+            if (recorded)
+              settings.onCleanup();
+          } catch (error62) {
+            if (!recorded || !interrupted)
+              throw error62;
+          }
+        }
+      }
+    }
+  };
+}
+var processContainerExecutor = createProcessContainerExecutor();
+
+// dist/src/model-resolution.js
+var MODEL_ALIASES = ["flash", "argon"];
+var RESOLUTION_STATUSES = [
+  "resolved",
+  "cli-absent",
+  "list-unavailable",
+  "alias-not-listed",
+  "effort-unavailable",
+  "ambiguous"
+];
+var IDENTITY_STATUSES = ["not-observable", "unknown"];
+var SUFFIX_EFFORT_ORDER = ["low", "medium", "high", "xhigh"];
+var MODEL_ID_PATTERN2 = /^gemini-(\d+(?:\.\d+)*)-(flash|argon)-(low|medium|high|xhigh)$/;
+var MAX_OBSERVED_MODEL_CHARS = 256;
+function buildIdentity(cli) {
+  if (cli.installed && cli.version !== null && EFFECTIVE_MODEL_ABSENT_VERSIONS.includes(cli.version)) {
+    return {
+      model: "not-observable",
+      effort: "not-observable",
+      detail: "agy does not report the effective model or effort in this version; stream-json init.model only repeats the requested --model value and carries no effort field."
+    };
+  }
+  return {
+    model: "unknown",
+    effort: "unknown",
+    detail: "Effective model and effort observability is not verified for this CLI version; agy does not report the effective model or effort in checked versions, where stream-json init.model only repeats the requested --model value."
+  };
+}
+function aliasNotListedDetail(alias) {
+  if (alias === "argon") {
+    return "User-declared access to Argon is preserved, but this CLI does not list any gemini-<n>-argon-<effort> ID in agy models; no model ID was substituted or invented.";
+  }
+  return "This CLI does not list any gemini-<n>-flash-<effort> ID in agy models; no model ID was substituted or invented.";
+}
+function resolveModelAlias(input2) {
+  const base = {
+    alias: input2.alias,
+    requestedEffort: input2.effort,
+    effortEncoding: "model-id-suffix",
+    identity: buildIdentity(input2.cli)
+  };
+  if (!input2.cli.installed) {
+    return {
+      ...base,
+      status: "cli-absent",
+      modelId: null,
+      candidates: [],
+      availableEfforts: [],
+      detail: "Antigravity CLI (agy) is not installed or could not be queried; cannot resolve model alias."
+    };
+  }
+  if (input2.models === null) {
+    return {
+      ...base,
+      status: "list-unavailable",
+      modelId: null,
+      candidates: [],
+      availableEfforts: [],
+      detail: input2.listError?.code ? `Could not list models from agy (${input2.listError.code}); cannot resolve model alias.` : "Could not list models from agy; cannot resolve model alias.",
+      ...input2.listError?.code ? { errorCode: input2.listError.code } : {}
+    };
+  }
+  const candidateIds = /* @__PURE__ */ new Set();
+  const families = /* @__PURE__ */ new Map();
+  for (const model of input2.models) {
+    const match = MODEL_ID_PATTERN2.exec(model.id);
+    if (!match)
+      continue;
+    const version3 = match[1];
+    const alias = match[2];
+    const effort = match[3];
+    if (alias !== input2.alias)
+      continue;
+    candidateIds.add(model.id);
+    let efforts2 = families.get(version3);
+    if (!efforts2) {
+      efforts2 = /* @__PURE__ */ new Map();
+      families.set(version3, efforts2);
+    }
+    if (!efforts2.has(effort)) {
+      efforts2.set(effort, model.id);
+    }
+  }
+  const candidates = Array.from(candidateIds).sort();
+  if (families.size === 0) {
+    return {
+      ...base,
+      status: "alias-not-listed",
+      modelId: null,
+      candidates: [],
+      availableEfforts: [],
+      detail: aliasNotListedDetail(input2.alias)
+    };
+  }
+  if (families.size > 1) {
+    const versions = Array.from(families.keys()).sort();
+    return {
+      ...base,
+      status: "ambiguous",
+      modelId: null,
+      candidates,
+      availableEfforts: [],
+      detail: `Multiple ${input2.alias} model versions are listed (${versions.join(", ")}); refusing to select one automatically.`
+    };
+  }
+  const [version2, efforts] = Array.from(families.entries())[0];
+  const availableEfforts = SUFFIX_EFFORT_ORDER.filter((effort) => efforts.has(effort));
+  const resolvedId = input2.effort === "max" ? void 0 : efforts.get(input2.effort);
+  if (resolvedId === void 0) {
+    return {
+      ...base,
+      status: "effort-unavailable",
+      modelId: null,
+      candidates,
+      availableEfforts,
+      detail: `Requested effort "${input2.effort}" is not available for ${input2.alias} (version ${version2}); available efforts: ${availableEfforts.join(", ")}. Refusing to downgrade effort or substitute another model.`
+    };
+  }
+  return {
+    ...base,
+    status: "resolved",
+    modelId: resolvedId,
+    candidates,
+    availableEfforts,
+    detail: `Resolved ${input2.alias} (${input2.effort}) to listed model ID ${resolvedId}.`
+  };
+}
+function classifyInitModel(requested, initModel) {
+  if (typeof initModel !== "string") {
+    return { observed: { model: null, status: "not-observable" }, echo: false, mismatch: false };
+  }
+  const trimmed = initModel.trim();
+  if (!trimmed) {
+    return { observed: { model: null, status: "not-observable" }, echo: false, mismatch: false };
+  }
+  if (requested !== null && trimmed === requested) {
+    return { observed: { model: null, status: "not-observable" }, echo: true, mismatch: false };
+  }
+  return {
+    observed: { model: trimmed.slice(0, MAX_OBSERVED_MODEL_CHARS), status: "observed" },
+    echo: false,
+    mismatch: requested !== null
+  };
+}
+function evaluateModelProof(execution) {
+  if (execution.observed.status === "not-observable" || execution.observed.model === null) {
+    return {
+      verdict: "not-observable",
+      detail: "Effective model identity is not observable; model proof is neither established nor failed."
+    };
+  }
+  if (execution.requested.model === null) {
+    return {
+      verdict: "no-request",
+      detail: `Observed model "${execution.observed.model}" was reported when no specific model was requested.`
+    };
+  }
+  if (execution.observed.model === execution.requested.model) {
+    return {
+      verdict: "not-observable",
+      detail: `Observed value "${execution.observed.model}" matches the requested model, cannot be distinguished from an echo, and is not proof.`
+    };
+  }
+  return {
+    verdict: "mismatch",
+    detail: `Model proof failed: requested "${execution.requested.model}", but observed "${execution.observed.model}".`
+  };
+}
+
+// dist/src/task-manager.js
 var RESTORE_LIMITS = { maxDepth: 256, maxNodes: 5e6 };
 var RESUME_GUIDANCE = "Pass the taskId of the task to continue, or a sessionId obtained from black_gravity_status";
 var RESUME_REFUSED = `Resume requires a completed, non-integrated task in this project. ${RESUME_GUIDANCE}`;
@@ -68710,6 +66946,54 @@ var localTestBackendInfo = {
 };
 function isLocalTestBackend(value) {
   return typeof value === "string" && Object.hasOwn(localTestBackendInfo, value);
+}
+function inheritedTestSummaries(tests, taskId) {
+  return tests?.slice(-20).map(({ command: command2, exitCode, sha256: sha2562, beforeSha256, treeSha256, beforeTreeSha256, executionError, truncated, attempt, source, recordedAt, testTaskId, sandbox, sandboxSelection, sandboxPolicySha256, portableNode, output: output2, outputOmitted, outputSha256, inheritedFrom }) => ({
+    command: command2,
+    exitCode,
+    sha256: sha2562,
+    beforeSha256,
+    treeSha256,
+    beforeTreeSha256,
+    executionError,
+    truncated,
+    attempt,
+    source,
+    recordedAt,
+    testTaskId,
+    sandbox,
+    sandboxSelection,
+    sandboxPolicySha256,
+    portableNode,
+    output: "",
+    outputOmitted: true,
+    outputSha256: outputOmitted ? outputSha256 : createHash30("sha256").update(output2).digest("hex"),
+    inheritedFrom: outputOmitted ? inheritedFrom ?? taskId : taskId
+  }));
+}
+var MAX_TASK_LIST_CURSOR_LENGTH = 512;
+var taskListCursorSchema = external_exports.strictObject({ v: external_exports.literal(1), createdAt: external_exports.string().datetime({ precision: 3 }), taskId: external_exports.string().uuid() });
+function compareTaskListKeys(a, b) {
+  if (a.createdAt !== b.createdAt)
+    return a.createdAt > b.createdAt ? -1 : 1;
+  return a.taskId === b.taskId ? 0 : a.taskId > b.taskId ? -1 : 1;
+}
+function encodeTaskListCursor({ createdAt, taskId }) {
+  return Buffer.from(JSON.stringify({ v: 1, createdAt, taskId })).toString("base64url");
+}
+function decodeTaskListCursor(cursor) {
+  if (cursor.length <= MAX_TASK_LIST_CURSOR_LENGTH && /^[A-Za-z0-9_-]+$/.test(cursor)) {
+    const decoded = Buffer.from(cursor, "base64url");
+    let value;
+    try {
+      value = JSON.parse(decoded.toString("utf8"));
+    } catch {
+    }
+    const key = taskListCursorSchema.safeParse(value);
+    if (key.success && encodeTaskListCursor(key.data) === cursor)
+      return key.data;
+  }
+  throw new BridgeError("INVALID_CURSOR", "Use page.nextCursor from black_gravity_tasks or omit cursor to start a new listing.");
 }
 function formatExecutorFailure(error62) {
   if (error62 instanceof BridgeError) {
@@ -68858,7 +67142,7 @@ var TaskManager = class {
   constructor(adapter, config2, executor, runtimeOptions) {
     this.adapter = adapter;
     this.config = config2;
-    this.agyProjectsDirectory = path36.resolve(runtimeOptions?.agyProjectsDirectory ?? path36.join(os13.homedir(), ".gemini", "config", "projects"));
+    this.agyProjectsDirectory = path35.resolve(runtimeOptions?.agyProjectsDirectory ?? path35.join(os13.homedir(), ".gemini", "config", "projects"));
     this.executor = executor ?? new AgyExecutionAdapter(adapter, config2);
     this.executors.set(this.executor.identity.provider, {
       provider: this.executor.identity.provider,
@@ -69369,7 +67653,7 @@ var TaskManager = class {
       return false;
     if (!project.workspaceStateDirectory)
       return true;
-    const metaFile = path36.join(path36.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+    const metaFile = path35.join(path35.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
     const meta3 = readWorkspaceMetadata(metaFile);
     if (!meta3)
       return false;
@@ -69380,7 +67664,7 @@ var TaskManager = class {
   }
   hasOpenCodeDamage(project) {
     try {
-      lstatSync14(this.openCodeDamagePath(project));
+      lstatSync13(this.openCodeDamagePath(project));
     } catch (error62) {
       if (error62.code === "ENOENT")
         return false;
@@ -69440,7 +67724,7 @@ var TaskManager = class {
       return this.verifyOpenCodeWriteCopy(latest);
     let meta3;
     try {
-      meta3 = readWorkspaceMetadata(path36.join(path36.dirname(project.gitDirectory), WORKSPACE_META_FILE_NAME));
+      meta3 = readWorkspaceMetadata(path35.join(path35.dirname(project.gitDirectory), WORKSPACE_META_FILE_NAME));
     } catch {
     }
     if (meta3 && !meta3.currentTaskId)
@@ -69491,7 +67775,7 @@ var TaskManager = class {
     if (!isOwnedWorkspacePath(project.copyDirectory, "copy", [this.config.stateDirectory], project.sourceDirectory) || !isOwnedWorkspacePath(project.gitDirectory, "baseline", [this.config.stateDirectory], project.sourceDirectory)) {
       return false;
     }
-    const metaFile = path36.join(path36.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+    const metaFile = path35.join(path35.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
     const meta3 = readWorkspaceMetadata(metaFile);
     if (!meta3 || meta3.currentTaskId !== void 0 || meta3.currentLineageId !== void 0 || !meta3.fencedAt || meta3.fencedReason !== "prepare" && meta3.fencedReason !== "restore" || copyIdentity(meta3.sourceDirectory) !== copyIdentity(project.sourceDirectory) || meta3.rootKey !== workspaceKey(project.sourceDirectory)) {
       return false;
@@ -69705,7 +67989,7 @@ var TaskManager = class {
         const cached2 = cacheKey ? this.state.loadSanitized(item.record.taskId, cacheKey) : void 0;
         if (cached2)
           Object.assign(item, cached2);
-        if (item.project?.workspaceStateDirectory && path36.basename(item.project.copyDirectory) === "copy") {
+        if (item.project?.workspaceStateDirectory && path35.basename(item.project.copyDirectory) === "copy") {
           const from = item.project.copyDirectory;
           try {
             const workspace = canonicalWorkspacePaths(item.project.workspaceStateDirectory, item.project.sourceDirectory);
@@ -70547,6 +68831,8 @@ var TaskManager = class {
         artifactPaths: recordArtifactPaths,
         agentPolicy: options.agentPolicy
       };
+      if (options.nativeTest && previous)
+        record2.tests = inheritedTestSummaries(previous.record.tests, previous.record.taskId);
       const initialProject = previous?.project ? this.cloneProject(previous.project, { archivedAt: void 0, archiveSha256: void 0 }) : void 0;
       transientProjectRelease?.();
       transientProjectRelease = void 0;
@@ -70588,6 +68874,48 @@ var TaskManager = class {
     this.assertStateDirectoryUsable();
     this.refresh();
     return [...this.tasks.values()].map((task2) => ({ ...task2.record, tokenUsage: taskTokenUsage(task2.record) }));
+  }
+  listPage(limit, cursor, responseBytes, maxBytes) {
+    const after = cursor === void 0 ? void 0 : decodeTaskListCursor(cursor);
+    this.refresh();
+    const candidates = [...this.tasks.values()].map(({ record: record2 }) => ({
+      record: record2,
+      key: { taskId: record2.taskId, createdAt: new Date(record2.createdAt).toISOString() }
+    })).filter(({ key }) => !after || compareTaskListKeys(key, after) > 0).sort((a, b) => compareTaskListKeys(a.key, b.key));
+    const quarantined = this.lastQuarantinedTasks().sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
+    const page = {
+      tasks: [],
+      quarantinedTasks: [],
+      page: { limit, nextCursor: null, totalTasks: this.tasks.size, quarantinedTotal: quarantined.length }
+    };
+    for (const entry2 of quarantined) {
+      page.quarantinedTasks.push(entry2);
+      if (responseBytes(page) <= maxBytes / 4)
+        continue;
+      page.quarantinedTasks.pop();
+      break;
+    }
+    for (const { record: record2, key } of candidates.slice(0, limit)) {
+      const previousCursor = page.page.nextCursor;
+      page.tasks.push(listedTask({ ...record2, tokenUsage: taskTokenUsage(record2) }, this.includedFileCount(record2.taskId)));
+      page.page.nextCursor = page.tasks.length < candidates.length ? encodeTaskListCursor(key) : null;
+      if (responseBytes(page) <= maxBytes)
+        continue;
+      if (page.tasks.length === 1) {
+        page.tasks[0] = { ...key, status: record2.status, listingTruncated: true };
+        continue;
+      }
+      page.tasks.pop();
+      page.page.nextCursor = previousCursor;
+      break;
+    }
+    if (responseBytes(page) > maxBytes)
+      throw new Error("The task listing could not fit the response budget.");
+    return page;
+  }
+  includedFileCount(taskId) {
+    const task2 = this.requireTask(taskId);
+    return task2.record.includedFiles?.length ?? task2.project?.includedFiles.length ?? 0;
   }
   quarantinedTasks() {
     this.assertStateDirectoryUsable();
@@ -70961,7 +69289,7 @@ var TaskManager = class {
           sandboxPolicySha256: test.sandboxPolicySha256,
           portableNode: test.portableNode,
           testTaskId: test.testTaskId,
-          outputSha256: createHash30("sha256").update(test.output).digest("hex")
+          outputSha256: test.outputOmitted ? test.outputSha256 : createHash30("sha256").update(test.output).digest("hex")
         })),
         phase
       })).digest("hex");
@@ -71242,6 +69570,7 @@ var TaskManager = class {
     }
     const { current, checkpointTask, sourceExecutor } = target;
     const checkpointProject = checkpointTask.project;
+    const testSource = checkpointTask.record.tests != null ? checkpointTask.record : current.record;
     const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
     const record2 = {
       parentTaskId: current.record.taskId,
@@ -71262,12 +69591,11 @@ var TaskManager = class {
       prompt: "Run the requested tests in the Windows sandbox.",
       acceptanceCriteria: current.record.acceptanceCriteria,
       handoff: current.record.handoff,
-      tests: checkpointTask.record.tests ?? current.record.tests,
+      tests: inheritedTestSummaries(testSource.tests, testSource.taskId),
       usageIsResume: isAgyExecutor,
       usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : void 0,
       workingDirectory: current.record.workingDirectory,
       copyDirectory: checkpointProject.copyDirectory,
-      includedFiles: checkpointProject.includedFiles,
       status: "queued",
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       outputSchema: current.record.outputSchema,
@@ -71398,12 +69726,11 @@ var TaskManager = class {
         prompt: `Run the requested tests in the ${localTestBackendInfo[backend].label} sandbox.`,
         acceptanceCriteria: current.record.acceptanceCriteria,
         handoff: current.record.handoff,
-        tests: current.record.tests,
+        tests: inheritedTestSummaries(current.record.tests, current.record.taskId),
         usageIsResume: isAgyExecutor,
         usageBaseline: isAgyExecutor ? this.latestObservedUsage(current.record.sessionId, current.record.workingDirectory) : void 0,
         workingDirectory: current.record.workingDirectory,
         copyDirectory: project.copyDirectory,
-        includedFiles: project.includedFiles,
         status: "queued",
         createdAt: (/* @__PURE__ */ new Date()).toISOString(),
         outputSchema: current.record.outputSchema,
@@ -71500,11 +69827,11 @@ var TaskManager = class {
   copyExecutionStates(copyDirectory, extraStateDirectory) {
     const states = /* @__PURE__ */ new Map([[copyIdentity(this.config.stateDirectory), this.config.stateDirectory]]);
     if (extraStateDirectory)
-      states.set(copyIdentity(extraStateDirectory), path36.resolve(extraStateDirectory));
+      states.set(copyIdentity(extraStateDirectory), path35.resolve(extraStateDirectory));
     const identity = copyIdentity(copyDirectory);
     for (const { project } of this.tasks.values()) {
       if (project?.executionStateDirectory && copyIdentity(project.copyDirectory) === identity) {
-        states.set(copyIdentity(project.executionStateDirectory), path36.resolve(project.executionStateDirectory));
+        states.set(copyIdentity(project.executionStateDirectory), path35.resolve(project.executionStateDirectory));
       }
     }
     return states.values();
@@ -71732,10 +70059,10 @@ var TaskManager = class {
             if (!keepCanonicalWorkspace) {
               await discardProjectCopy(project);
               if (project.workspaceStateDirectory && isOwnedWorkspacePath(project.copyDirectory, "copy", [this.config.stateDirectory])) {
-                rmSync10(path36.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+                rmSync10(path35.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
               }
             } else {
-              const metaFile = path36.join(path36.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+              const metaFile = path35.join(path35.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
               const meta3 = readWorkspaceMetadata(metaFile);
               if (meta3 && meta3.currentTaskId && discardedIds.has(meta3.currentTaskId)) {
                 writeWorkspaceMetadata(metaFile, { ...meta3, currentTaskId: void 0, currentLineageId: void 0, updatedAt: (/* @__PURE__ */ new Date()).toISOString() });
@@ -72702,7 +71029,7 @@ var TaskManager = class {
           await this.executeLocalNativeTest(task2);
         if (!task2.archiveAttempted && terminal3.has(task2.record.status) && task2.project?.workspaceStateDirectory && !task2.project.archiveSha256 && this.requiresCheckpointArchive(task2)) {
           task2.releaseProject ??= this.acquireTaskCopy(task2, this.projectLock(task2.project));
-          const metaFile = path36.join(path36.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
+          const metaFile = path35.join(path35.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
           const meta3 = readWorkspaceMetadata(metaFile);
           if (meta3 && meta3.fencedAt === void 0 && meta3.fencedReason === void 0 && meta3.currentLineageId !== void 0 && meta3.currentLineageId === task2.project.lineageId && copyIdentity(meta3.sourceDirectory) === copyIdentity(task2.project.sourceDirectory) && (meta3.currentTaskId === task2.record.taskId || meta3.currentTaskId === task2.options.parentTaskId)) {
             if (meta3.currentTaskId !== task2.record.taskId) {
@@ -72773,7 +71100,7 @@ var TaskManager = class {
         catalog: this.config.mcpCatalog,
         stateDirectory: this.config.stateDirectory,
         executionId: record2.taskId,
-        readOnlyRoots: task2.options.craft ? [path36.join(task2.options.craft.root, "skills")] : []
+        readOnlyRoots: task2.options.craft ? [path35.join(task2.options.craft.root, "skills")] : []
       } : void 0;
       const verifyCopyPolicy = async (project) => {
         await verifyManagedCopy(project);
@@ -72830,7 +71157,7 @@ var TaskManager = class {
           this.assertTaskWritable(resumeSource);
         }
         if (task2.project.workspaceStateDirectory) {
-          const metaFile = path36.join(path36.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
+          const metaFile = path35.join(path35.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
           const meta3 = readWorkspaceMetadata(metaFile);
           if (resumeSource && this.isPositiveLiveOccupant(resumeSource, meta3, record2.workingDirectory)) {
             liveOccupantSource = resumeSource;
@@ -72984,7 +71311,8 @@ var TaskManager = class {
       task2.options.providedSkills = task2.project.providedSkills;
       delete task2.options.skills;
       record2.copyDirectory = task2.project.copyDirectory;
-      record2.includedFiles = task2.project.includedFiles;
+      if (!task2.options.nativeTest)
+        record2.includedFiles = task2.project.includedFiles;
       const blockedFiles = (task2.project?.blockedFiles ?? []).map((b) => ({ path: b.path, reason: b.reason }));
       this.events.append(record2.taskId, "copy.ready", {
         copyDirectory: record2.copyDirectory,
@@ -73159,7 +71487,7 @@ var TaskManager = class {
     const previous = { ...project };
     const helpers = [];
     for (const relative2 of EXECUTION_POLICY_PATHS) {
-      const file3 = path36.join(project.copyDirectory, relative2);
+      const file3 = path35.join(project.copyDirectory, relative2);
       assertNoLinkAncestrySync(file3);
       const stat4 = await lstat20(file3).catch((error62) => {
         if (error62.code === "ENOENT")
@@ -73238,7 +71566,7 @@ var TaskManager = class {
       const entries2 = await readdir15(dir, { withFileTypes: true });
       for (const entry2 of entries2) {
         const rel = prefix ? `${prefix}/${entry2.name}` : entry2.name;
-        const full = path36.join(dir, entry2.name);
+        const full = path35.join(dir, entry2.name);
         if (entry2.isSymbolicLink())
           return false;
         if (entry2.isDirectory()) {
@@ -73564,7 +71892,7 @@ var TaskManager = class {
         catalog: this.config.mcpCatalog,
         stateDirectory: this.config.stateDirectory,
         executionId: task2.record.taskId,
-        readOnlyRoots: task2.options.craft ? [path36.join(task2.options.craft.root, "skills")] : []
+        readOnlyRoots: task2.options.craft ? [path35.join(task2.options.craft.root, "skills")] : []
       };
       if (process.platform === "win32" && task2.project.executionPolicy) {
         await handoffProjectExecutionPolicyWithProvenMcpConfig(task2.project, stageRequest, this.config);
@@ -73664,7 +71992,7 @@ var TaskManager = class {
     if (task2.project.workspaceStateDirectory) {
       await this.moveLegacyWorkspace(task2.record.workingDirectory, task2, request.backend !== "linux-bwrap");
       const parentTask = task2.options.parentTaskId ? this.tasks.get(task2.options.parentTaskId) : void 0;
-      const metaFile = path36.join(path36.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
+      const metaFile = path35.join(path35.dirname(task2.project.copyDirectory), WORKSPACE_META_FILE_NAME);
       const meta3 = readWorkspaceMetadata(metaFile);
       let nativePreparationInfo;
       if (request.backend === "windows-lpac" && task2.options.parentCheckpointTaskId) {
@@ -73770,7 +72098,7 @@ var TaskManager = class {
           catalog: this.config.mcpCatalog,
           stateDirectory: this.config.stateDirectory,
           executionId: task2.record.taskId,
-          readOnlyRoots: task2.options.craft ? [path36.join(task2.options.craft.root, "skills")] : []
+          readOnlyRoots: task2.options.craft ? [path35.join(task2.options.craft.root, "skills")] : []
         };
         if (request.backend === "windows-lpac") {
           await this.assertNoPendingMcpCustody(task2.project.copyDirectory, task2.project.executionStateDirectory);
@@ -74847,7 +73175,7 @@ var TaskManager = class {
       return;
     if (task2.record.processCleanup?.verified === false)
       return;
-    const metaFile = path36.join(path36.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+    const metaFile = path35.join(path35.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
     let meta3;
     try {
       meta3 = readWorkspaceMetadata(metaFile);
@@ -75258,6 +73586,1841 @@ var TaskManager = class {
     terminateSubprocess(child);
   }
 };
+
+// dist/src/wait-profiles.js
+var WAIT_MODES = ["background", "foreground"];
+var WAIT_MODE_REASONS = [
+  "verified-profile",
+  "unknown-client",
+  "version-below-minimum",
+  "invalid-client-version",
+  "missing-client-info"
+];
+var WAIT_MODE_PROFILES = [
+  {
+    client: "claude-code",
+    minimumVersion: "2.1.310",
+    mode: "background",
+    evidence: "Background wait command resumed by the host completion notice, verified with Claude Code 2.1.310."
+  }
+];
+var versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+function parseVersion(value) {
+  const match = versionPattern.exec(value);
+  if (!match)
+    return void 0;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return void 0;
+  }
+  return [major, minor, patch];
+}
+function isVersionBelow(actual, minimum) {
+  if (actual[0] !== minimum[0])
+    return actual[0] < minimum[0];
+  if (actual[1] !== minimum[1])
+    return actual[1] < minimum[1];
+  return actual[2] < minimum[2];
+}
+function recommendWaitMode(client) {
+  if (!client || typeof client.name !== "string" || client.name.length === 0) {
+    return { recommendedMode: "foreground", reason: "missing-client-info" };
+  }
+  const profile = WAIT_MODE_PROFILES.find((entry2) => entry2.client === client.name);
+  if (!profile) {
+    return { recommendedMode: "foreground", reason: "unknown-client" };
+  }
+  if (typeof client.version !== "string" || client.version.length === 0) {
+    return { recommendedMode: "foreground", reason: "missing-client-info" };
+  }
+  const actual = parseVersion(client.version);
+  const minimum = parseVersion(profile.minimumVersion);
+  if (!actual || !minimum) {
+    return { recommendedMode: "foreground", reason: "invalid-client-version" };
+  }
+  if (isVersionBelow(actual, minimum)) {
+    return { recommendedMode: "foreground", reason: "version-below-minimum" };
+  }
+  return { recommendedMode: profile.mode, reason: "verified-profile" };
+}
+
+// dist/src/output-schemas.js
+var hash2 = external_exports.string().regex(/^[a-f0-9]{64}$/);
+var id = external_exports.string().uuid();
+var count2 = external_exports.number().int().nonnegative();
+var deniedReadsSchema2 = external_exports.object({
+  total: count2,
+  items: external_exports.array(external_exports.object({
+    toolName: external_exports.string().max(128),
+    path: external_exports.string().max(1e3).optional(),
+    reason: external_exports.string().max(500)
+  }).strict()).max(50)
+}).strict();
+var timestamp = external_exports.string().datetime();
+var status = external_exports.enum(["queued", "starting", "running", "streaming", "completed", "failed", "cancelled", "timeout"]);
+var verificationStatus = external_exports.enum(["passed", "failed", "unverified"]);
+var portableNodeIdentity = external_exports.object({ buildId: external_exports.string(), nodeVersion: external_exports.string(), libuvVersion: external_exports.string(), sha256: hash2 }).strict();
+var antiAiCraftStatusSchema = external_exports.object({
+  enabled: external_exports.literal(true),
+  source: external_exports.enum(["bundled", "override"]),
+  ready: external_exports.boolean(),
+  revision: external_exports.string().regex(/^[a-f0-9]{40}$/).optional(),
+  version: external_exports.string().optional(),
+  manifestSha256: hash2.optional(),
+  expectedManifestSha256: hash2.optional(),
+  files: count2.optional(),
+  totalBytes: count2.optional(),
+  skills: external_exports.array(external_exports.string()).optional(),
+  permanent: external_exports.array(external_exports.string()).optional(),
+  optOutRejected: external_exports.literal(true).optional(),
+  migration: external_exports.string().optional(),
+  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
+}).strict();
+var testEvidenceObject = external_exports.object({
+  command: external_exports.string(),
+  exitCode: external_exports.number().int().min(0).max(4294967295),
+  output: external_exports.string(),
+  sha256: hash2,
+  beforeSha256: hash2.optional(),
+  recordedAt: timestamp,
+  outputSha256: hash2.optional(),
+  outputOmitted: external_exports.literal(true).optional(),
+  inheritedFrom: id.optional(),
+  source: external_exports.enum(["client-reported", "agy-tool", "windows-executor", "linux-executor"]),
+  treeSha256: hash2.optional(),
+  beforeTreeSha256: hash2.optional(),
+  executionError: external_exports.string().optional(),
+  truncated: external_exports.boolean().optional(),
+  attempt: count2.optional(),
+  testTaskId: id.optional(),
+  sandbox: external_exports.enum(["agy-native-requested", "windows-lpac", "windows-processcontainer", "linux-bwrap"]).optional(),
+  sandboxSelection: sandboxSelectionSchema.optional(),
+  sandboxPolicySha256: hash2.optional(),
+  portableNode: portableNodeIdentity.optional(),
+  processContainer: processContainerReceiptSchema.optional()
+}).strict();
+var omittedOutputConstraint = { allOf: [{
+  if: { required: ["outputOmitted"] },
+  then: { properties: { output: { const: "" } }, required: ["outputSha256"] }
+}] };
+var testEvidenceSchema = testEvidenceObject.refine((value) => !value.outputOmitted || value.output === "" && value.outputSha256 !== void 0, "Omitted test output requires an empty output and outputSha256").meta(omittedOutputConstraint);
+var verification = external_exports.object({
+  sha256: hash2,
+  checkedAt: timestamp,
+  status: verificationStatus,
+  checks: external_exports.array(external_exports.object({ criterionId: external_exports.string(), status: verificationStatus, observation: external_exports.string() }).strict()),
+  review: external_exports.object({ source: external_exports.literal("client-reported"), evidence: external_exports.array(reviewEvidenceSchema) }).strict(),
+  fileHashes: external_exports.record(external_exports.string(), hash2.nullable())
+}).strict();
+var tokenUsage = external_exports.object({
+  scope: external_exports.literal("task"),
+  source: external_exports.enum(["session-total", "session-delta", "local-executor", "unavailable"]),
+  counters: usageCountersSchema,
+  available: external_exports.boolean(),
+  partial: external_exports.boolean(),
+  warnings: external_exports.array(external_exports.string())
+}).strict();
+var report = external_exports.discriminatedUnion("role", [
+  external_exports.object({ role: external_exports.literal("planner"), source: external_exports.literal("agy-reported"), data: plannerReportSchema }).strict(),
+  external_exports.object({ role: external_exports.literal("reviewer"), source: external_exports.enum(["agy-reported", "opencode-reported"]), data: reviewerReportSchema, citationsChecked: external_exports.literal(true) }).strict()
+]);
+var taskRecordSchema = external_exports.object({
+  group: external_exports.lazy(() => groupAssignmentSchema).optional(),
+  memory: external_exports.array(external_exports.lazy(() => memorySummarySchema)).max(8).optional(),
+  deliveryMode: deliveryModeSchema.optional(),
+  providedSkills: stagedSkillsSchema.optional(),
+  taskId: id,
+  workingDirectory: external_exports.string(),
+  status,
+  createdAt: timestamp,
+  prompt: external_exports.string().optional(),
+  sessionId: external_exports.string().optional(),
+  pid: external_exports.number().int().positive().optional(),
+  model: external_exports.string().optional(),
+  startedAt: timestamp.optional(),
+  completedAt: timestamp.optional(),
+  exitCode: external_exports.number().int().nullable().optional(),
+  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional(),
+  usage: external_exports.unknown().optional(),
+  result: external_exports.unknown().optional(),
+  copyDirectory: external_exports.string().optional(),
+  includedFiles: external_exports.array(external_exports.string()).optional(),
+  integratedAt: timestamp.optional(),
+  discardedAt: timestamp.optional(),
+  mode: external_exports.enum(["write", "read-only"]).optional(),
+  tests: external_exports.array(testEvidenceSchema).optional(),
+  acceptanceCriteria: external_exports.array(criterionSchema).optional(),
+  verification: verification.optional(),
+  role: roleSchema.optional(),
+  report: report.optional(),
+  usageIsResume: external_exports.boolean().optional(),
+  usageBaseline: usageCountersSchema.optional(),
+  tokenUsage: tokenUsage.optional(),
+  usageProvenance: external_exports.literal("local-executor").optional(),
+  lastObservedCliUsage: usageCountersSchema.optional(),
+  handoff: handoffSchema.optional(),
+  comparison: comparisonSchema.optional(),
+  roleDefinition: roleDefinitionSchema.optional(),
+  continuationTaskId: id.optional(),
+  parentTaskId: id.optional(),
+  providedSkillSummaries: external_exports.array(external_exports.object({ name: external_exports.string(), sha256: external_exports.string().regex(/^[a-f0-9]{64}$/), fileCount: count2 }).strict()).max(8).optional(),
+  effort: effortSchema.optional(),
+  outputSchema: external_exports.record(external_exports.string(), external_exports.unknown()).optional(),
+  artifactPaths: external_exports.array(external_exports.string()).optional(),
+  structuredResult: external_exports.object({ value: external_exports.unknown(), sha256: hash2 }).strict().optional(),
+  artifacts: external_exports.array(external_exports.object({ path: external_exports.string(), sha256: hash2, bytes: count2 }).strict()).optional(),
+  structuredResultSha256: hash2.optional(),
+  artifactCount: count2.optional(),
+  agentPolicy: resolvedAgentPolicySchema.optional(),
+  agentPolicyReceipt: external_exports.object({ sha256: hash2, decisionCount: count2, deniedCount: count2, deniedReadCount: count2.optional() }).strict().optional(),
+  deniedReads: deniedReadsSchema2.optional(),
+  toolErrors: deniedReadsSchema2.optional(),
+  openCodeCredentialCheck: openCodeCredentialCheckSchema.optional(),
+  processCleanup: external_exports.object({ verified: external_exports.boolean(), spawnedAt: timestamp, checkedAt: timestamp, remaining: count2, containment: external_exports.enum(["contained", "tracked", "none"]).optional(), start: external_exports.string().min(1).max(64).optional() }).strict().optional(),
+  craft: external_exports.object({ revision: external_exports.string(), manifestSha256: hash2, permanent: external_exports.array(external_exports.string()), catalog: external_exports.array(external_exports.string()) }).strict().optional(),
+  craftLoad: craftLoadSchema.optional()
+}).strict();
+var compactListedTaskSchema = taskRecordSchema.pick({
+  taskId: true,
+  workingDirectory: true,
+  status: true,
+  createdAt: true,
+  sessionId: true,
+  model: true,
+  effort: true,
+  mode: true,
+  role: true,
+  startedAt: true,
+  completedAt: true,
+  exitCode: true,
+  error: true,
+  tokenUsage: true,
+  integratedAt: true,
+  discardedAt: true,
+  continuationTaskId: true,
+  craftLoad: true,
+  providedSkillSummaries: true,
+  structuredResultSha256: true,
+  artifactCount: true,
+  group: true,
+  memory: true,
+  agentPolicy: true,
+  agentPolicyReceipt: true,
+  deniedReads: true,
+  toolErrors: true,
+  openCodeCredentialCheck: true
+}).extend({ deliveryMode: external_exports.literal("messages") });
+var listedTaskSchema = taskRecordSchema.omit({ prompt: true, includedFiles: true, tests: true }).extend({
+  deliveryMode: external_exports.literal("events").optional(),
+  includedFileCount: count2,
+  testCount: count2,
+  lastTest: testEvidenceObject.pick({ command: true, exitCode: true, sha256: true, recordedAt: true, source: true, testTaskId: true, sandbox: true }).nullable()
+});
+var taskListingStubSchema = taskRecordSchema.pick({ taskId: true, status: true, createdAt: true }).extend({ listingTruncated: external_exports.literal(true) });
+var waitCommandSchema = external_exports.object({ argv: external_exports.array(external_exports.string().min(1)).min(5).max(37), sh: external_exports.string().min(1), recommendedMode: external_exports.enum(WAIT_MODES), reason: external_exports.enum(WAIT_MODE_REASONS) }).strict();
+var task = external_exports.object({ task: taskRecordSchema }).strict();
+var startedTask = external_exports.object({ task: taskRecordSchema, waitCommand: waitCommandSchema.optional() }).strict();
+var file2 = external_exports.object({ status: external_exports.enum(["A", "M", "D"]), path: external_exports.string() }).strict();
+var fileSummary = file2.extend({ insertions: count2.nullable(), deletions: count2.nullable(), binary: external_exports.boolean() });
+var previewShape = {
+  files: external_exports.array(file2),
+  fileSummaries: external_exports.array(fileSummary),
+  summary: external_exports.object({ filesChanged: count2, added: count2, modified: count2, deleted: count2, insertions: count2, deletions: count2, binaryFiles: count2 }).strict(),
+  patch: external_exports.string(),
+  sha256: hash2,
+  sourceDirectory: external_exports.string(),
+  copyDirectory: external_exports.string(),
+  encodingWarnings: external_exports.array(external_exports.string()).optional()
+};
+var chunkShape = {
+  text: external_exports.string(),
+  offset: count2,
+  length: count2,
+  totalLength: count2,
+  nextOffset: count2,
+  hasMore: external_exports.boolean(),
+  contentSha256: hash2,
+  offsetUnit: external_exports.literal("utf16-code-units")
+};
+var usageRow = external_exports.object({ taskId: id, sessionId: external_exports.string().nullable(), model: external_exports.string().nullable(), status, ...tokenUsage.shape }).strict();
+var sandboxPolicySnapshot = external_exports.object({ version: external_exports.literal(1), policy: sandboxPolicySchema, sha256: hash2 }).strict();
+var capabilityObservation = external_exports.enum(CAPABILITY_OBSERVATIONS);
+var capabilitySource = external_exports.enum(CAPABILITY_SOURCES);
+var capabilityEntry = external_exports.object({ status: capabilityObservation, source: capabilitySource, detail: external_exports.string() }).strict();
+var editToolRestriction = external_exports.object({
+  tool: external_exports.string(),
+  restriction: external_exports.string(),
+  status: capabilityObservation,
+  source: external_exports.literal("recorded"),
+  verifiedVersions: external_exports.array(external_exports.string()),
+  bridgeMitigation: external_exports.string()
+}).strict();
+var registryCapabilitiesSchema = external_exports.object(Object.fromEntries(REGISTRY_CAPABILITIES.map((key) => [key, capabilityEntry]))).strict();
+var cliCapabilityRecord = external_exports.object({
+  cli: external_exports.literal("agy"),
+  adapterId: external_exports.string(),
+  adapterVersion: external_exports.string(),
+  installed: external_exports.boolean(),
+  version: external_exports.string().nullable(),
+  platform: external_exports.string(),
+  arch: external_exports.string(),
+  queriedWith: external_exports.array(external_exports.string()),
+  capabilities: registryCapabilitiesSchema,
+  effectiveModel: capabilityEntry,
+  editToolRestrictions: external_exports.array(editToolRestriction),
+  error: external_exports.string().optional()
+}).strict();
+var modelResolutionSchema = external_exports.object({
+  alias: external_exports.enum(MODEL_ALIASES),
+  requestedEffort: effortSchema,
+  status: external_exports.enum(RESOLUTION_STATUSES),
+  modelId: external_exports.string().nullable(),
+  candidates: external_exports.array(external_exports.string()),
+  availableEfforts: external_exports.array(effortSchema),
+  effortEncoding: external_exports.literal("model-id-suffix"),
+  detail: external_exports.string(),
+  identity: external_exports.object({
+    model: external_exports.enum(IDENTITY_STATUSES),
+    effort: external_exports.enum(IDENTITY_STATUSES),
+    detail: external_exports.string()
+  }).strict(),
+  errorCode: external_exports.string().optional()
+}).strict();
+var quarantinedTaskSchema = external_exports.object({
+  taskId: id,
+  reason: external_exports.enum(QUARANTINE_REASONS)
+}).strict();
+var executorStatusSchema = external_exports.object({
+  provider: external_exports.string(),
+  adapterId: external_exports.string().optional(),
+  adapterVersion: external_exports.string().optional(),
+  primary: external_exports.boolean(),
+  available: external_exports.boolean(),
+  reason: external_exports.string().optional(),
+  version: external_exports.string().optional()
+}).strict();
+var executionCapabilitySupport = external_exports.enum(["supported", "unsupported", "unknown"]);
+var executionCapabilitiesSchema = external_exports.object({
+  read: executionCapabilitySupport.optional(),
+  write: executionCapabilitySupport.optional(),
+  sandbox: executionCapabilitySupport.optional(),
+  network: executionCapabilitySupport.optional(),
+  skills: executionCapabilitySupport.optional(),
+  resources: executionCapabilitySupport.optional(),
+  structuredOutput: executionCapabilitySupport.optional(),
+  cancel: executionCapabilitySupport.optional(),
+  resume: executionCapabilitySupport.optional(),
+  observableUsage: executionCapabilitySupport.optional(),
+  modelList: executionCapabilitySupport.optional()
+}).strict();
+var successOutputSchemas = {
+  black_gravity_wait_many: external_exports.object({ ready: external_exports.boolean(), timedOut: external_exports.boolean(), hasMoreMessages: external_exports.boolean(), tasks: external_exports.array(jointWaitTaskSchema).max(32), waitCommand: waitCommandSchema.optional() }).strict(),
+  black_gravity_workflow_result: external_exports.object({
+    groupId: id,
+    finalNode: external_exports.string(),
+    taskId: id,
+    outputSha256: hash2,
+    summary: external_exports.string().max(2e3).optional(),
+    reference: external_exports.object({ tool: external_exports.literal("black_gravity_read_result"), taskId: id, contentSha256: hash2 }).strict()
+  }).strict(),
+  black_gravity_peer_receipts: peerReceiptsPageSchema,
+  black_gravity_group_create: external_exports.object({ group: groupSummarySchema }).strict(),
+  black_gravity_group_start: external_exports.object({ group: groupSummarySchema, waitCommand: waitCommandSchema.optional() }).strict(),
+  black_gravity_group_status: external_exports.object({ group: groupSummarySchema }).strict(),
+  black_gravity_groups: external_exports.object({ groups: external_exports.array(groupSummarySchema).max(100) }).strict(),
+  black_gravity_group_wait: external_exports.object({ group: groupSummarySchema, ready: external_exports.boolean(), timedOut: external_exports.boolean(), hasMoreMessages: external_exports.boolean(), tasks: external_exports.array(jointWaitTaskSchema).max(32) }).strict(),
+  black_gravity_group_cancel: external_exports.object({ group: groupSummarySchema }).strict(),
+  black_gravity_memory_list: external_exports.object({ memories: external_exports.array(memorySummarySchema), limits: external_exports.object({ maxEntries: count2, maxBytes: count2, maxEntryBytes: count2 }).strict() }).strict(),
+  black_gravity_memory_read: external_exports.object({ memory: memorySummarySchema, ...chunkShape }).strict(),
+  black_gravity_memory_write: external_exports.object({ memory: memorySummarySchema }).strict(),
+  black_gravity_memory_remove: external_exports.object({ removed: external_exports.literal(true) }).strict(),
+  black_gravity_health: external_exports.object({
+    toolProfile: toolProfileSchema.optional(),
+    approvalMode: external_exports.enum(["auto", "ask"]).optional(),
+    configurationIssues: external_exports.array(external_exports.object({ variable: external_exports.string(), index: count2.optional(), reason: external_exports.enum(["invalid-json", "not-a-list", "too-many-entries", "not-a-string", "not-absolute", "not-found", "access-denied", "not-a-directory", "volume-root", "unresolvable", "not-an-object", "legacy-format", "invalid-format", "invalid-name", "forbidden-name", "invalid-pattern", "invalid-entry", "duplicate", "too-large", "unsafe-file", "link", "not-directory", "unusable", "opt-out-unsupported", "legacy-state-busy", "legacy-state-conflict", "legacy-state-migration-failed"]) }).strict()).optional(),
+    maintenanceIssues: external_exports.array(external_exports.object({ operation: external_exports.literal("copy-cleanup"), code: external_exports.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), since: external_exports.string(), failures: count2 }).strict()).optional(),
+    quarantinedTasks: external_exports.array(quarantinedTaskSchema).optional(),
+    installed: external_exports.boolean(),
+    path: external_exports.string(),
+    version: external_exports.string().optional(),
+    authenticated: external_exports.boolean().nullable(),
+    capabilities: external_exports.object({
+      structuredOutput: external_exports.boolean(),
+      streaming: external_exports.boolean(),
+      sandbox: external_exports.boolean(),
+      readOnlyMode: external_exports.boolean(),
+      models: external_exports.boolean(),
+      modelSelection: external_exports.boolean(),
+      resume: external_exports.boolean(),
+      sessionsList: external_exports.boolean(),
+      cancel: external_exports.boolean()
+    }).strict(),
+    error: external_exports.string().optional(),
+    integrationApproval: external_exports.object({
+      available: external_exports.boolean(),
+      mode: external_exports.enum(["auto", "ask"]).optional(),
+      method: external_exports.enum(["automatic", "mcp-form-elicitation", "project-preauthorization-or-mcp-form"]),
+      preauthorizedProjectCount: count2.optional()
+    }).strict(),
+    bridgeLimitations: external_exports.object({
+      interactiveReplies: external_exports.object({ available: external_exports.literal(false), reason: external_exports.string() }).strict(),
+      preflightTokenCount: external_exports.object({ available: external_exports.literal(false), exactTokens: external_exports.null(), reason: external_exports.string() }).strict()
+    }).strict().optional(),
+    windowsRuntime: external_exports.object({
+      requestedMode: external_exports.enum(["system", "portable"]),
+      supported: external_exports.boolean(),
+      ready: external_exports.boolean(),
+      buildId: external_exports.string(),
+      nodeVersion: external_exports.string(),
+      libuvVersion: external_exports.string(),
+      sha256: hash2.nullable(),
+      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
+    }).strict().optional(),
+    testExecutor: external_exports.object({
+      selected: external_exports.enum(TEST_EXECUTORS),
+      explicit: external_exports.boolean(),
+      linuxBwrap: external_exports.object({
+        available: external_exports.boolean(),
+        path: external_exports.string().optional(),
+        version: external_exports.string().optional(),
+        code: external_exports.string().optional(),
+        reason: external_exports.string().optional()
+      }).strict().optional()
+    }).strict().optional(),
+    antiAiCraft: antiAiCraftStatusSchema.optional(),
+    executors: external_exports.array(executorStatusSchema).optional(),
+    waitCommand: waitCommandSchema.optional()
+  }).strict(),
+  black_gravity_list_models: external_exports.object({ models: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() }).strict()) }).strict(),
+  black_gravity_capabilities: external_exports.object({
+    clis: external_exports.array(cliCapabilityRecord),
+    executors: external_exports.array(executorStatusSchema.extend({ capabilities: executionCapabilitiesSchema }).strict()).optional()
+  }).strict(),
+  black_gravity_resolve_model: external_exports.object({ resolution: modelResolutionSchema }).strict(),
+  black_gravity_get_agent_policy: external_exports.object({ allowedTools: nativeToolsSchema, mcpServers: external_exports.array(external_exports.object({ id: external_exports.string(), description: external_exports.string().nullable(), nativeServerName: external_exports.string(), tools: external_exports.array(mcpCatalogToolSchema) }).strict()).max(20) }).strict(),
+  black_gravity_get_model: external_exports.object({ model: external_exports.string().nullable(), provider: external_exports.string().optional() }).strict(),
+  black_gravity_get_sandbox_policy: sandboxPolicySnapshot,
+  black_gravity_roles: external_exports.object({ roles: external_exports.array(external_exports.object({
+    name: roleSchema,
+    baseRole: builtinRoleSchema,
+    description: external_exports.string().nullable(),
+    custom: external_exports.boolean(),
+    instructionChars: count2,
+    defaultModel: external_exports.string().nullable().optional(),
+    defaultEffort: effortSchema.optional(),
+    defaultTimeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
+    defaultDeliveryMode: deliveryModeSchema.optional(),
+    defaultIncludePaths: external_exports.array(external_exports.string()).optional(),
+    defaultArtifactPaths: external_exports.array(external_exports.string()).optional(),
+    defaultSkillSummaries: external_exports.array(external_exports.object({ name: external_exports.string(), sha256: hash2, resourceCount: count2 }).strict()).optional(),
+    defaultMemory: external_exports.lazy(() => memorySelectionSchema).optional(),
+    defaultAllowedTools: nativeToolsSchema.optional(),
+    defaultMcpServers: mcpSelectionSchema.optional(),
+    outputSchemaSha256: hash2.optional()
+  }).strict()) }).strict(),
+  black_gravity_set_model: external_exports.object({ model: external_exports.string().nullable(), provider: external_exports.string().optional() }).strict(),
+  black_gravity_set_sandbox_policy: sandboxPolicySnapshot,
+  black_gravity_usage: external_exports.object({
+    scope: external_exports.literal("retained-tasks"),
+    taskCount: count2,
+    measuredTaskCount: count2,
+    counters: usageCountersSchema,
+    byTask: external_exports.array(usageRow),
+    byModel: external_exports.array(external_exports.object({ model: external_exports.string().nullable(), taskCount: count2, counters: usageCountersSchema }).strict()),
+    bySession: external_exports.array(external_exports.object({ sessionId: external_exports.string(), taskCount: count2, counters: usageCountersSchema, observedCumulative: usageCountersSchema.nullable() }).strict())
+  }).strict(),
+  black_gravity_list_project_files: external_exports.object({ files: external_exports.array(external_exports.string()) }).strict(),
+  black_gravity_run: startedTask,
+  black_gravity_dispatch: external_exports.object({ task: taskRecordSchema, executor: external_exports.object({ provider: external_exports.string(), adapterId: external_exports.string(), adapterVersion: external_exports.string() }).strict(), waitCommand: waitCommandSchema.optional() }).strict(),
+  black_gravity_resume: startedTask,
+  black_gravity_handoff: startedTask,
+  black_gravity_context: external_exports.object({
+    taskId: id,
+    treeSha256: hash2,
+    role: roleSchema,
+    report: report.nullable(),
+    handoff: handoffSchema.nullable(),
+    acceptanceCriteria: external_exports.array(criterionSchema),
+    includedFiles: external_exports.array(external_exports.string())
+  }).strict(),
+  black_gravity_compare: external_exports.object({
+    comparisonId: id,
+    taskIds: external_exports.array(id),
+    models: comparisonSchema.shape.models,
+    startErrors: comparisonSchema.shape.startErrors,
+    waitCommand: waitCommandSchema.optional()
+  }).strict(),
+  black_gravity_comparison: comparisonSchema.extend({
+    ready: external_exports.boolean(),
+    complete: external_exports.boolean(),
+    missingModels: external_exports.array(external_exports.string()),
+    contextStale: external_exports.boolean(),
+    opinions: external_exports.array(external_exports.object({
+      taskId: id,
+      model: external_exports.string(),
+      status,
+      contextMatches: external_exports.boolean().nullable(),
+      report: report.nullable(),
+      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().nullable(),
+      tokenUsage: tokenUsage.optional()
+    }).strict()),
+    findings: external_exports.array(comparisonFindingSchema),
+    warnings: external_exports.array(external_exports.string())
+  }).strict(),
+  black_gravity_preview: external_exports.object({
+    ...previewShape,
+    patch: external_exports.string().optional(),
+    patchLength: count2,
+    tests: external_exports.array(testEvidenceSchema.safeExtend({ stale: external_exports.boolean() }).meta(omittedOutputConstraint)),
+    verification: verification.extend({ stale: external_exports.boolean() }).nullable()
+  }).strict(),
+  black_gravity_read_patch: external_exports.object({ taskId: id, sha256: hash2, path: external_exports.string().nullable(), ...chunkShape }).strict(),
+  black_gravity_read_result: external_exports.object({
+    ready: external_exports.boolean(),
+    taskId: id,
+    status,
+    text: external_exports.string().optional(),
+    offset: count2.optional(),
+    length: count2.optional(),
+    totalLength: count2.optional(),
+    nextOffset: count2.optional(),
+    hasMore: external_exports.boolean().optional(),
+    contentSha256: hash2.optional(),
+    offsetUnit: external_exports.literal("utf16-code-units").optional()
+  }).strict().refine((value) => !value.ready || Object.keys(chunkShape).every((key) => value[key] !== void 0), "Ready results require all chunk fields").meta({ allOf: [{ if: { properties: { ready: { const: true } }, required: ["ready"] }, then: { required: Object.keys(chunkShape) } }] }),
+  black_gravity_verify: verification,
+  black_gravity_test: task,
+  black_gravity_record_test: testEvidenceSchema,
+  black_gravity_integrate: external_exports.object({ ...previewShape, restoredByteOrderMarks: external_exports.array(external_exports.string()).optional(), leftoverFiles: external_exports.array(external_exports.string()).optional() }).strict(),
+  black_gravity_discard: task,
+  black_gravity_cleanup: external_exports.object({ discardedTaskIds: external_exports.array(id) }).strict(),
+  black_gravity_status: task,
+  black_gravity_tasks: external_exports.object({
+    tasks: external_exports.array(external_exports.union([listedTaskSchema, compactListedTaskSchema, taskListingStubSchema])).max(50),
+    quarantinedTasks: external_exports.array(quarantinedTaskSchema),
+    page: external_exports.object({ limit: external_exports.number().int().min(1).max(50), nextCursor: external_exports.string().nullable(), totalTasks: count2, quarantinedTotal: count2 }).strict()
+  }).strict(),
+  black_gravity_events: external_exports.object({
+    events: external_exports.array(external_exports.object({ taskId: id, sequence: external_exports.number().int().positive(), timestamp, type: external_exports.string(), data: external_exports.unknown(), raw: external_exports.unknown().optional() }).strict()),
+    nextCursor: count2,
+    oldestAvailable: external_exports.number().int().positive(),
+    truncated: external_exports.boolean()
+  }).strict(),
+  black_gravity_result: external_exports.object({
+    task: taskRecordSchema,
+    ready: external_exports.boolean(),
+    resultAvailable: external_exports.boolean().optional(),
+    reportAvailable: external_exports.boolean().optional(),
+    includedFileCount: count2.optional(),
+    handoffAvailable: external_exports.boolean().optional(),
+    roleDefinitionAvailable: external_exports.boolean().optional(),
+    structuredResultAvailable: external_exports.boolean().optional(),
+    artifactCount: count2.optional()
+  }).strict(),
+  black_gravity_wait: external_exports.object({
+    taskId: id,
+    status,
+    ready: external_exports.boolean(),
+    timedOut: external_exports.boolean(),
+    tokenUsage: tokenUsage.optional(),
+    deliveryMode: deliveryModeSchema.optional(),
+    cursorReset: external_exports.boolean().optional(),
+    messages: external_exports.array(bridgeMessageSchema).max(50).optional(),
+    events: external_exports.array(external_exports.object({ taskId: id, sequence: external_exports.number().int().positive(), timestamp, type: external_exports.string(), data: external_exports.unknown(), raw: external_exports.unknown().optional() }).strict()).optional(),
+    continuationTaskId: id.optional(),
+    continuationPending: external_exports.boolean().optional(),
+    nextCursor: count2,
+    oldestAvailable: external_exports.number().int().positive(),
+    truncated: external_exports.boolean()
+  }).strict().refine((value) => value.deliveryMode === "messages" ? Array.isArray(value.messages) && value.events === void 0 : Array.isArray(value.events) && value.messages === void 0, "Delivery mode must match its payload").meta({ anyOf: [
+    { properties: { deliveryMode: { const: "messages" } }, required: ["deliveryMode", "messages"], not: { required: ["events"] } },
+    { properties: { deliveryMode: { const: "events" } }, required: ["events"], not: { required: ["messages"] } }
+  ] }),
+  black_gravity_set_delivery_mode: external_exports.object({ taskId: id, deliveryMode: deliveryModeSchema }).strict(),
+  black_gravity_cancel: task,
+  black_gravity_sessions: external_exports.object({ sessions: external_exports.array(external_exports.object({ sessionId: external_exports.string(), taskIds: external_exports.array(id) }).strict()), scope: external_exports.literal("local bridge state") }).strict(),
+  black_gravity_send_message: external_exports.object({
+    receipt: external_exports.object({
+      messageId: id,
+      taskId: id,
+      state: external_exports.enum(["queued", "sent", "failed", "cancelled"]),
+      continuationTaskId: id.optional(),
+      error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
+    }).strict()
+  }).strict(),
+  black_gravity_read_structured_result: external_exports.object({
+    taskId: id,
+    ...chunkShape
+  }).strict(),
+  black_gravity_artifacts: external_exports.object({
+    taskId: id,
+    artifacts: external_exports.array(external_exports.object({
+      path: external_exports.string(),
+      sha256: hash2,
+      bytes: count2
+    }).strict())
+  }).strict(),
+  black_gravity_read_artifact: external_exports.object({
+    taskId: id,
+    path: external_exports.string(),
+    sha256: hash2,
+    bytes: count2,
+    offset: count2,
+    nextOffset: count2,
+    hasMore: external_exports.boolean(),
+    encoding: external_exports.literal("base64"),
+    content: external_exports.string(),
+    offsetUnit: external_exports.literal("bytes")
+  }).strict()
+};
+var errorResponse = external_exports.object({ error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict() }).strict();
+function withError(schema) {
+  const error62 = schema.shape.error ? external_exports.union([schema.shape.error, errorResponse.shape.error]) : errorResponse.shape.error;
+  return external_exports.object(schema.shape).partial().extend({ error: error62.optional() }).strict().superRefine((value, context) => {
+    const checked = (typeof value.error === "object" && value.error !== null ? errorResponse : schema).safeParse(value);
+    if (!checked.success)
+      context.addIssue({ code: "custom", message: "Response must match the success or error contract" });
+  }).meta({ anyOf: [external_exports.toJSONSchema(schema), external_exports.toJSONSchema(errorResponse)] });
+}
+var outputSchemas = Object.fromEntries(Object.entries(successOutputSchemas).map(([name, schema]) => [name, withError(schema)]));
+
+// dist/src/tool-annotations.js
+var TOOL_ANNOTATIONS = {
+  black_gravity_health: { title: "Check Antigravity CLI", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  black_gravity_list_models: { title: "List Antigravity models", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  black_gravity_capabilities: { title: "Report CLI capabilities", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  black_gravity_resolve_model: { title: "Resolve Flash or Argon model ID", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  black_gravity_get_model: { title: "Get selected model", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_get_sandbox_policy: { title: "Get Windows test sandbox policy", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_usage: { title: "Read observed token usage", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_list_project_files: { title: "List files eligible for a project copy", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_set_model: { title: "Select Antigravity model", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  black_gravity_set_sandbox_policy: { title: "Set Windows test sandbox policy", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  black_gravity_roles: { title: "List configured task roles", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_get_agent_policy: { title: "List delegated tool ceilings", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_memory_list: { title: "List private project memory", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_memory_read: { title: "Read private memory in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_memory_write: { title: "Write reviewed private memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  black_gravity_memory_remove: { title: "Remove private memory", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  black_gravity_workflow_result: { title: "Read the validated workflow synthesis", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_peer_receipts: { title: "Inspect compact peer delivery receipts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_group_create: { title: "Create a dependency group", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_group_start: { title: "Start or resume a dependency group", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  black_gravity_group_status: { title: "Inspect group state", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_groups: { title: "List retained groups", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_group_wait: { title: "Wait for compact group progress", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_group_cancel: { title: "Cancel a dependency group", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_wait_many: { title: "Wait for several tasks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_run: { title: "Run Antigravity task", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_dispatch: { title: "Dispatch task to a selected executor", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_resume: { title: "Resume Antigravity conversation", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_context: { title: "Inspect role handoff context", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_handoff: { title: "Transfer work to another role", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_compare: { title: "Request independent model opinions", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_comparison: { title: "Compare model review evidence", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_preview: { title: "Preview isolated changes", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_read_patch: { title: "Read patch by file or chunk", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_read_result: { title: "Read result in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_verify: { title: "Verify task acceptance criteria", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_test: { title: "Run tests in the bridge sandbox", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_record_test: { title: "Record review test evidence", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_integrate: { title: "Integrate reviewed changes", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_discard: { title: "Discard an isolated copy", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  black_gravity_cleanup: { title: "Clean expired isolated copies", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  black_gravity_send_message: { title: "Send a caller message to an agy session", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_set_delivery_mode: { title: "Choose delivery to the caller", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  black_gravity_status: { title: "Get Black Gravity task status", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_tasks: { title: "List persisted tasks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_events: { title: "Read Black Gravity events", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_wait: { title: "Wait for real task progress", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  black_gravity_result: { title: "Get Black Gravity result", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_cancel: { title: "Cancel Black Gravity task", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_sessions: { title: "List known Black Gravity sessions", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_read_structured_result: { title: "Read structured result in chunks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_artifacts: { title: "List recorded task artifacts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  black_gravity_read_artifact: { title: "Read artifact in bounded chunks", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+};
+function toolAnnotationRow(name) {
+  const row = Object.hasOwn(TOOL_ANNOTATIONS, name) ? TOOL_ANNOTATIONS[name] : void 0;
+  if (!row)
+    throw new Error(`Tool ${name} has no row in TOOL_ANNOTATIONS`);
+  return row;
+}
+function toolAnnotations(name) {
+  const { readOnlyHint, destructiveHint, idempotentHint, openWorldHint } = toolAnnotationRow(name);
+  return { readOnlyHint, destructiveHint, idempotentHint, openWorldHint };
+}
+
+// dist/src/wait-command.js
+import { lstatSync as lstatSync14, readFileSync as readFileSync10 } from "node:fs";
+import path36 from "node:path";
+import { setTimeout as setTimeout2 } from "node:timers/promises";
+var WAIT_EXIT_CODES = {
+  completed: 0,
+  error: 1,
+  failed: 2,
+  cancelled: 3,
+  timeout: 4,
+  question: 5,
+  blocker: 6,
+  "unknown-task": 7,
+  "wait-deadline": 8,
+  "owner-stopped": 9,
+  "unknown-group": 10,
+  "group-paused": 11,
+  "group-ended": 12
+};
+var DEFAULT_WAIT_TIMEOUT_SECONDS = 1800;
+var MAX_WAIT_TIMEOUT_SECONDS = 86400;
+var WAIT_POLL_INTERVAL_MS = 500;
+var taskIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+var decimalPattern = /^[0-9]+$/;
+var errorCodePattern = /^[A-Z][A-Z0-9_]{0,63}$/;
+var maxTaskStateBytes = 70000000n;
+var maxGroupStateBytes = BigInt(5 * 1024 * 1024);
+var maxPositionalTargets = 32;
+var maxContinuationHops = 64;
+var waitSnapshotSchema = taskOwnerSchema.extend({
+  version: external_exports.literal(1),
+  record: external_exports.object({
+    taskId: external_exports.string(),
+    status: external_exports.enum(["queued", "starting", "running", "streaming", "completed", "failed", "cancelled", "timeout"]),
+    error: external_exports.object({ code: external_exports.string() }).passthrough().optional(),
+    messageCursor: external_exports.number().int().nonnegative().optional(),
+    messages: external_exports.array(external_exports.object({
+      sequence: external_exports.number().int().positive(),
+      kind: external_exports.enum(["message", "question", "blocker", "final", "error"])
+    }).passthrough()).optional(),
+    continuationTaskId: external_exports.string().uuid().optional()
+  }).passthrough()
+}).passthrough();
+var waitGroupSchema = external_exports.object({
+  version: external_exports.literal(1),
+  groupId: external_exports.string(),
+  state: external_exports.enum(["created", "running", "paused", "completed", "failed", "cancelled"]),
+  definition: external_exports.object({
+    jobs: external_exports.array(external_exports.object({
+      key: external_exports.string()
+    }).passthrough())
+  }).passthrough(),
+  nodes: external_exports.record(external_exports.string(), external_exports.object({
+    state: external_exports.string(),
+    taskId: external_exports.string().uuid().optional()
+  }).passthrough()),
+  ownerPid: external_exports.number().int().positive().optional(),
+  error: external_exports.object({ code: external_exports.string() }).passthrough().optional()
+}).passthrough();
+function inspectStateDirectory(stateDirectory) {
+  let dirStat;
+  try {
+    dirStat = lstatSync14(stateDirectory);
+  } catch (error62) {
+    const code = error62.code;
+    return code === "ENOENT" ? "missing" : "invalid";
+  }
+  return dirStat.isSymbolicLink() || !dirStat.isDirectory() ? "invalid" : "ok";
+}
+function createFileReader(file3, maxBytes, requireSingleLink, parse4) {
+  let lastKey;
+  let current;
+  let failures = 0;
+  return {
+    get value() {
+      return current;
+    },
+    read() {
+      let stat4;
+      try {
+        stat4 = lstatSync14(file3, { bigint: true });
+      } catch (error62) {
+        const code = error62.code;
+        return code === "ENOENT" ? { status: "missing" } : { status: "invalid" };
+      }
+      if (stat4.isSymbolicLink() || !stat4.isFile() || requireSingleLink && stat4.nlink !== 1n || stat4.size > maxBytes) {
+        return { status: "invalid" };
+      }
+      const key = `${stat4.dev}:${stat4.ino}:${stat4.size}:${stat4.mtimeNs}`;
+      if (key !== lastKey || !current) {
+        try {
+          current = parse4(JSON.parse(readFileSync10(file3, "utf8")));
+          lastKey = key;
+          failures = 0;
+        } catch {
+          failures++;
+          return { status: failures >= 3 ? "invalid" : "transient" };
+        }
+      }
+      return { status: "ok", value: current };
+    }
+  };
+}
+function createTaskReader(stateDirectory, taskId) {
+  return createFileReader(path36.join(stateDirectory, `${taskId}.json`), maxTaskStateBytes, false, (raw) => {
+    const parsed = waitSnapshotSchema.parse(raw);
+    if (parsed.record.taskId !== taskId)
+      throw new Error("Task ID mismatch");
+    return parsed;
+  });
+}
+function isTerminalStatus(status2) {
+  return status2 === "completed" || status2 === "failed" || status2 === "cancelled" || status2 === "timeout";
+}
+function failureReason(status2, error62) {
+  const code = error62?.code;
+  return status2 === "failed" && code && errorCodePattern.test(code) ? code : null;
+}
+function findPromptMessage(record2, after) {
+  let promptMessage;
+  for (const message of record2.messages ?? []) {
+    if (message.sequence > after && (message.kind === "question" || message.kind === "blocker")) {
+      if (!promptMessage || message.sequence < promptMessage.sequence) {
+        promptMessage = { sequence: message.sequence, kind: message.kind };
+      }
+    }
+  }
+  return promptMessage;
+}
+function waitCommandArgv(stateDirectory, entry2 = process.argv[1], node2 = process.execPath) {
+  if (!entry2)
+    return void 0;
+  return [node2, path36.resolve(entry2), "wait", "--state-directory", stateDirectory];
+}
+function shellCommand(argv) {
+  return argv.map((arg) => `'${arg.split("'").join("'\\''")}'`).join(" ");
+}
+function waitCommandInfo(prefix, taskId) {
+  const argv = taskId !== void 0 ? [...prefix, taskId] : [...prefix];
+  return { argv, sh: shellCommand(argv) };
+}
+async function runWaitCommand(args, env, write, options = {}) {
+  let after = 0;
+  let timeout = DEFAULT_WAIT_TIMEOUT_SECONDS;
+  let stateDirectoryArg;
+  let groupId = null;
+  let seenAfter = false;
+  let seenTimeout = false;
+  let seenStateDirectory = false;
+  let seenGroup = false;
+  let seenColon = false;
+  let invalidArgs = false;
+  let positionalCount = 0;
+  const parsedPositionals = [];
+  const seenTaskIds = /* @__PURE__ */ new Set();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--after") {
+      const value = args[++i];
+      const parsed = value !== void 0 && decimalPattern.test(value) ? Number(value) : NaN;
+      if (seenAfter || value === void 0 || !Number.isSafeInteger(parsed) || parsed < 0)
+        invalidArgs = true;
+      else
+        after = parsed;
+      seenAfter = true;
+    } else if (arg === "--timeout") {
+      const value = args[++i];
+      const parsed = value !== void 0 && decimalPattern.test(value) ? Number(value) : NaN;
+      if (seenTimeout || value === void 0 || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_WAIT_TIMEOUT_SECONDS)
+        invalidArgs = true;
+      else
+        timeout = parsed;
+      seenTimeout = true;
+    } else if (arg === "--state-directory") {
+      const value = args[++i];
+      if (seenStateDirectory || value === void 0)
+        invalidArgs = true;
+      else
+        stateDirectoryArg = value;
+      seenStateDirectory = true;
+    } else if (arg === "--group") {
+      const value = args[++i];
+      const lower = value?.toLowerCase();
+      if (seenGroup || !lower || !taskIdPattern.test(lower))
+        invalidArgs = true;
+      else
+        groupId = lower;
+      seenGroup = true;
+    } else if (arg.startsWith("-")) {
+      invalidArgs = true;
+    } else {
+      positionalCount++;
+      const colon = arg.indexOf(":");
+      if (colon !== -1) {
+        seenColon = true;
+        const lower = arg.slice(0, colon).toLowerCase();
+        const afterStr = arg.slice(colon + 1);
+        const parsedAfter = decimalPattern.test(afterStr) ? Number(afterStr) : NaN;
+        if (!taskIdPattern.test(lower) || !Number.isSafeInteger(parsedAfter) || parsedAfter < 0 || seenTaskIds.has(lower)) {
+          invalidArgs = true;
+        } else {
+          seenTaskIds.add(lower);
+          parsedPositionals.push({ taskId: lower, after: parsedAfter, hasColon: true });
+        }
+      } else {
+        const lower = arg.toLowerCase();
+        if (!taskIdPattern.test(lower) || seenTaskIds.has(lower)) {
+          invalidArgs = true;
+        } else {
+          seenTaskIds.add(lower);
+          parsedPositionals.push({ taskId: lower, after: 0, hasColon: false });
+        }
+      }
+    }
+  }
+  const useMultiShape = seenGroup || positionalCount > 1 || seenColon;
+  if (!useMultiShape) {
+    const taskId = parsedPositionals[0]?.taskId ?? null;
+    let reader;
+    const finish = (outcome, reason, cursorOverride) => {
+      const exitCode = WAIT_EXIT_CODES[outcome];
+      const record2 = reader?.value?.record;
+      write(JSON.stringify({
+        taskId,
+        outcome,
+        exitCode,
+        status: record2?.status ?? null,
+        reason,
+        after,
+        cursor: cursorOverride ?? (record2 ? record2.messageCursor ?? 0 : null),
+        ...record2?.continuationTaskId ? { continuationTaskId: record2.continuationTaskId } : {}
+      }));
+      return exitCode;
+    };
+    if (invalidArgs || taskId === null)
+      return finish("error", "INVALID_ARGUMENTS");
+    const stateDirectory2 = stateDirectoryArg ?? stateDirectoryFrom(env);
+    if (!validateStateDirectory(stateDirectory2).valid) {
+      return finish("error", "INVALID_STATE_DIRECTORY");
+    }
+    const deadline2 = Date.now() + timeout * 1e3;
+    const interval2 = Math.max(1, options.pollIntervalMs ?? WAIT_POLL_INTERVAL_MS);
+    reader = createTaskReader(stateDirectory2, taskId);
+    for (; ; ) {
+      const dirStatus = inspectStateDirectory(stateDirectory2);
+      if (dirStatus === "missing")
+        return finish("unknown-task", "TASK_NOT_FOUND");
+      if (dirStatus === "invalid")
+        return finish("error", "INVALID_STATE_DIRECTORY");
+      const res = reader.read();
+      if (res.status === "missing")
+        return finish("unknown-task", "TASK_NOT_FOUND");
+      if (res.status === "invalid")
+        return finish("error", "INVALID_STATE");
+      if (res.status === "transient") {
+        if (Date.now() >= deadline2)
+          return finish("wait-deadline", "WAIT_DEADLINE");
+        await setTimeout2(Math.min(interval2, Math.max(1, deadline2 - Date.now())));
+        continue;
+      }
+      const { record: record2 } = res.value;
+      if (isTerminalStatus(record2.status)) {
+        return finish(record2.status, failureReason(record2.status, record2.error));
+      }
+      const promptMessage = findPromptMessage(record2, after);
+      if (promptMessage)
+        return finish(promptMessage.kind, null, promptMessage.sequence);
+      if (taskOwnerExitProven(res.value))
+        return finish("owner-stopped", "OWNER_STOPPED");
+      if (Date.now() >= deadline2)
+        return finish("wait-deadline", "WAIT_DEADLINE");
+      await setTimeout2(Math.min(interval2, Math.max(1, deadline2 - Date.now())));
+    }
+  }
+  let groupSnapshot;
+  let targets = [];
+  const finishMulti = (outcome, reason, cause, cursorOverride) => {
+    const exitCode = WAIT_EXIT_CODES[outcome];
+    const causeRecord = cause?.snapshot?.record;
+    write(JSON.stringify({
+      taskId: cause ? cause.taskId : null,
+      groupId,
+      outcome,
+      exitCode,
+      status: causeRecord?.status ?? null,
+      groupState: groupSnapshot?.state ?? null,
+      reason,
+      after: cause ? cause.after : null,
+      cursor: cursorOverride ?? (causeRecord ? causeRecord.messageCursor ?? 0 : null),
+      targets: targets.map((target) => {
+        const record2 = target.snapshot?.record;
+        return {
+          taskId: target.taskId,
+          ...target.nodeKey !== void 0 ? { nodeKey: target.nodeKey } : {},
+          status: record2?.status ?? null,
+          after: target.after,
+          resumeAfter: (outcome === "question" || outcome === "blocker") && cause === target && cursorOverride !== void 0 ? cursorOverride : target.after,
+          cursor: record2 ? record2.messageCursor ?? 0 : null,
+          ...record2?.continuationTaskId ? { continuationTaskId: record2.continuationTaskId } : {}
+        };
+      })
+    }));
+    return exitCode;
+  };
+  if (invalidArgs || seenAfter || positionalCount > maxPositionalTargets || !seenGroup && positionalCount === 0 || seenGroup && parsedPositionals.some((p) => !p.hasColon)) {
+    return finishMulti("error", "INVALID_ARGUMENTS");
+  }
+  if (!seenGroup) {
+    targets = parsedPositionals.map((p) => ({ taskId: p.taskId, after: p.after }));
+  }
+  const seeds = new Map(parsedPositionals.map((p) => [p.taskId, p.after]));
+  const stateDirectory = stateDirectoryArg ?? stateDirectoryFrom(env);
+  if (!validateStateDirectory(stateDirectory).valid) {
+    return finishMulti("error", "INVALID_STATE_DIRECTORY");
+  }
+  const deadline = Date.now() + timeout * 1e3;
+  const interval = Math.max(1, options.pollIntervalMs ?? WAIT_POLL_INTERVAL_MS);
+  const taskReaders = /* @__PURE__ */ new Map();
+  const getTaskReader = (id2) => {
+    let reader = taskReaders.get(id2);
+    if (!reader) {
+      reader = createTaskReader(stateDirectory, id2);
+      taskReaders.set(id2, reader);
+    }
+    return reader;
+  };
+  const groupReader = groupId !== null ? createFileReader(path36.join(stateDirectory, `group-${groupId}.json`), maxGroupStateBytes, true, (raw) => {
+    const parsed = waitGroupSchema.parse(raw);
+    if (parsed.groupId.toLowerCase() !== groupId)
+      throw new Error("Group ID mismatch");
+    return parsed;
+  }) : void 0;
+  for (; ; ) {
+    const dirStatus = inspectStateDirectory(stateDirectory);
+    if (dirStatus === "invalid")
+      return finishMulti("error", "INVALID_STATE_DIRECTORY");
+    if (dirStatus === "missing") {
+      if (groupReader) {
+        groupSnapshot = void 0;
+        targets = [];
+        return finishMulti("unknown-group", "GROUP_NOT_FOUND");
+      }
+      return finishMulti("unknown-task", "TASK_NOT_FOUND", targets[0]);
+    }
+    let transient = false;
+    let invalidState = false;
+    let missingTarget;
+    if (groupReader) {
+      const groupRes = groupReader.read();
+      if (groupRes.status === "missing") {
+        groupSnapshot = void 0;
+        targets = [];
+        return finishMulti("unknown-group", "GROUP_NOT_FOUND");
+      }
+      if (groupRes.status === "invalid")
+        return finishMulti("error", "INVALID_STATE");
+      if (groupRes.status === "transient") {
+        if (Date.now() >= deadline)
+          return finishMulti("wait-deadline", "WAIT_DEADLINE");
+        await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
+        continue;
+      }
+      groupSnapshot = groupRes.value;
+      const nextTargets = [];
+      for (const job of groupSnapshot.definition.jobs) {
+        const node2 = Object.hasOwn(groupSnapshot.nodes, job.key) ? groupSnapshot.nodes[job.key] : void 0;
+        const rootTaskId = node2?.taskId?.toLowerCase();
+        if (!rootTaskId)
+          continue;
+        const rootReader = getTaskReader(rootTaskId);
+        const rootRes = rootReader.read();
+        if (rootRes.status !== "ok") {
+          const target = {
+            taskId: rootTaskId,
+            nodeKey: job.key,
+            after: seeds.get(rootTaskId) ?? 0,
+            snapshot: rootRes.status === "missing" ? void 0 : rootReader.value
+          };
+          if (rootRes.status === "missing")
+            missingTarget ??= target;
+          else if (rootRes.status === "invalid")
+            invalidState = true;
+          else
+            transient = true;
+          nextTargets.push(target);
+          continue;
+        }
+        let currentId = rootTaskId;
+        let currentSnapshot = rootRes.value;
+        let hops = 0;
+        while (currentSnapshot?.record.continuationTaskId) {
+          const contId = currentSnapshot.record.continuationTaskId.toLowerCase();
+          const contReader = getTaskReader(contId);
+          const contRes = contReader.read();
+          if (contRes.status === "missing")
+            break;
+          hops++;
+          if (hops > maxContinuationHops) {
+            invalidState = true;
+            break;
+          }
+          if (contRes.status === "invalid") {
+            invalidState = true;
+            currentId = contId;
+            currentSnapshot = contReader.value;
+            break;
+          }
+          if (contRes.status === "transient") {
+            transient = true;
+            currentId = contId;
+            currentSnapshot = contReader.value;
+            break;
+          }
+          currentId = contId;
+          currentSnapshot = contRes.value;
+        }
+        nextTargets.push({
+          taskId: currentId,
+          nodeKey: job.key,
+          after: seeds.get(currentId) ?? 0,
+          snapshot: currentSnapshot
+        });
+      }
+      targets = nextTargets;
+    } else {
+      for (const target of targets) {
+        const reader = getTaskReader(target.taskId);
+        const res = reader.read();
+        if (res.status === "missing") {
+          target.snapshot = void 0;
+          missingTarget ??= target;
+        } else if (res.status === "invalid") {
+          target.snapshot = reader.value;
+          invalidState = true;
+        } else if (res.status === "transient") {
+          target.snapshot = reader.value;
+          transient = true;
+        } else {
+          target.snapshot = res.value;
+        }
+      }
+    }
+    if (invalidState)
+      return finishMulti("error", "INVALID_STATE");
+    if (missingTarget)
+      return finishMulti("unknown-task", "TASK_NOT_FOUND", missingTarget);
+    if (transient) {
+      if (Date.now() >= deadline)
+        return finishMulti("wait-deadline", "WAIT_DEADLINE");
+      await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
+      continue;
+    }
+    for (const target of targets) {
+      const promptMessage = findPromptMessage(target.snapshot.record, target.after);
+      if (promptMessage) {
+        return finishMulti(promptMessage.kind, null, target, promptMessage.sequence);
+      }
+    }
+    for (const target of targets) {
+      const { status: status2, error: error62 } = target.snapshot.record;
+      if (status2 === "failed" || status2 === "cancelled" || status2 === "timeout") {
+        return finishMulti(status2, failureReason(status2, error62), target);
+      }
+    }
+    if (groupSnapshot && (groupSnapshot.state === "failed" || groupSnapshot.state === "cancelled")) {
+      const code = groupSnapshot.error?.code;
+      const reason = code && errorCodePattern.test(code) ? code : groupSnapshot.state === "failed" ? "GROUP_FAILED" : "GROUP_CANCELLED";
+      return finishMulti("group-ended", reason);
+    }
+    if (groupSnapshot) {
+      if (groupSnapshot.state === "completed" && targets.every((t) => t.snapshot?.record.status === "completed")) {
+        return finishMulti("completed", null);
+      }
+      if (groupSnapshot.state === "paused") {
+        return finishMulti("group-paused", "GROUP_PAUSED");
+      }
+      if (groupSnapshot.state === "running" && groupSnapshot.ownerPid !== void 0 && !processAlive3(groupSnapshot.ownerPid)) {
+        return finishMulti("group-paused", "OWNER_STOPPED");
+      }
+    } else if (targets.length > 0 && targets.every((t) => t.snapshot?.record.status === "completed")) {
+      return finishMulti("completed", null);
+    }
+    for (const target of targets) {
+      if (!isTerminalStatus(target.snapshot.record.status) && taskOwnerExitProven(target.snapshot)) {
+        return finishMulti("owner-stopped", "OWNER_STOPPED", target);
+      }
+    }
+    if (Date.now() >= deadline)
+      return finishMulti("wait-deadline", "WAIT_DEADLINE");
+    await setTimeout2(Math.min(interval, Math.max(1, deadline - Date.now())));
+  }
+}
+
+// dist/src/server-icons.js
+var SERVER_ICONS = [
+  {
+    src: "data:image/png;base64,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",
+    mimeType: "image/png",
+    sizes: ["48x48"],
+    theme: "light"
+  },
+  {
+    src: "data:image/png;base64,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",
+    mimeType: "image/png",
+    sizes: ["96x96"],
+    theme: "light"
+  },
+  {
+    src: "data:image/png;base64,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",
+    mimeType: "image/png",
+    sizes: ["48x48"],
+    theme: "dark"
+  },
+  {
+    src: "data:image/png;base64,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",
+    mimeType: "image/png",
+    sizes: ["96x96"],
+    theme: "dark"
+  }
+];
+
+// dist/src/mcp-server.js
+function response(value) {
+  const structuredContent = value && typeof value === "object" && !Array.isArray(value) ? value : { value };
+  return { structuredContent, content: [{ type: "text", text: JSON.stringify(value) }] };
+}
+var TASK_LIST_MAX_LINE_BYTES = 256 * 1024;
+var TASK_LIST_REQUEST_ID_BYTES = 1024;
+function failure2(error62) {
+  const code = error62 instanceof BridgeError ? error62.code : "AGY_PROCESS_FAILED";
+  const message = redactDiagnostic(error62 instanceof Error ? error62.message : String(error62));
+  return { isError: true, ...response({ error: { code, message } }) };
+}
+function safe(operation) {
+  return async () => {
+    try {
+      return response(await operation());
+    } catch (error62) {
+      return failure2(error62);
+    }
+  };
+}
+function sandboxPolicyConfirmation(previous, proposed) {
+  const describe3 = (snapshot) => JSON.stringify({
+    version: snapshot.version,
+    sha256: snapshot.sha256,
+    readRoots: snapshot.policy.readRoots,
+    writeRoots: snapshot.policy.writeRoots,
+    network: snapshot.policy.network,
+    childProcesses: snapshot.policy.childProcesses,
+    maxOutputChars: snapshot.policy.maxOutputChars
+  });
+  return "Update the global sandbox ceiling for Windows LPAC tests?\nPrevious policy (version and digest): " + describe3(previous) + "\nNormalized proposal (version and digest): " + describe3(proposed) + "\nHuman confirmation authorizes only this global ceiling; the agent calling the MCP selects narrower grants per test and the delegated Gemini cannot authorize or change them.\nEnabled network grants internet access and inbound and outbound LAN connections to the LPAC process. localhost remains subject to the operating system restrictions. Child processes and the output limit above will be applied as a ceiling. Confirm only the reviewed canonical paths, capabilities and output limit.";
+}
+function redactMessage(message) {
+  if ("error" in message) {
+    const redacted = redactDiagnostic(message.error.message);
+    return redacted === message.error.message ? message : { ...message, error: { ...message.error, message: redacted } };
+  }
+  if (!("result" in message) || message.result.isError !== true || message.result.structuredContent || !Array.isArray(message.result.content))
+    return message;
+  let changed = false;
+  const content = message.result.content.map((item) => {
+    if (!item || typeof item !== "object" || item.type !== "text" || typeof item.text !== "string")
+      return item;
+    const text = redactDiagnostic(item.text);
+    if (text === item.text)
+      return item;
+    changed = true;
+    return { ...item, text };
+  });
+  return changed ? { ...message, result: { ...message.result, content } } : message;
+}
+function redactingTransport(transport) {
+  const send = transport.send.bind(transport);
+  transport.send = (message, options) => send(redactMessage(message), options);
+  return transport;
+}
+function createMcpServer(adapter, tasks, options = {}) {
+  const approvalInstructions = tasks.approvalMode === "auto" ? "On Windows, global sandbox ceilings default to automatic authorization for validated proposals in automatic mode (BRIDGE_APPROVAL_MODE=auto), or require human form confirmation when configured with BRIDGE_APPROVAL_MODE=ask; the MCP caller chooses only a narrower test selection, and delegated Gemini cannot authorize or change it. Report task.tokenUsage or black_gravity_usage to the user, identifying unavailable or partial counters; resumed CLI usage is cumulative and must not be summed repeatedly. Integration requires current verification and the reviewed SHA-256; under default automatic approval mode (BRIDGE_APPROVAL_MODE=auto), verified integration is authorized automatically without human forms. When configured with BRIDGE_APPROVAL_MODE=ask, human confirmation forms are always required even for previously preauthorized or remembered project roots. The original project changes only through verified integration." : "On Windows, human confirmation forms are always required to update global sandbox ceilings under BRIDGE_APPROVAL_MODE=ask; the MCP caller chooses only a narrower test selection, and delegated Gemini cannot authorize or change it. Report task.tokenUsage or black_gravity_usage to the user, identifying unavailable or partial counters; resumed CLI usage is cumulative and must not be summed repeatedly. Integration requires current verification and the reviewed SHA-256; human confirmation forms are always required under BRIDGE_APPROVAL_MODE=ask, even if projects were previously preauthorized in server configuration or remembered. The original project changes only through confirmed integration.";
+  const instructions = "For normal delegation prefer deliveryMode messages: wait returns compact public questions, blockers and final result references instead of tool history; use chunk readers for details. Omission preserves legacy events. Carry cursorMode with the previous delivery mode when waiting so a delivery mode change resets the cursor safely. Messages are agy-reported data, not verification or permission approval. Define acceptanceCriteria for every requirement before a write task. Tasks run with agy --sandbox in a temporary copy filtered by Git ignores; includePaths narrows it. Planner and reviewer roles use read-only mode. CLI SUCCESS and completed mean execution ended; prove requirements against actual artifacts and grounded review with black_gravity_verify before claiming completion. Read previews with includePatch false and results with includeResult false, then use the chunk readers for all required content. Run actual tests with black_gravity_test and inspect receipts, exit codes and stale evidence. " + approvalInstructions;
+  const server = new McpServer({ name: "black-gravity", version: "0.9.0", icons: SERVER_ICONS }, { instructions });
+  const statelessTools = /* @__PURE__ */ new Set(["black_gravity_health", "black_gravity_capabilities", "black_gravity_list_models", "black_gravity_resolve_model", "black_gravity_roles"]);
+  const originalRegisterTool = server.registerTool.bind(server);
+  server.registerTool = ((name, ...args) => {
+    const row = toolAnnotationRow(name);
+    args[0] = { ...args[0], title: row.title, annotations: toolAnnotations(name) };
+    if (!statelessTools.has(name)) {
+      const handlerIndex = args.length - 1;
+      const handler = args[handlerIndex];
+      if (typeof handler === "function") {
+        const originalHandler = handler;
+        args[handlerIndex] = async (...handlerArgs) => {
+          if (!tasks.isStateDirectoryUsable()) {
+            return failure2(new BridgeError("INVALID_STATE_DIRECTORY", "BRIDGE_STATE_DIRECTORY is invalid. See configurationIssues in black_gravity_health."));
+          }
+          return originalHandler(...handlerArgs);
+        };
+      }
+    }
+    return originalRegisterTool(name, ...args);
+  });
+  const configuredRoleSchema = external_exports.enum(tasks.roles().map((role) => role.name));
+  const waitCommand = (args = []) => options.waitCommand ? {
+    waitCommand: {
+      ...waitCommandInfo([...options.waitCommand, ...args]),
+      ...recommendWaitMode(server.server.getClientVersion())
+    }
+  } : {};
+  const providerEnum = external_exports.enum(tasks.executorProviders);
+  if (toolEnabled(tasks.toolProfile, "black_gravity_health"))
+    server.registerTool("black_gravity_health", {
+      outputSchema: outputSchemas.black_gravity_health,
+      description: "Inspect installed agy version, authentication, supported capabilities, and registered executor availability.",
+      inputSchema: {}
+    }, safe(async () => {
+      const hasElicitation = Boolean(server.server.getClientCapabilities()?.elicitation?.form);
+      const integrateEnabled = toolEnabled(tasks.toolProfile, "black_gravity_integrate");
+      const autoMode = tasks.approvalMode === "auto";
+      const available = integrateEnabled && (autoMode || hasElicitation);
+      const method = autoMode ? "automatic" : "mcp-form-elicitation";
+      const agyHealth = await adapter.health();
+      const executors = await tasks.executorStatus({
+        installed: agyHealth.installed,
+        version: agyHealth.version,
+        error: agyHealth.error
+      });
+      return {
+        ...agyHealth,
+        toolProfile: tasks.toolProfile,
+        approvalMode: tasks.approvalMode,
+        configurationIssues: tasks.configurationIssues,
+        maintenanceIssues: tasks.maintenanceIssues,
+        ...tasks.isStateDirectoryUsable() ? { quarantinedTasks: tasks.currentQuarantinedTasks() } : {},
+        windowsRuntime: await tasks.windowsRuntimeStatus(),
+        testExecutor: tasks.testExecutorStatus(),
+        antiAiCraft: await tasks.antiAiCraftStatus(),
+        executors,
+        ...tasks.isStateDirectoryUsable() ? waitCommand() : {},
+        bridgeLimitations: {
+          interactiveReplies: { available: false, reason: "The verified agy headless protocol rejects control_request/control_response. This bridge cannot answer pending permission requests; use supported sandbox permissions and inspect failures." },
+          preflightTokenCount: { available: false, exactTokens: null, reason: "No verified agy command counts tokens before sending. Observe result usage after execution; do not infer exact tokens from character counts." }
+        },
+        integrationApproval: {
+          available,
+          mode: tasks.approvalMode,
+          method,
+          preauthorizedProjectCount: tasks.preauthorizedProjectCount
+        }
+      };
+    }));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_list_models"))
+    server.registerTool("black_gravity_list_models", {
+      outputSchema: outputSchemas.black_gravity_list_models,
+      description: "List model IDs returned by the selected provider (defaults to the primary executor).",
+      inputSchema: { provider: providerEnum.optional() }
+    }, async ({ provider: provider2 }) => safe(async () => ({ models: await tasks.listModels(provider2) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_capabilities"))
+    server.registerTool("black_gravity_capabilities", {
+      outputSchema: outputSchemas.black_gravity_capabilities,
+      description: "Report which capabilities each installed CLI and registered executor exposes, using only version, help, and adapter metadata. Starts no task and no login. Unknown is not support.",
+      inputSchema: {}
+    }, safe(async () => {
+      const agyRecord = await adapter.capabilityRecord({ id: "agy", version: AGY_ADAPTER_VERSION });
+      const executors = await tasks.executorCapabilities(agyRecord);
+      return { clis: [agyRecord], executors };
+    }));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_resolve_model"))
+    server.registerTool("black_gravity_resolve_model", {
+      outputSchema: outputSchemas.black_gravity_resolve_model,
+      description: "Resolve the Flash or Argon alias to an exact model ID returned by agy models for the requested effort, never substituting another model or effort. Starts no task. Reports whether the CLI exposes the effective model.",
+      inputSchema: { alias: external_exports.enum(MODEL_ALIASES), effort: effortSchema.optional() }
+    }, async ({ alias, effort }) => safe(async () => {
+      const capabilities = await adapter.capabilityRecord({ id: "agy", version: AGY_ADAPTER_VERSION });
+      let models = null;
+      let listError;
+      if (capabilities.installed) {
+        try {
+          models = await adapter.listModels();
+        } catch (error62) {
+          if (error62 instanceof BridgeError) {
+            models = null;
+            listError = { code: error62.code };
+          } else {
+            throw error62;
+          }
+        }
+      }
+      return {
+        resolution: resolveModelAlias({
+          alias,
+          effort: effort ?? "high",
+          cli: { installed: capabilities.installed, version: capabilities.version },
+          models,
+          ...listError ? { listError } : {}
+        })
+      };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_get_model"))
+    server.registerTool("black_gravity_get_model", {
+      outputSchema: outputSchemas.black_gravity_get_model,
+      description: "Return the default model selected for subsequent bridge tasks of the selected provider (defaults to primary). Null means the provider chooses its own default.",
+      inputSchema: { provider: providerEnum.optional() }
+    }, async ({ provider: provider2 }) => safe(() => ({ model: tasks.getModel(provider2) ?? null, ...provider2 !== void 0 ? { provider: provider2 } : {} }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_get_sandbox_policy"))
+    server.registerTool("black_gravity_get_sandbox_policy", {
+      outputSchema: outputSchemas.black_gravity_get_sandbox_policy,
+      description: "Read the normalized global ceiling for bridge-owned Windows LPAC test selections.",
+      inputSchema: {}
+    }, safe(() => tasks.getSandboxPolicy()));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_usage"))
+    server.registerTool("black_gravity_usage", {
+      outputSchema: outputSchemas.black_gravity_usage,
+      description: "Consolidate final CLI usage by retained task, session and requested model. Resumed task counters are session deltas, not repeated cumulative totals. Missing counters stay null. This does not report account quota or billing; disclose partial or unavailable usage to the user.",
+      inputSchema: { taskId: external_exports.string().uuid().optional(), sessionId: external_exports.string().min(1).max(128).optional(), model: external_exports.string().min(1).max(128).optional() }
+    }, async (filters) => safe(() => tasks.usage(filters))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_list_project_files"))
+    server.registerTool("black_gravity_list_project_files", {
+      outputSchema: outputSchemas.black_gravity_list_project_files,
+      description: "List tracked and untracked files excluding Git ignore, local exclude matches, and the active secret policy.",
+      inputSchema: { workingDirectory: external_exports.string().min(1) }
+    }, async ({ workingDirectory }) => safe(async () => ({ files: await tasks.listProjectFiles(workingDirectory) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_set_model"))
+    server.registerTool("black_gravity_set_model", {
+      outputSchema: outputSchemas.black_gravity_set_model,
+      description: "Persist an exact model ID from the selected provider's model list as the bridge default (defaults to primary). Null resets to the provider default (for primary, overrides BRIDGE_DEFAULT_MODEL). Does not alter CLI global settings.",
+      inputSchema: { model: external_exports.string().min(1).max(128).nullable(), provider: providerEnum.optional() }
+    }, async ({ model, provider: provider2 }) => safe(async () => ({ model: await tasks.setModel(model, provider2), ...provider2 !== void 0 ? { provider: provider2 } : {} }))());
+  if (tasks.toolProfile === "full" || tasks.toolProfile === "implementation")
+    server.registerTool("black_gravity_set_sandbox_policy", {
+      outputSchema: outputSchemas.black_gravity_set_sandbox_policy,
+      description: "Propose a normalized global ceiling for bridge-owned Windows LPAC tests. In automatic mode (default), validated proposals are applied automatically. With BRIDGE_APPROVAL_MODE=ask, a human must confirm the exact prior and proposed digests through an MCP form.",
+      inputSchema: { policy: sandboxPolicySchema, expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
+    }, async ({ policy, expectedSha256 }) => safe(() => tasks.setSandboxPolicy(policy, expectedSha256, tasks.approvalMode === "auto" ? void 0 : async (previous, proposed) => {
+      if (!server.server.getClientCapabilities()?.elicitation?.form) {
+        throw new BridgeError("APPROVAL_UNAVAILABLE", "The MCP client must support form elicitation to update the sandbox policy");
+      }
+      const answer = await server.server.elicitInput({
+        mode: "form",
+        message: sandboxPolicyConfirmation(previous, proposed),
+        requestedSchema: { type: "object", properties: { confirm: { type: "boolean", title: "I confirm this sandbox policy", default: false } }, required: ["confirm"] }
+      }, { timeout: 3e5 }).catch(() => {
+        throw new BridgeError("APPROVAL_FAILED", "Sandbox policy confirmation failed or timed out; no changes were applied");
+      });
+      return answer.action === "accept" && answer.content?.confirm === true;
+    }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_roles"))
+    server.registerTool("black_gravity_roles", {
+      outputSchema: outputSchemas.black_gravity_roles,
+      description: "List built-in and custom role names, base contracts and descriptions. Custom roles are configured in BRIDGE_CUSTOM_ROLES; instructions are snapshotted per task and inherited by resume. Planning/review bases remain read-only with existing structured reports.",
+      inputSchema: {}
+    }, safe(() => ({ roles: tasks.roles() })));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_get_agent_policy"))
+    server.registerTool("black_gravity_get_agent_policy", {
+      outputSchema: outputSchemas.black_gravity_get_agent_policy,
+      description: "Read human-configured native tool ceilings and trusted MCP IDs/tools. Select allowedTools and mcpServers per task; credentials and transports are private. MCP also requires a native agy allow-rule for the exact server/tool. The bridge does not grant it or modify global settings.",
+      inputSchema: {}
+    }, safe(() => tasks.agentPolicyCatalog()));
+  const memoryInput = { workingDirectory: external_exports.string().min(1), specialist: external_exports.string().regex(/^[a-z][a-z0-9-]{0,63}$/) };
+  const memoryHash = external_exports.string().regex(/^[a-f0-9]{64}$/);
+  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_list"))
+    server.registerTool("black_gravity_memory_list", {
+      outputSchema: outputSchemas.black_gravity_memory_list,
+      description: "List private specialist memory metadata and limits for this exact Git root. No stored text is returned or imported automatically.",
+      inputSchema: { workingDirectory: memoryInput.workingDirectory }
+    }, async ({ workingDirectory }) => safe(() => tasks.listMemory(workingDirectory))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_read"))
+    server.registerTool("black_gravity_memory_read", {
+      outputSchema: outputSchemas.black_gravity_memory_read,
+      description: "Read the selected memory version as revisable data. Use its sha256 from memory_list for every chunk; contentSha256 identifies text only.",
+      inputSchema: { ...memoryInput, expectedSha256: memoryHash, offset: external_exports.number().int().nonnegative().optional(), limit: external_exports.number().int().min(2).max(5e4).optional() }
+    }, async ({ workingDirectory, specialist, expectedSha256, offset, limit }) => safe(() => tasks.readMemory(workingDirectory, specialist, expectedSha256, offset, limit))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_write"))
+    server.registerTool("black_gravity_memory_write", {
+      outputSchema: outputSchemas.black_gravity_memory_write,
+      description: "Store caller-reviewed memory outside the project. Null expectedSha256 creates only; replacing existing content requires its current hash. Does not send text to agy.",
+      inputSchema: { ...memoryInput, text: external_exports.string().min(1).max(1024 * 1024), expectedSha256: memoryHash.nullable() }
+    }, async ({ workingDirectory, specialist, text, expectedSha256 }) => safe(() => tasks.writeMemory(workingDirectory, specialist, text, expectedSha256))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_memory_remove"))
+    server.registerTool("black_gravity_memory_remove", {
+      outputSchema: outputSchemas.black_gravity_memory_remove,
+      description: "Remove exactly the reviewed memory version. Existing task snapshots remain immutable until their retained task state is removed.",
+      inputSchema: { ...memoryInput, expectedSha256: memoryHash }
+    }, async ({ workingDirectory, specialist, expectedSha256 }) => safe(() => tasks.removeMemory(workingDirectory, specialist, expectedSha256))());
+  const groupIdInput = { groupId: external_exports.string().uuid() };
+  if (toolEnabled(tasks.toolProfile, "black_gravity_workflow_result"))
+    server.registerTool("black_gravity_workflow_result", {
+      outputSchema: outputSchemas.black_gravity_workflow_result,
+      description: "Revalidate retained workflow checkpoints and return only the final public summary and hashed result reference. Intermediate outputs remain private. Completion does not authorize integration.",
+      inputSchema: groupIdInput
+    }, async ({ groupId }) => safe(() => tasks.groups.workflowResult(groupId))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_peer_receipts"))
+    server.registerTool("black_gravity_peer_receipts", {
+      outputSchema: outputSchemas.black_gravity_peer_receipts,
+      description: "Read a bounded snapshot page of public agy peer-message delivery metadata and hashes. Bodies stay in private state. queued waits for a turn; sent means a continuation was accepted, not that the model read or approved anything. Re-read a page to inspect changed receipt states.",
+      inputSchema: { ...groupIdInput, after: external_exports.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), limit: external_exports.number().int().min(1).max(20).optional() }
+    }, async ({ groupId, after, limit }) => safe(() => tasks.groups.peerReceipts(groupId, after, limit))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_group_create"))
+    server.registerTool("black_gravity_group_create", {
+      outputSchema: outputSchemas.black_gravity_group_create,
+      description: "Persist a bounded group with configured specialist owners and dependencies. Use a stable client-generated UUID; repeating the same definition returns the existing group, a different definition is rejected. No model starts until group_start.",
+      inputSchema: { ...groupIdInput, definition: groupDefinitionSchema }
+    }, async ({ groupId, definition }) => safe(async () => ({ group: await tasks.groups.create(groupId, definition) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_group_start"))
+    server.registerTool("black_gravity_group_start", {
+      outputSchema: outputSchemas.black_gravity_group_start,
+      description: "Start pending nodes whose prerequisites completed. Bind to the saved definition hash. Explicit resume recovers accepted task IDs and never repeats terminal nodes. Interrupted provider tasks remain failed; no automatic provider replay.",
+      inputSchema: { ...groupIdInput, expectedDefinitionSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
+    }, async ({ groupId, expectedDefinitionSha256 }) => safe(() => {
+      const group = tasks.groups.start(groupId, expectedDefinitionSha256);
+      return { group, ...waitCommand(["--group", group.groupId]) };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_group_status"))
+    server.registerTool("black_gravity_group_status", {
+      outputSchema: outputSchemas.black_gravity_group_status,
+      description: "Return node owners, dependencies, statuses and task references without task prompts, file histories or intermediate results. Group completion is execution state, not patch verification.",
+      inputSchema: groupIdInput
+    }, async ({ groupId }) => safe(() => ({ group: tasks.groups.status(groupId) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_groups"))
+    server.registerTool("black_gravity_groups", {
+      outputSchema: outputSchemas.black_gravity_groups,
+      description: "List retained group metadata. Group definitions and task prompts stay in private server state.",
+      inputSchema: {}
+    }, safe(() => ({ groups: tasks.groups.list() })));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_group_wait"))
+    server.registerTool("black_gravity_group_wait", {
+      outputSchema: outputSchemas.black_gravity_group_wait,
+      description: "Wait up to60 seconds for public messages or group completion. At most4 messages total, one per task; return per-task cursors and truncation indicators. Waiting cancellation leaves tasks running. No raw tool history.",
+      inputSchema: { ...groupIdInput, cursors: waitCursorsSchema.optional(), timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
+    }, async ({ groupId, cursors, timeoutSeconds }, extra) => safe(() => tasks.groups.wait(groupId, cursors, timeoutSeconds, extra.signal))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_group_cancel"))
+    server.registerTool("black_gravity_group_cancel", {
+      outputSchema: outputSchemas.black_gravity_group_cancel,
+      description: "Stop future nodes and cancel tasks in the coordinating server. Partial copies remain for inspection. Other live servers retain ownership of their tasks.",
+      inputSchema: groupIdInput
+    }, async ({ groupId }) => safe(async () => ({ group: await tasks.groups.cancel(groupId) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_wait_many"))
+    server.registerTool("black_gravity_wait_many", {
+      outputSchema: outputSchemas.black_gravity_wait_many,
+      description: "Wait jointly for1..32 retained task IDs with independent message cursors. Returns at most4 public messages total, no tool history. Missing tasks are explicit per-target errors. ready means all targets ended, not that they succeeded.",
+      inputSchema: { targets: waitTargetsSchema, timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
+    }, async ({ targets, timeoutSeconds }, extra) => safe(async () => {
+      const result = await tasks.waitMany(targets, timeoutSeconds, extra.signal);
+      const waitArgs = result.tasks.filter((task2) => !task2.error).map((task2) => `${task2.taskId}:${task2.nextCursor}`);
+      return { ...result, ...waitArgs.length > 0 ? waitCommand(waitArgs) : {} };
+    })());
+  const runSchema = {
+    prompt: external_exports.string().min(1),
+    model: external_exports.string().min(1).max(128).nullable().optional(),
+    workingDirectory: external_exports.string().min(1),
+    sessionId: external_exports.string().min(1).max(128).optional(),
+    timeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
+    isolateWorktree: external_exports.boolean().optional(),
+    includePaths: external_exports.array(external_exports.string().min(1)).min(1).optional(),
+    memory: memorySelectionSchema.optional(),
+    skills: providedSkillsSchema.optional(),
+    deliveryMode: deliveryModeSchema.optional(),
+    mode: external_exports.enum(["write", "read-only"]).optional(),
+    acceptanceCriteria: criteriaSchema.optional(),
+    role: configuredRoleSchema.optional(),
+    effort: effortSchema.optional(),
+    allowedTools: nativeToolsSchema.optional(),
+    mcpServers: mcpSelectionSchema.optional(),
+    outputSchema: structuredResultInputSchema.optional(),
+    artifactPaths: artifactPathsSchema.optional()
+  };
+  const startTask = async (args) => {
+    const task2 = await tasks.run(args);
+    return { task: task2, ...waitCommand([task2.taskId]) };
+  };
+  if (toolEnabled(tasks.toolProfile, "black_gravity_run"))
+    server.registerTool("black_gravity_run", {
+      outputSchema: outputSchemas.black_gravity_run,
+      description: "Copy non-ignored project files to a temporary directory and run agy --sandbox there. includePaths narrows copied files or folders. Returns a taskId; source is unchanged.",
+      inputSchema: runSchema
+    }, async (args) => safe(async () => {
+      const { task: task2, ...wait } = await startTask({ ...args, provider: tasks.executorIdentity.provider });
+      return { task: clientTask(task2), ...wait };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_dispatch"))
+    server.registerTool("black_gravity_dispatch", {
+      outputSchema: outputSchemas.black_gravity_dispatch,
+      description: "Start a task through the provider-neutral entry: select an executor from the registered providers (each provider's availability is reported in black_gravity_health) and pass the same task fields as black_gravity_run. The input is strict and rejected before dispatch when invalid; the response is compact and large content stays behind the result and patch readers.",
+      inputSchema: external_exports.object({ provider: providerEnum, ...runSchema }).strict()
+    }, async ({ provider: provider2, ...args }) => safe(async () => {
+      const { task: task2, ...wait } = await startTask({ ...args, provider: provider2 });
+      const execution = task2.execution;
+      return {
+        task: compactTask(task2),
+        executor: execution ? { provider: execution.provider, adapterId: execution.adapterId, adapterVersion: execution.adapterVersion } : { provider: tasks.executorIdentity.provider, adapterId: tasks.executorIdentity.id, adapterVersion: tasks.executorIdentity.version },
+        ...wait
+      };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_resume"))
+    server.registerTool("black_gravity_resume", {
+      outputSchema: outputSchemas.black_gravity_resume,
+      description: "Continue a completed session in its existing isolated copy. Pass exactly one: taskId (preferred) or a sessionId obtained from black_gravity_status. A task that is unknown, running, failed (except TEST_FAILED), integrated or from another project is refused before anything starts.",
+      inputSchema: { ...runSchema, taskId: external_exports.string().uuid().optional(), sessionId: external_exports.string().min(1).max(128).optional() }
+    }, async ({ taskId, ...args }) => safe(async () => {
+      const task2 = await tasks.resume(args, taskId);
+      return { task: clientTask(task2), ...waitCommand([task2.taskId]) };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_context"))
+    server.registerTool("black_gravity_context", {
+      outputSchema: outputSchemas.black_gravity_context,
+      description: "Inspect the current tree hash, structured report, criteria and inherited decisions of a completed task before transferring it to another role. Reports and decisions remain claims; a hash proves content identity only.",
+      inputSchema: { taskId: external_exports.string().uuid() }
+    }, async ({ taskId }) => safe(() => tasks.context(taskId))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_handoff"))
+    server.registerTool("black_gravity_handoff", {
+      outputSchema: outputSchemas.black_gravity_handoff,
+      description: "Start a new conversation in an independent copy of a completed task, carrying its structured report, decisions, criteria and test provenance, optionally on another registered provider. Bind to the treeSha256 from context. Reviewers inspect modified files without altering the implementation copy. Verification and human integration approval remain required.",
+      inputSchema: {
+        sourceTaskId: external_exports.string().uuid(),
+        expectedContextSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+        provider: providerEnum.optional(),
+        memory: memorySelectionSchema.optional(),
+        allowedTools: nativeToolsSchema.optional(),
+        mcpServers: mcpSelectionSchema.optional(),
+        prompt: external_exports.string().min(1),
+        role: configuredRoleSchema,
+        effort: effortSchema.optional(),
+        model: external_exports.string().min(1).max(128).nullable().optional(),
+        decisions: decisionsSchema.optional(),
+        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional()
+      }
+    }, async ({ sourceTaskId, ...args }) => safe(async () => {
+      const source = tasks.status(sourceTaskId);
+      const task2 = await tasks.run({ ...args, contextTaskId: sourceTaskId, workingDirectory: source.workingDirectory });
+      return { task: clientTask(task2), ...waitCommand([task2.taskId]) };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_compare"))
+    server.registerTool("black_gravity_compare", {
+      outputSchema: outputSchemas.black_gravity_compare,
+      description: "Start read-only reviewer tasks with 2 to 4 distinct agy model IDs against independent copies of the same hashed context. Each model consumes quota. Returns task IDs and comparison ID; inspect start errors and wait for each task before synthesizing.",
+      inputSchema: {
+        sourceTaskId: external_exports.string().uuid(),
+        expectedContextSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+        models: comparisonModelsSchema,
+        prompt: external_exports.string().min(1),
+        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional()
+      }
+    }, async ({ sourceTaskId, expectedContextSha256, models, prompt, timeoutSeconds }) => safe(async () => {
+      const result = await tasks.compare(sourceTaskId, expectedContextSha256, models, prompt, timeoutSeconds);
+      return { ...result, ...result.taskIds.length > 0 ? waitCommand(result.taskIds) : {} };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_comparison"))
+    server.registerTool("black_gravity_comparison", {
+      outputSchema: outputSchemas.black_gravity_comparison,
+      description: "Read retained comparison opinions, per-model failures, token usage and findings grouped by exact file/line/quote. Distinguish identical findings, different interpretations and findings not reported by every model. Missing or failed opinions are not agreement. Check contextStale, complete and unverified fields; Codex must inspect and synthesize the evidence. No integration is performed.",
+      inputSchema: { comparisonId: external_exports.string().uuid() }
+    }, async ({ comparisonId }) => safe(() => tasks.comparison(comparisonId))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_preview"))
+    server.registerTool("black_gravity_preview", {
+      outputSchema: outputSchemas.black_gravity_preview,
+      description: "Return A/M/D files, per-file line statistics, totals, binary markers, patch, SHA-256 and client-reported test evidence with stale markers. Requires a finished task.",
+      inputSchema: { taskId: external_exports.string().uuid(), includePatch: external_exports.boolean().optional() }
+    }, async ({ taskId, includePatch }) => safe(() => tasks.preview(taskId, includePatch))());
+  const chunkInput = { offset: external_exports.number().int().min(0).optional(), limit: external_exports.number().int().min(2).max(5e4).optional() };
+  if (toolEnabled(tasks.toolProfile, "black_gravity_read_patch"))
+    server.registerTool("black_gravity_read_patch", {
+      outputSchema: outputSchemas.black_gravity_read_patch,
+      description: "Read at most 50000 UTF-16 units of the current patch, optionally selecting a changed path. Bind every read to the full preview hash. Follow nextOffset until hasMore is false. Use preview with includePatch false for metadata.",
+      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/), path: external_exports.string().min(1).max(1e3).optional(), ...chunkInput }
+    }, async ({ taskId, expectedSha256, path: path37, offset, limit }) => safe(() => tasks.readPatch(taskId, expectedSha256, path37, offset, limit))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_read_result"))
+    server.registerTool("black_gravity_read_result", {
+      outputSchema: outputSchemas.black_gravity_read_result,
+      description: "Read the final CLI result serialized as JSON in bounded chunks. Returns ready false while active. Keep contentSha256 for subsequent requests and reconstruct the JSON by concatenating text.",
+      inputSchema: { taskId: external_exports.string().uuid(), expectedContentSha256: external_exports.string().regex(/^[a-f0-9]{64}$/).optional(), ...chunkInput }
+    }, async ({ taskId, offset, limit, expectedContentSha256 }) => safe(() => tasks.readResult(taskId, offset, limit, expectedContentSha256))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_verify"))
+    server.registerTool("black_gravity_verify", {
+      outputSchema: outputSchemas.black_gravity_verify,
+      description: "Check actual artifacts and ground Codex review quotes in file lines. Requires criteria defined before the task. A CLI SUCCESS or unsupported claim is not verification; client review remains client-reported.",
+      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/), reviews: reviewSchema.optional() }
+    }, async ({ taskId, expectedSha256, reviews }) => safe(() => tasks.verify(taskId, expectedSha256, reviews))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_test"))
+    server.registerTool("black_gravity_test", {
+      outputSchema: outputSchemas.black_gravity_test,
+      description: "Start an asynchronous exact-command test. Windows defaults to the bridge-owned LPAC executor and supports explicit ProcessContainer selection on x64 Windows with PSEC. The explicit legacy agy backend keeps its native sandbox flow. Within a human-authorized global ceiling, the MCP caller chooses the narrower test selection; delegated Gemini cannot authorize or change it. Captures actual output, exit status and file fingerprints. Optionally permits up to three repair retries. Use the returned taskId for events, result, review and integration.",
+      inputSchema: {
+        taskId: external_exports.string().uuid(),
+        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+        command: testCommandSchema,
+        retries: external_exports.number().int().min(0).max(3).optional(),
+        timeoutSeconds: external_exports.number().int().min(1).max(86400).optional(),
+        sandbox: sandboxSelectionInputSchema.optional()
+      }
+    }, async ({ taskId, expectedSha256, command: command2, retries, timeoutSeconds, sandbox }) => safe(async () => ({ task: clientTask(await tasks.startTests(taskId, expectedSha256, command2, retries, timeoutSeconds, sandbox)) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_record_test"))
+    server.registerTool("black_gravity_record_test", {
+      outputSchema: outputSchemas.black_gravity_record_test,
+      description: "Record a test already executed by the client in the isolated copy. Bind command, exit code and output to the reviewed patch. These are client-reported results; the bridge does not execute or independently verify the command. Do not include secrets in output.",
+      inputSchema: {
+        taskId: external_exports.string().uuid(),
+        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+        command: external_exports.string().min(1).max(1e3),
+        exitCode: external_exports.number().int().min(0).max(255),
+        output: external_exports.string().max(4e3).optional()
+      }
+    }, async ({ taskId, expectedSha256, command: command2, exitCode, output: output2 }) => safe(() => tasks.recordTest(taskId, expectedSha256, command2, exitCode, output2))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_integrate"))
+    server.registerTool("black_gravity_integrate", {
+      outputSchema: outputSchemas.black_gravity_integrate,
+      description: "Apply a currently verified patch bound to its preview SHA-256. In automatic mode (default), verified integration is authorized automatically. With BRIDGE_APPROVAL_MODE=ask, an MCP confirmation form is always required even for previously authorized or remembered roots. Caller text or tool arguments cannot grant authorization.",
+      inputSchema: { taskId: external_exports.string().uuid(), expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/) }
+    }, async ({ taskId, expectedSha256 }) => safe(() => tasks.integrate(taskId, expectedSha256, tasks.approvalMode === "auto" ? void 0 : async (preview) => {
+      if (!server.server.getClientCapabilities()?.elicitation?.form) {
+        throw new BridgeError("APPROVAL_UNAVAILABLE", "The MCP client must support form elicitation to confirm integration");
+      }
+      const files = preview.fileSummaries.map((file3) => `${file3.status} ${JSON.stringify(file3.path)} (${file3.binary ? "binary" : "+" + file3.insertions + " -" + file3.deletions})`).join("\n");
+      const answer = await server.server.elicitInput({
+        mode: "form",
+        message: `Apply ${preview.summary.filesChanged} file(s) to the original project?
+Source: ${JSON.stringify(preview.sourceDirectory)}
+Task: ${taskId}
+Reviewed SHA-256: ${preview.sha256}
+${files}
+Integration modifies the original. Confirm only after reviewing the patch and the tests.`,
+        requestedSchema: { type: "object", properties: {
+          confirm: { type: "boolean", title: "I confirm the integration of this patch", default: false }
+        }, required: ["confirm"] }
+      }, { timeout: 3e5 }).catch(() => {
+        throw new BridgeError("APPROVAL_FAILED", "Client confirmation failed or timed out; no changes were applied");
+      });
+      return { confirmed: answer.action === "accept" && answer.content?.confirm === true };
+    }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_discard"))
+    server.registerTool("black_gravity_discard", {
+      outputSchema: outputSchemas.black_gravity_discard,
+      description: "Delete the copy and baseline of a finished task, including resumed tasks sharing that copy. Active copies are refused. The source project is preserved.",
+      inputSchema: { taskId: external_exports.string().uuid() }
+    }, async ({ taskId }) => safe(async () => ({ task: clientTask(await tasks.discard(taskId)) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_cleanup"))
+    server.registerTool("black_gravity_cleanup", {
+      outputSchema: outputSchemas.black_gravity_cleanup,
+      description: "Remove finished copies older than COPY_RETENTION_HOURS. Active copies are preserved.",
+      inputSchema: {}
+    }, safe(() => tasks.cleanup()));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_send_message"))
+    server.registerTool("black_gravity_send_message", {
+      outputSchema: outputSchemas.black_gravity_send_message,
+      description: "Queue bounded caller text for the retained conversation. A running turn finishes first; then the bridge starts an official session continuation. Sent means the bridge accepted that new task, not proof the model read it. Cannot approve permissions or integration.",
+      inputSchema: { taskId: external_exports.string().uuid(), messageId: external_exports.string().uuid(), text: external_exports.string().min(1).max(2e3) }
+    }, async ({ taskId, messageId, text }) => safe(() => tasks.sendMessage(taskId, messageId, text))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_set_delivery_mode"))
+    server.registerTool("black_gravity_set_delivery_mode", {
+      outputSchema: outputSchemas.black_gravity_set_delivery_mode,
+      description: "Select compact public messages or legacy full events. This changes local task metadata, not agy permissions. Cursors belong to their delivery mode; restart after zero when switching.",
+      inputSchema: { taskId: external_exports.string().uuid(), deliveryMode: deliveryModeSchema }
+    }, async ({ taskId, deliveryMode }) => safe(() => tasks.setDeliveryMode(taskId, deliveryMode))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_status"))
+    server.registerTool("black_gravity_status", {
+      outputSchema: outputSchemas.black_gravity_status,
+      description: "Return task metadata, status, process ID and isolated copy path when available.",
+      inputSchema: { taskId: external_exports.string().uuid() }
+    }, async ({ taskId }) => safe(() => ({ task: clientTask(tasks.status(taskId)) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_tasks"))
+    server.registerTool("black_gravity_tasks", {
+      outputSchema: outputSchemas.black_gravity_tasks,
+      description: "Recover retained task IDs and compact listing metadata, newest first. Defaults to 20 tasks; follow page.nextCursor until null.",
+      inputSchema: {
+        limit: external_exports.number().int().min(1).max(50).default(20),
+        // The listing checks the length before decoding so overlong cursors get the same tool error as malformed ones.
+        cursor: external_exports.string().optional().meta({ maxLength: MAX_TASK_LIST_CURSOR_LENGTH })
+      }
+    }, async ({ limit, cursor }, { requestId }) => safe(() => {
+      if (Buffer.byteLength(JSON.stringify(requestId), "utf8") > TASK_LIST_REQUEST_ID_BYTES) {
+        throw new BridgeError("REQUEST_ID_TOO_LONG", "Use a JSON-RPC request id whose JSON serialization is at most 1024 UTF-8 bytes.");
+      }
+      return tasks.listPage(limit, cursor, (page) => Buffer.byteLength(JSON.stringify({
+        result: response(page),
+        jsonrpc: "2.0",
+        id: requestId
+      }) + "\n", "utf8"), TASK_LIST_MAX_LINE_BYTES);
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_events"))
+    server.registerTool("black_gravity_events", {
+      outputSchema: outputSchemas.black_gravity_events,
+      description: "Read live normalized agy events after a sequence cursor. Includes original agy event payloads.",
+      inputSchema: { taskId: external_exports.string().uuid(), after: external_exports.number().int().min(0).optional(), limit: external_exports.number().int().min(1).max(1e3).optional() }
+    }, async ({ taskId, after, limit }) => safe(() => tasks.readEvents(taskId, after, limit))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_wait"))
+    server.registerTool("black_gravity_wait", {
+      outputSchema: outputSchemas.black_gravity_wait,
+      description: "Wait up to 60 seconds. In messages mode, return early on a compact public question/blocker and exclude raw events/progress notifications. In legacy events mode, retain observed event progress and bounded history. Carry cursorMode from the previous response to reset safely after a delivery change. A wait timeout/cancellation leaves the task running; disclose truncated history.",
+      inputSchema: { taskId: external_exports.string().uuid(), cursorMode: deliveryModeSchema.optional(), after: external_exports.number().int().min(0).optional(), timeoutSeconds: external_exports.number().int().min(1).max(60).optional() }
+    }, async ({ taskId, after, timeoutSeconds, cursorMode }, extra) => safe(() => tasks.wait(taskId, after, timeoutSeconds, extra.signal, extra._meta?.progressToken === void 0 ? void 0 : async (event) => {
+      await extra.sendNotification({ method: "notifications/progress", params: {
+        progressToken: extra._meta.progressToken,
+        progress: event.sequence,
+        message: taskId + ": " + event.type
+      } });
+    }, cursorMode))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_result"))
+    server.registerTool("black_gravity_result", {
+      outputSchema: outputSchemas.black_gravity_result,
+      description: "Return terminal result, usage and error once the task finishes. Use black_gravity_preview for the patch.",
+      inputSchema: { taskId: external_exports.string().uuid(), includeResult: external_exports.boolean().optional() }
+    }, async ({ taskId, includeResult }) => safe(() => {
+      const result = tasks.result(taskId);
+      if (includeResult !== false && result.task.deliveryMode !== "messages")
+        return { ...result, task: clientTask(result.task) };
+      const { prompt, result: output2, includedFiles: _includedFiles, report: report2, handoff: handoff2, roleDefinition, messages, messageCursor, inbox, dispatching, sourceMessage, peerRequests, peerRequestsTruncated, outputSchema, artifactPaths, structuredResult, artifacts, ...metadata } = result.task;
+      void messages;
+      void messageCursor;
+      void inbox;
+      void dispatching;
+      void sourceMessage;
+      void peerRequests;
+      void peerRequestsTruncated;
+      void outputSchema;
+      void artifactPaths;
+      void structuredResult;
+      void artifacts;
+      return {
+        ...result,
+        task: result.task.deliveryMode === "messages" ? compactTask(result.task) : metadata,
+        resultAvailable: output2 !== void 0,
+        reportAvailable: report2 !== void 0,
+        handoffAvailable: handoff2 !== void 0,
+        roleDefinitionAvailable: roleDefinition !== void 0,
+        includedFileCount: tasks.includedFileCount(taskId),
+        structuredResultAvailable: result.task.structuredResult !== void 0,
+        artifactCount: result.task.artifacts?.length
+      };
+    })());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_cancel"))
+    server.registerTool("black_gravity_cancel", {
+      outputSchema: outputSchemas.black_gravity_cancel,
+      description: "Cancel a queued task or terminate its local agy process.",
+      inputSchema: { taskId: external_exports.string().uuid() }
+    }, async ({ taskId }) => safe(async () => ({ task: clientTask(await tasks.cancel(taskId)) }))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_sessions"))
+    server.registerTool("black_gravity_sessions", {
+      outputSchema: outputSchemas.black_gravity_sessions,
+      description: "List conversation IDs recovered from local persisted tasks. agy does not advertise a session-list command.",
+      inputSchema: {}
+    }, safe(() => ({ sessions: tasks.sessions(), scope: "local bridge state" })));
+  if (toolEnabled(tasks.toolProfile, "black_gravity_read_structured_result"))
+    server.registerTool("black_gravity_read_structured_result", {
+      outputSchema: outputSchemas.black_gravity_read_structured_result,
+      description: "Read the independently validated structured result JSON in bounded chunks. Completed tasks only. Bind reads to contentSha256 and follow nextOffset until hasMore is false.",
+      inputSchema: { taskId: external_exports.string().uuid(), expectedContentSha256: external_exports.string().regex(/^[a-f0-9]{64}$/).optional(), ...chunkInput }
+    }, async ({ taskId, offset, limit, expectedContentSha256 }) => safe(() => tasks.readStructuredResult(taskId, offset, limit, expectedContentSha256))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_artifacts"))
+    server.registerTool("black_gravity_artifacts", {
+      outputSchema: outputSchemas.black_gravity_artifacts,
+      description: "List artifacts recorded for a completed task with their SHA-256 and byte sizes.",
+      inputSchema: { taskId: external_exports.string().uuid() }
+    }, async ({ taskId }) => safe(() => tasks.listArtifacts(taskId))());
+  if (toolEnabled(tasks.toolProfile, "black_gravity_read_artifact"))
+    server.registerTool("black_gravity_read_artifact", {
+      outputSchema: outputSchemas.black_gravity_read_artifact,
+      description: "Read recorded artifact bytes encoded as base64 in bounded chunks. Bound reads to the recorded artifact SHA-256.",
+      inputSchema: {
+        taskId: external_exports.string().uuid(),
+        path: external_exports.string().min(1).max(1e3),
+        expectedSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
+        offset: external_exports.number().int().min(0).optional(),
+        limit: external_exports.number().int().min(1).max(65536).optional()
+      }
+    }, async ({ taskId, path: path37, expectedSha256, offset, limit }) => safe(() => tasks.readArtifact(taskId, path37, expectedSha256, offset, limit))());
+  const connect = server.connect.bind(server);
+  server.connect = (transport) => connect(redactingTransport(transport));
+  return server;
+}
 
 // dist/src/permissions-command.js
 var PERMISSION_HOSTS = ["claude-code", "codex"];

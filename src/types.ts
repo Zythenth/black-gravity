@@ -131,6 +131,9 @@ export interface TestEvidence {
   command: string;
   exitCode: number;
   output: string;
+  outputSha256?: string;
+  outputOmitted?: true;
+  inheritedFrom?: string;
   sha256: string;
   beforeSha256?: string;
   recordedAt: string;

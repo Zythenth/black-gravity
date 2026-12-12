@@ -66,6 +66,17 @@ export function clientTask(task: TaskRecord): TaskRecord | CompactTask {
   return metadata;
 }
 
+export function listedTask(task: TaskRecord, includedFileCount: number) {
+  const delivered = clientTask(task);
+  if (!('prompt' in delivered)) return delivered;
+  const { prompt: _prompt, includedFiles: _includedFiles, tests, ...metadata } = delivered;
+  const last = tests?.at(-1);
+  return { ...metadata, includedFileCount, testCount: tests?.length ?? 0, lastTest: last ? {
+    command: last.command, exitCode: last.exitCode, sha256: last.sha256, recordedAt: last.recordedAt,
+    source: last.source, testTaskId: last.testTaskId, sandbox: last.sandbox,
+  } : null };
+}
+
 export function resultReference(record: Pick<TaskRecord, 'taskId' | 'result'>): BridgeMessage['reference'] {
   return { tool: RESULT_READER, taskId: record.taskId,
     contentSha256: createHash('sha256').update(JSON.stringify(record.result ?? null)).digest('hex') };

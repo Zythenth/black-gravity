@@ -335,6 +335,7 @@ test('F: output schemas accept quarantinedTasks and reject unknown quarantine re
     outputSchemas.black_gravity_tasks.safeParse({
       tasks: [],
       quarantinedTasks: [{ taskId, reason: 'invalid-snapshot' }],
+      page: { limit: 20, nextCursor: null, totalTasks: 0, quarantinedTotal: 1 },
     }).success,
     true,
   );
@@ -342,6 +343,7 @@ test('F: output schemas accept quarantinedTasks and reject unknown quarantine re
     outputSchemas.black_gravity_tasks.safeParse({
       tasks: [],
       quarantinedTasks: [{ taskId, reason: 'unknown-reason' }],
+      page: { limit: 20, nextCursor: null, totalTasks: 0, quarantinedTotal: 1 },
     }).success,
     false,
   );
@@ -618,10 +620,9 @@ test('non-UUID 36-hyphen json file is ignored by loadWithQuarantine and quaranti
     assert.equal(recovered.isStateDirectoryUsable(), true);
     assert.deepEqual(recovered.quarantinedTasks(), []);
     assert.equal(
-      outputSchemas.black_gravity_tasks.safeParse({
-        tasks: recovered.list(),
-        quarantinedTasks: recovered.quarantinedTasks(),
-      }).success,
+      outputSchemas.black_gravity_tasks.safeParse(
+        recovered.listPage(20, undefined, page => Buffer.byteLength(JSON.stringify(page)), 262_144),
+      ).success,
       true,
     );
   } finally {
@@ -733,10 +734,9 @@ test('non-UUID 11111111-1111-1111-1111-111111111111.json is ignored by loadWithQ
     assert.equal(recovered.isStateDirectoryUsable(), true);
     assert.deepEqual(recovered.quarantinedTasks(), []);
     assert.equal(
-      outputSchemas.black_gravity_tasks.safeParse({
-        tasks: recovered.list(),
-        quarantinedTasks: recovered.quarantinedTasks(),
-      }).success,
+      outputSchemas.black_gravity_tasks.safeParse(
+        recovered.listPage(20, undefined, page => Buffer.byteLength(JSON.stringify(page)), 262_144),
+      ).success,
       true,
     );
     const baseHealth = {

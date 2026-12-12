@@ -188,6 +188,8 @@ Em uma nova conversa no Codex, experimente:
 
 A skill orienta a escolha do modelo, o acompanhamento e a revisão. Para usar somente o servidor MCP, chame `black_gravity_health` para conferir o CLI, o perfil de ferramentas e o modo de aprovação. Depois, chame `black_gravity_list_models` antes de escolher um modelo. Consulte [gerenciamento de tarefas](documentation/task-management.md) e [revisão e integração](documentation/review-and-integration.md).
 
+`black_gravity_tasks` lista até 20 tarefas recentes por padrão; passe `page.nextCursor` como `cursor` para continuar. As novas tarefas de teste herdam evidências resumidas. Antes de criá-las, atualize todos os servidores que compartilham o diretório de estado. Consulte a [listagem de tarefas](documentation/tools.md#task-listing) e as [evidências de teste no estado compartilhado](documentation/task-management.md#test-evidence-in-shared-state).
+
 Tarefas gerenciadas do `agy` podem criar e reutilizar um projeto mesmo quando o app Antigravity tem registros de outros projetos com nomes no formato `dono/repo`. Esses nomes não podem ser selecionados por `BRIDGE_AGY_PROJECTS`, mas os registros ainda entram nas verificações de conflito de ID e pasta. O bridge lê o registro sem alterá-lo e nunca recorre ao projeto padrão. Consulte a [configuração de projetos do Antigravity](documentation/configuration-and-security.md#register-an-antigravity-project-for-a-repository).
 
 ## Requisitos

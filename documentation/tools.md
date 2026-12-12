@@ -46,7 +46,7 @@ Every tool publishes an `outputSchema` describing fields and types in its struct
 | `black_gravity_set_delivery_mode` | Changes a retained task's delivery mode. |
 | `black_gravity_usage` | Aggregates observed tokens by task, session and model. |
 | `black_gravity_integrate` | Applies the verified patch to the original under the configured approval mode. |
-| `black_gravity_tasks` | Recovers locally persisted task IDs and metadata. |
+| `black_gravity_tasks` | Recovers locally persisted task IDs and metadata in [bounded pages](#task-listing). |
 | `black_gravity_status` | Reads state, process, session, usage and Git snapshots. |
 | `black_gravity_wait` | Waits up to 60 seconds with MCP notifications for observed events. A wait timeout leaves the task running. |
 | `black_gravity_events` | Reads events after the `after` cursor. |
@@ -62,3 +62,13 @@ See [groups and specialist controls](groups.md) for the group, workflow and memo
 `black_gravity_run` takes a `prompt`, an absolute `workingDirectory` at a Git repository root, and optional `model`, `timeoutSeconds`, `mode` and `includePaths` relative to the root. Without `includePaths` the bridge copies tracked and untracked files that pass all Git ignore rules, including `.gitignore` and `.git/info/exclude`. Tracked files that later become ignored are excluded too. `includePaths` only narrows selection. Symlinks and paths outside the root are refused. Check `black_gravity_list_models` before selecting a model.
 
 See [test sandbox policy](configuration-and-security.md#test-sandbox-policy) for test selection and [review and integration](review-and-integration.md) for the implementation flow.
+
+### Task listing
+
+`black_gravity_tasks` takes `limit` (integer 1–50, default 20) and an optional opaque `cursor` (string, at most 512 characters). Send `arguments: {}` for the default first page. It returns `{ tasks, quarantinedTasks, page: { limit, nextCursor, totalTasks, quarantinedTotal } }`. Tasks are ordered by `createdAt` normalized to UTC milliseconds, descending, then by `taskId` in descending string order. Pass `page.nextCursor` as `cursor` to continue strictly after the last returned key; `null` ends the listing. A valid key remains a position after its task is removed. Invalid cursor strings return `INVALID_CURSOR`. Retained tasks are not repeated or skipped as other tasks are removed. Newer keys added ahead of the cursor appear only in a fresh listing. `totalTasks` counts all retained tasks when the current page was built.
+
+Messages-mode rows use the existing compact task metadata. Other rows omit `prompt`, replace `includedFiles` with `includedFileCount` (the record's list when present, otherwise the project's list, or zero), and replace `tests` with `testCount` and `lastTest`. `lastTest` is null when there is no test; otherwise it contains `command`, `exitCode`, `sha256`, `recordedAt`, `source`, and, when present, `testTaskId` and `sandbox`. If a row does not fit, it starts the next page. If it does not fit even as the first row, it is returned as `{ taskId, status, createdAt, listingTruncated: true }`; call `black_gravity_status` for full metadata. `quarantinedTasks` is a bounded prefix of `{ taskId, reason }` entries sorted by ascending task ID. Subtract its length from `page.quarantinedTotal` to find how many entries were omitted.
+
+Each successful page is at most 256 KiB (262,144 bytes) on stdio. This counts the UTF-8 bytes of `JSON.stringify({ result, jsonrpc: '2.0', id }) + '\n'` with the actual request ID and terminating newline. Both `result.structuredContent` and `result.content[0].text` carry the page; `text` is exactly `JSON.stringify(page)`, and its escaping and the quarantine entries count toward the limit. Request IDs whose JSON serialization exceeds 1 KiB (1,024 UTF-8 bytes) get `REQUEST_ID_TOO_LONG` instead of a page; the error still echoes the ID in the JSON-RPC envelope.
+
+**Update every server sharing the state directory before creating test tasks with the new bundle.** On summarized evidence, older servers fail preview, the entire task listing and responses containing strict task records. An older server can start a resume or handoff before output validation fails, so retrying can duplicate the task. Integration keeps the same decisions. See [test evidence in shared state](task-management.md#test-evidence-in-shared-state) for the affected tools.
