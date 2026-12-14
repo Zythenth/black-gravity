@@ -16,6 +16,7 @@ import { isWindowsDeviceName } from './skills.js';
 import { containsCredential, redactDiagnostic } from './subprocess.js';
 import { BridgeError } from './types.js';
 import { grantPaths, redactExecutionDiagnostic, removeOwned } from './windows-executor.js';
+import { fileTimeToMilliseconds, readWindowsProcessListing, windowsProcessListingScript, withoutListingObserver } from './windows-process-listing.js';
 import { windowsInstallationRoot } from './windows-test-availability.js';
 import { assertNoLinkAncestrySync } from './workspace-paths.js';
 
@@ -194,11 +195,7 @@ export async function inspectWindows(root: string, input: { node: string; archit
     $ErrorActionPreference = 'Stop'
     $inputData = $env:BG_MXC_INSPECT | ConvertFrom-Json
     if ($inputData.listProcesses) {
-      Get-CimInstance Win32_Process | ForEach-Object {
-        $start = '?'
-        if ($_.CreationDate) { try { $start = $_.CreationDate.ToFileTimeUtc() } catch {} }
-        "$($_.ProcessId) $($_.ParentProcessId) $start"
-      }
+      ${windowsProcessListingScript(true)}
       exit
     }
     if ($inputData.orphanLogArgument) {
@@ -233,17 +230,27 @@ async function inspectProcessContainerProcesses(signal?: AbortSignal): Promise<s
 }
 
 async function listProcessContainerIdentities(signal?: AbortSignal, inspect = inspectProcessContainerProcesses): Promise<ProcessIdentity[]> {
-  const output = await inspect(signal);
-  return output.split(/\r?\n/).map(line => {
+  return (await listProcessContainerSnapshot(signal, inspect)).processes;
+}
+
+export async function listProcessContainerSnapshot(signal?: AbortSignal, inspect = inspectProcessContainerProcesses) {
+  const { observer, lines } = readWindowsProcessListing(await inspect(signal));
+  if (lines.length === 0) throw new Error('Could not read the Windows process listing');
+  const processes = lines.map(line => {
     const fields = /^(\d+) (\d+) (\d+|\?)$/.exec(line);
     if (!fields) throw new Error('Could not read the Windows process listing');
     const pid = Number(fields[1]), parentPid = Number(fields[2]);
-    const createdAt = fields[3] === '?' ? Number.NaN : Number(BigInt(fields[3]!) / 10000n) - 11644473600000;
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || (fields[3] !== '?' && !Number.isSafeInteger(createdAt))) {
+    const createdAt = fields[3] === '?' ? undefined : fileTimeToMilliseconds(BigInt(fields[3]!));
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || (createdAt !== undefined && !Number.isSafeInteger(createdAt))) {
       throw new Error('Could not read the Windows process listing');
     }
-    return { pid, parentPid, start: String(createdAt) };
+    return { pid, parentPid, createdAt };
   });
+  return {
+    observer,
+    processes: withoutListingObserver(processes, observer)
+      .map(({ pid, parentPid, createdAt }) => ({ pid, parentPid, start: String(createdAt ?? Number.NaN) })),
+  };
 }
 
 export function assertProcessContainerSelection(settings: Pick<Settings, 'sandbox' | 'managedMcpConfig'>,

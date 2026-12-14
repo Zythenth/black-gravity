@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileTimeToMilliseconds, readWindowsProcessListing, windowsProcessListingScript, withoutListingObserver } from './windows-process-listing.js';
 
 export interface ObservedProcess {
   pid: number;
@@ -116,12 +117,16 @@ function runBoundedCommand(
 }
 
 export async function listWindowsProcesses(options?: { signal?: AbortSignal }): Promise<ObservedProcess[]> {
+  return (await listWindowsProcessSnapshot(options)).processes;
+}
+
+export async function listWindowsProcessSnapshot(options?: { signal?: AbortSignal }, run = runBoundedCommand) {
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const script = 'Get-CimInstance Win32_Process | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())" } }';
+  const script = windowsProcessListingScript(false);
 
-  const output = await runBoundedCommand(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], options?.signal);
-  const lines = output.split(/\r?\n/);
+  const output = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], options?.signal);
+  const { observer, lines } = readWindowsProcessListing(output);
   const processes: ObservedProcess[] = [];
   for (const line of lines) {
     const trimmed = line.trim();
@@ -138,15 +143,14 @@ export async function listWindowsProcesses(options?: { signal?: AbortSignal }): 
       continue;
     }
     try {
-      const ft = BigInt(ftStr);
-      const createdAt = Number(ft / 10000n) - 11644473600000;
+      const createdAt = fileTimeToMilliseconds(BigInt(ftStr));
       if (!Number.isFinite(createdAt)) continue;
       processes.push({ pid, parentPid, createdAt });
     } catch {
       continue;
     }
   }
-  return processes;
+  return { observer, processes: withoutListingObserver(processes, observer) };
 }
 
 function parseLinuxProcStat(stat: string): { parentPid: number; start: string } | undefined {

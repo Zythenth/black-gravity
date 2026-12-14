@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows process listings no longer report their own PowerShell process, or the helpers it starts after itself, as live processes. When Windows reuses a finished workload's PID for the listing itself, ProcessContainer and process-tree cleanup no longer stay unverified with a spurious `PROCESS_CLEANUP_UNVERIFIED`. Processes whose relation to the listing cannot be proven stay listed, including older processes whose parent PID was reused and processes without a creation time; a third party that reuses the workload PID still keeps cleanup unverified.
+
 - A contained OpenCode task interrupted by a Linux machine restart no longer blocks its copy with `PROCESS_CLEANUP_UNVERIFIED`. When the recorded launch carries a valid boot ID and the current boot ID is valid and different, preview, resume, discard, retention cleanup and eviction confirm its cleanup, remove its matching marker entries and record a `process.cleanup` event with `reason: "boot-id-changed"`. Same-boot results, unreadable or missing boot IDs, tasks owned by another server and pending ProcessContainer cleanup still refuse. Tracked launches, Windows and macOS are unchanged.
 
 - `black_gravity_tasks` now lists compact metadata in keyset pages capped at 256 KiB on stdio, including the newline. New test continuations summarize inherited evidence, reuse the project's included-file list and keep their own receipts. **Update all servers sharing a state directory before creating test tasks with the new bundle.** Older servers fail preview, the whole listing and strict task-record responses on summarized evidence. Resume or handoff can start before output validation fails, so a retry can duplicate the task. Integration decisions are unchanged.

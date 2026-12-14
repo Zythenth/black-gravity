@@ -29673,6 +29673,60 @@ import { spawn, spawnSync } from "node:child_process";
 import { readdirSync as readdirSync2, readFileSync as readFileSync2, readlinkSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path2 from "node:path";
+
+// dist/src/windows-process-listing.js
+function windowsProcessListingScript(keepUnknown) {
+  const rows = keepUnknown ? "$processes" : "$processes | Where-Object { '?' -ne $_.Start }";
+  return `
+    $processes = @(Get-CimInstance Win32_Process | ForEach-Object {
+      $start = '?'
+      if ($_.CreationDate) { try { $start = $_.CreationDate.ToFileTimeUtc() } catch {} }
+      [pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Start = $start }
+    })
+    $observer = @($processes | Where-Object { $_.ProcessId -eq $PID })
+    $observerStart = '?'
+    if ($observer.Count -eq 1) { $observerStart = $observer[0].Start }
+    "observer $PID $observerStart"
+    ${rows} | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Start)" }
+  `;
+}
+function fileTimeToMilliseconds(fileTime) {
+  return Number(fileTime / 10000n - 11644473600000n);
+}
+var maxDateTimeFileTime = 2650467743999999999n;
+function readWindowsProcessListing(output2) {
+  const lines = output2.split(/\r?\n/);
+  const observerLine = /^\s*observer/i;
+  if (lines.some((line, index) => index > 0 && observerLine.test(line))) {
+    throw new Error("Could not read the Windows process listing");
+  }
+  const header = lines[0] ?? "";
+  if (!observerLine.test(header))
+    return { observer: void 0, lines };
+  const fields2 = /^observer ([1-9]\d{0,9}) (\d{1,19}|\?)$/.exec(header);
+  const pid = Number(fields2?.[1]);
+  const start = fields2?.[2];
+  const fileTime = start && start !== "?" ? BigInt(start) : void 0;
+  if (!fields2 || pid > 4294967295 || fileTime !== void 0 && fileTime > maxDateTimeFileTime) {
+    throw new Error("Could not read the Windows process listing");
+  }
+  const createdAt = fileTime === void 0 ? void 0 : fileTimeToMilliseconds(fileTime);
+  return { observer: { pid, createdAt }, lines: lines.slice(1) };
+}
+function withoutListingObserver(processes, observer) {
+  if (observer === void 0)
+    return [...processes];
+  const { pid, createdAt } = observer;
+  return processes.filter((proc) => {
+    if (proc.pid === pid)
+      return false;
+    if (proc.parentPid !== pid || proc.createdAt === void 0 || createdAt === void 0)
+      return true;
+    return !Number.isSafeInteger(proc.createdAt) || !Number.isSafeInteger(createdAt) || proc.createdAt <= createdAt;
+  });
+}
+
+// dist/src/process-tree.js
 var PROCESS_LISTING_TIMEOUT_MS = 15e3;
 function abortListingError(signal) {
   return signal.reason instanceof Error ? signal.reason : new Error("Process listing aborted");
@@ -29749,11 +29803,14 @@ function runBoundedCommand(executable, args, signal) {
   });
 }
 async function listWindowsProcesses(options) {
+  return (await listWindowsProcessSnapshot(options)).processes;
+}
+async function listWindowsProcessSnapshot(options, run = runBoundedCommand) {
   const systemRoot = process.env.SystemRoot || "C:\\Windows";
   const powershell2 = path2.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script = 'Get-CimInstance Win32_Process | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToFileTimeUtc())" } }';
-  const output2 = await runBoundedCommand(powershell2, ["-NoProfile", "-NonInteractive", "-Command", script], options?.signal);
-  const lines = output2.split(/\r?\n/);
+  const script = windowsProcessListingScript(false);
+  const output2 = await run(powershell2, ["-NoProfile", "-NonInteractive", "-Command", script], options?.signal);
+  const { observer, lines } = readWindowsProcessListing(output2);
   const processes = [];
   for (const line of lines) {
     const trimmed = line.trim();
@@ -29772,8 +29829,7 @@ async function listWindowsProcesses(options) {
       continue;
     }
     try {
-      const ft = BigInt(ftStr);
-      const createdAt = Number(ft / 10000n) - 116444736e5;
+      const createdAt = fileTimeToMilliseconds(BigInt(ftStr));
       if (!Number.isFinite(createdAt))
         continue;
       processes.push({ pid, parentPid, createdAt });
@@ -29781,7 +29837,7 @@ async function listWindowsProcesses(options) {
       continue;
     }
   }
-  return processes;
+  return { observer, processes: withoutListingObserver(processes, observer) };
 }
 function parseLinuxProcStat(stat4) {
   const closeParen = stat4.lastIndexOf(")");
@@ -66050,11 +66106,7 @@ async function inspectWindows(root, input2, signal, run = powershell) {
     $ErrorActionPreference = 'Stop'
     $inputData = $env:BG_MXC_INSPECT | ConvertFrom-Json
     if ($inputData.listProcesses) {
-      Get-CimInstance Win32_Process | ForEach-Object {
-        $start = '?'
-        if ($_.CreationDate) { try { $start = $_.CreationDate.ToFileTimeUtc() } catch {} }
-        "$($_.ProcessId) $($_.ParentProcessId) $start"
-      }
+      ${windowsProcessListingScript(true)}
       exit
     }
     if ($inputData.orphanLogArgument) {
@@ -66094,18 +66146,27 @@ async function inspectProcessContainerProcesses(signal) {
   return inspectWindows(root, { listProcesses: true }, signal);
 }
 async function listProcessContainerIdentities(signal, inspect = inspectProcessContainerProcesses) {
-  const output2 = await inspect(signal);
-  return output2.split(/\r?\n/).map((line) => {
+  return (await listProcessContainerSnapshot(signal, inspect)).processes;
+}
+async function listProcessContainerSnapshot(signal, inspect = inspectProcessContainerProcesses) {
+  const { observer, lines } = readWindowsProcessListing(await inspect(signal));
+  if (lines.length === 0)
+    throw new Error("Could not read the Windows process listing");
+  const processes = lines.map((line) => {
     const fields2 = /^(\d+) (\d+) (\d+|\?)$/.exec(line);
     if (!fields2)
       throw new Error("Could not read the Windows process listing");
     const pid = Number(fields2[1]), parentPid = Number(fields2[2]);
-    const createdAt = fields2[3] === "?" ? Number.NaN : Number(BigInt(fields2[3]) / 10000n) - 116444736e5;
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || fields2[3] !== "?" && !Number.isSafeInteger(createdAt)) {
+    const createdAt = fields2[3] === "?" ? void 0 : fileTimeToMilliseconds(BigInt(fields2[3]));
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parentPid) || createdAt !== void 0 && !Number.isSafeInteger(createdAt)) {
       throw new Error("Could not read the Windows process listing");
     }
-    return { pid, parentPid, start: String(createdAt) };
+    return { pid, parentPid, createdAt };
   });
+  return {
+    observer,
+    processes: withoutListingObserver(processes, observer).map(({ pid, parentPid, createdAt }) => ({ pid, parentPid, start: String(createdAt ?? Number.NaN) }))
+  };
 }
 function assertProcessContainerSelection(settings, platform = process.platform, arch = process.arch, nativeX64 = true) {
   if (platform !== "win32" || arch !== "x64" || !nativeX64) {
