@@ -1,3 +1,15 @@
+export const processListingCauses = [
+  'timeout', 'exit-code', 'invalid-output', 'spawn-error', 'output-limit', 'aborted', 'other',
+] as const;
+export type ProcessListingCause = typeof processListingCauses[number];
+
+export class ProcessListingError extends Error {
+  constructor(override readonly cause: ProcessListingCause, message: string) {
+    super(message);
+    this.name = 'ProcessListingError';
+  }
+}
+
 export function windowsProcessListingScript(keepUnknown: boolean): string {
   const rows = keepUnknown ? '$processes' : "$processes | Where-Object { '?' -ne $_.Start }";
   return `
@@ -24,7 +36,7 @@ export function readWindowsProcessListing(output: string) {
   const lines = output.split(/\r?\n/);
   const observerLine = /^\s*observer/i;
   if (lines.some((line, index) => index > 0 && observerLine.test(line))) {
-    throw new Error('Could not read the Windows process listing');
+    throw new ProcessListingError('invalid-output', 'Could not read the Windows process listing');
   }
   const header = lines[0] ?? '';
   if (!observerLine.test(header)) return { observer: undefined, lines };
@@ -34,7 +46,7 @@ export function readWindowsProcessListing(output: string) {
   const start = fields?.[2];
   const fileTime = start && start !== '?' ? BigInt(start) : undefined;
   if (!fields || pid > 0xffffffff || (fileTime !== undefined && fileTime > maxDateTimeFileTime)) {
-    throw new Error('Could not read the Windows process listing');
+    throw new ProcessListingError('invalid-output', 'Could not read the Windows process listing');
   }
   const createdAt = fileTime === undefined ? undefined : fileTimeToMilliseconds(fileTime);
   return { observer: { pid, createdAt }, lines: lines.slice(1) };

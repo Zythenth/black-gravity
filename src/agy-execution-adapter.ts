@@ -19,13 +19,16 @@ import {
   sanitizePayload,
 } from './payload-safety.js';
 import {
+  CLEANUP_CONFIRMATION_WINDOW_MS,
   listProcessIdentities,
-  PROCESS_LISTING_TIMEOUT_MS,
+  listingFailureReason,
+  ProcessListingError,
   reconcileLaunchIdentity,
   reconcileOwnedProcesses,
   recordedProcessStart,
   type ObservedProcess,
   type ProcessCleanup,
+  type ProcessCleanupReason,
   type ProcessIdentity,
   type RecordedLaunch,
 } from './process-tree.js';
@@ -78,6 +81,7 @@ export interface AgyExecutionHooks {
   readonly getTerminationReason?: () => 'cancelled' | 'timeout' | undefined;
   readonly repair?: boolean;
   readonly onProcessStarted?: (pid: number | undefined, repair: boolean) => void;
+  readonly onProcessExited?: () => void;
   readonly onProcessCleanup?: (cleanup: NonNullable<TaskRecord['processCleanup']>) => void;
   readonly onAfterProcessExit?: (cleanup: TaskRecord['processCleanup'] | undefined, spawnedPid: number | undefined) => Promise<void> | void;
   readonly onEvent?: (type: string, data: unknown, raw?: unknown) => void;
@@ -352,8 +356,8 @@ function explicitNonEmptyString(value: unknown): string | undefined {
 // Bump when the adapter's persisted identity semantics change.
 export const AGY_ADAPTER_VERSION = '1';
 
-function unconfirmedIdentityCleanup(): ProcessCleanup {
-  return { verified: false, method: 'process-identity', remaining: [] };
+function unconfirmedIdentityCleanup(reason: ProcessCleanupReason): ProcessCleanup {
+  return { verified: false, method: 'process-identity', remaining: [], reason };
 }
 
 export async function confirmCleanupByIdentity(
@@ -363,56 +367,59 @@ export async function confirmCleanupByIdentity(
     platform?: NodeJS.Platform;
     list?: (signal?: AbortSignal) => Promise<ProcessIdentity[]>;
     deadlineAt?: number;
+    minimumWindowMs?: number;
     now?: () => number;
   },
 ): Promise<ProcessCleanup> {
   const now = options?.now ?? Date.now;
-  const deadlineAt = options?.deadlineAt;
-  if (deadlineAt === undefined || !Number.isFinite(deadlineAt) || deadlineAt - now() < PROCESS_LISTING_TIMEOUT_MS + 1000) {
-    return unconfirmedIdentityCleanup();
+  const at = now();
+  const deadlineAt = options?.deadlineAt ?? -Infinity;
+  const minimumWindowMs = options?.minimumWindowMs;
+  const effectiveDeadlineAt = Math.max(Number.isFinite(deadlineAt) ? deadlineAt : -Infinity,
+    minimumWindowMs === undefined ? -Infinity : at + minimumWindowMs);
+  if (!Number.isFinite(effectiveDeadlineAt) || effectiveDeadlineAt - at < CLEANUP_CONFIRMATION_WINDOW_MS) {
+    return unconfirmedIdentityCleanup({ code: 'confirmation-window-insufficient' });
   }
 
   const controller = new AbortController();
-  const abortDelayMs = Math.min(2_147_483_647, Math.max(0, deadlineAt - 500 - now()));
+  const abortDelayMs = Math.min(2_147_483_647, Math.max(0, effectiveDeadlineAt - 500 - at));
   const abortTimer = setTimeout(() => {
-    controller.abort();
+    controller.abort(new ProcessListingError('aborted', 'Process listing aborted'));
   }, abortDelayMs);
   abortTimer.unref();
 
-  let onAbortPromise: (() => void) | undefined;
+  let abortedCleanup: ProcessCleanup | undefined;
+  let onAbortPromise!: () => void;
   const abortPromise = new Promise<ProcessCleanup>(resolve => {
-    if (controller.signal.aborted) {
-      resolve(unconfirmedIdentityCleanup());
-      return;
-    }
-    onAbortPromise = () => resolve(unconfirmedIdentityCleanup());
+    onAbortPromise = () => {
+      abortedCleanup = unconfirmedIdentityCleanup({ code: 'confirmation-aborted', elapsedMs: Math.max(0, Math.trunc(now() - at)) });
+      resolve(abortedCleanup);
+    };
     controller.signal.addEventListener('abort', onAbortPromise, { once: true });
   });
 
   const baseList = options?.list;
-  const graceMs = Math.max(0, Math.min(options?.graceMs ?? 3000, deadlineAt - 1000 - now()));
+  const graceMs = Math.max(0, Math.min(options?.graceMs ?? 3000, effectiveDeadlineAt - 1000 - at));
   try {
     const cleanup = await Promise.race([
       reconcileLaunchIdentity(launch, {
         graceMs,
         ...(options?.platform !== undefined ? { platform: options.platform } : {}),
         list: async () => {
-          if (controller.signal.aborted) {
-            throw new Error('Process listing aborted');
-          }
-          return baseList
+          controller.signal.throwIfAborted();
+          const identities = baseList
             ? await baseList(controller.signal)
             : await listProcessIdentities({ signal: controller.signal });
+          controller.signal.throwIfAborted();
+          return identities;
         },
-      }).catch(unconfirmedIdentityCleanup),
+      }).catch(error => unconfirmedIdentityCleanup(listingFailureReason(error))),
       abortPromise,
     ]);
-    return controller.signal.aborted ? unconfirmedIdentityCleanup() : cleanup;
+    return abortedCleanup ?? cleanup;
   } finally {
     clearTimeout(abortTimer);
-    if (onAbortPromise) {
-      controller.signal.removeEventListener('abort', onAbortPromise);
-    }
+    controller.signal.removeEventListener('abort', onAbortPromise);
   }
 }
 
@@ -827,6 +834,10 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
       }
 
       exitCode = await closePromise;
+      const exitedAt = Date.now();
+      const terminatingAtExit = Boolean(this.terminationFromSignal(hooks) ?? standaloneTermination);
+      if (standaloneTimer) clearTimeout(standaloneTimer);
+      safeInvoke(() => hooks?.onProcessExited?.());
       safeInvoke(() => checkRegistration(true));
       if (child.pid !== undefined) {
         const listObserved = process.platform === 'win32' && this.options?.listProcesses
@@ -847,32 +858,41 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
           },
           listObserved ? { list: listObserved } : undefined,
         );
+        const initialReason = cleanup.reason;
+        let unconfirmedReason = initialReason;
         let confirmedLater = false;
-        const terminating = Boolean(this.terminationFromSignal(hooks) ?? standaloneTermination);
         const deadlineAt = hooks?.signal ? hooks.deadlineAt?.() : standaloneDeadlineAt;
-        // When the snapshot already observed processes, their identities must not be forgotten, so the result stays unverified.
-        if (!terminating && !cleanup.verified && cleanup.remaining.length === 0) {
-          const later = await confirmCleanupByIdentity(
-            {
-              pid: child.pid,
-              start: spawnedStart,
-              spawnedAt,
-              processGroup: isOwnedProcessGroup(child),
-            },
-            {
-              list: this.options?.listProcesses,
-              deadlineAt,
-            },
-          );
-          if (later.verified) {
-            cleanup = later;
-            confirmedLater = true;
+        // When reconciliation still reports remaining processes, their identities must not be forgotten, so the result stays unverified.
+        if (!cleanup.verified && cleanup.remaining.length === 0) {
+          if (terminatingAtExit) {
+            unconfirmedReason = { code: 'confirmation-skipped-terminated' };
+          } else {
+            const later = await confirmCleanupByIdentity(
+              {
+                pid: child.pid,
+                start: spawnedStart,
+                spawnedAt,
+                processGroup: isOwnedProcessGroup(child),
+              },
+              {
+                list: this.options?.listProcesses,
+                deadlineAt,
+                minimumWindowMs: CLEANUP_CONFIRMATION_WINDOW_MS,
+              },
+            );
+            if (later.verified) {
+              cleanup = later;
+              confirmedLater = true;
+            }
+            unconfirmedReason = later.reason;
           }
         }
+        const cleanedAt = Date.now();
+        const afterDeadlineMs = deadlineAt === undefined ? 0 : cleanedAt - deadlineAt;
         processCleanup = {
           verified: cleanup.verified,
           spawnedAt: new Date(spawnedAt).toISOString(),
-          checkedAt: new Date().toISOString(),
+          checkedAt: new Date(cleanedAt).toISOString(),
           remaining: cleanup.remaining.length,
           containment: this.processContainment,
           ...(spawnedStart ? { start: spawnedStart } : {}),
@@ -884,6 +904,10 @@ export class AgyExecutionAdapter implements ExecutionAdapter {
             method: cleanup.method,
             remaining: cleanup.remaining.length,
             ...(confirmedLater ? { confirmedLater: true } : {}),
+            cleanupMs: Math.max(0, cleanedAt - exitedAt),
+            ...(afterDeadlineMs > 0 ? { afterDeadlineMs } : {}),
+            ...(!cleanup.verified && unconfirmedReason ? { unconfirmedReason } : {}),
+            ...(initialReason ? { initialReason } : {}),
           });
         });
       }

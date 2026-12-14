@@ -29675,6 +29675,23 @@ import { readdir, readFile } from "node:fs/promises";
 import path2 from "node:path";
 
 // dist/src/windows-process-listing.js
+var processListingCauses = [
+  "timeout",
+  "exit-code",
+  "invalid-output",
+  "spawn-error",
+  "output-limit",
+  "aborted",
+  "other"
+];
+var ProcessListingError = class extends Error {
+  cause;
+  constructor(cause, message) {
+    super(message);
+    this.cause = cause;
+    this.name = "ProcessListingError";
+  }
+};
 function windowsProcessListingScript(keepUnknown) {
   const rows = keepUnknown ? "$processes" : "$processes | Where-Object { '?' -ne $_.Start }";
   return `
@@ -29698,7 +29715,7 @@ function readWindowsProcessListing(output2) {
   const lines = output2.split(/\r?\n/);
   const observerLine = /^\s*observer/i;
   if (lines.some((line, index) => index > 0 && observerLine.test(line))) {
-    throw new Error("Could not read the Windows process listing");
+    throw new ProcessListingError("invalid-output", "Could not read the Windows process listing");
   }
   const header = lines[0] ?? "";
   if (!observerLine.test(header))
@@ -29708,7 +29725,7 @@ function readWindowsProcessListing(output2) {
   const start = fields2?.[2];
   const fileTime = start && start !== "?" ? BigInt(start) : void 0;
   if (!fields2 || pid > 4294967295 || fileTime !== void 0 && fileTime > maxDateTimeFileTime) {
-    throw new Error("Could not read the Windows process listing");
+    throw new ProcessListingError("invalid-output", "Could not read the Windows process listing");
   }
   const createdAt = fileTime === void 0 ? void 0 : fileTimeToMilliseconds(fileTime);
   return { observer: { pid, createdAt }, lines: lines.slice(1) };
@@ -29727,9 +29744,41 @@ function withoutListingObserver(processes, observer) {
 }
 
 // dist/src/process-tree.js
+var processCleanupCauses = [...processListingCauses, "not-ended", "error"];
+var processCleanupCodes = [
+  "listing-failed",
+  "start-missing",
+  "pid-alive",
+  "windows-leftovers",
+  "processes-remaining",
+  "process-group-alive",
+  "pid-unavailable",
+  "spawned-at-invalid",
+  "start-unparseable",
+  "boot-id-unavailable",
+  "confirmation-window-insufficient",
+  "confirmation-aborted",
+  "confirmation-skipped-terminated",
+  "untracked-entry",
+  "untracked-launch",
+  "foreign-owner",
+  "snapshot-lock-unavailable",
+  "owner-changed",
+  "task-not-writable",
+  "processcontainer-storage-missing",
+  "processcontainer-unconfirmed"
+];
 var PROCESS_LISTING_TIMEOUT_MS = 15e3;
+var CLEANUP_CONFIRMATION_WINDOW_MS = PROCESS_LISTING_TIMEOUT_MS + 1e3;
+function listingFailureReason(error62) {
+  const cause = error62 instanceof ProcessListingError && processListingCauses.includes(error62.cause) ? error62.cause : "other";
+  return { code: "listing-failed", cause };
+}
 function abortListingError(signal) {
-  return signal.reason instanceof Error ? signal.reason : new Error("Process listing aborted");
+  return new ProcessListingError("aborted", signal.reason instanceof Error ? signal.reason.message : "Process listing aborted");
+}
+function spawnListingError(error62) {
+  return new ProcessListingError("spawn-error", error62 instanceof Error ? error62.message : String(error62));
 }
 function runBoundedCommand(executable, args, signal) {
   return new Promise((resolve2, reject) => {
@@ -29745,12 +29794,12 @@ function runBoundedCommand(executable, args, signal) {
         stdio: ["ignore", "pipe", "pipe"]
       });
     } catch (err) {
-      reject(err);
+      reject(spawnListingError(err));
       return;
     }
     let settled = false;
     const timer = setTimeout(() => {
-      fail3(new Error("Process listing timed out after 15s"));
+      fail3(new ProcessListingError("timeout", "Process listing timed out after 15s"));
     }, PROCESS_LISTING_TIMEOUT_MS);
     timer.unref();
     const onAbort = () => {
@@ -29776,7 +29825,7 @@ function runBoundedCommand(executable, args, signal) {
       child.stdout.on("data", (chunk) => {
         totalBytes += chunk.length;
         if (totalBytes > MAX_STDOUT_BYTES) {
-          fail3(new Error("Process listing stdout exceeded 16 MiB"));
+          fail3(new ProcessListingError("output-limit", "Process listing stdout exceeded 16 MiB"));
           return;
         }
         chunks.push(chunk);
@@ -29786,7 +29835,7 @@ function runBoundedCommand(executable, args, signal) {
       child.stderr.resume();
     }
     child.on("error", (err) => {
-      fail3(err);
+      fail3(spawnListingError(err));
     });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -29795,7 +29844,7 @@ function runBoundedCommand(executable, args, signal) {
         return;
       settled = true;
       if (code !== 0) {
-        reject(new Error(`Process listing exited with code ${code}`));
+        reject(new ProcessListingError("exit-code", `Process listing exited with code ${code}`));
         return;
       }
       resolve2(Buffer.concat(chunks).toString("utf8"));
@@ -30194,15 +30243,15 @@ async function reconcileOwnedProcesses(root, options) {
   const graceMs = options?.graceMs ?? 3e3;
   if (process.platform === "win32") {
     if (typeof root.pid !== "number" || root.pid <= 0) {
-      return { verified: false, method: "windows-snapshot", remaining: [] };
+      return { verified: false, method: "windows-snapshot", remaining: [], reason: { code: "pid-unavailable" } };
     }
     const list = options?.list ?? listWindowsProcesses;
     let targets;
     try {
       const snapshot = await list();
       targets = ownedProcesses(snapshot, root.pid, root.spawnedAt);
-    } catch {
-      return { verified: false, method: "windows-snapshot", remaining: [] };
+    } catch (error62) {
+      return { verified: false, method: "windows-snapshot", remaining: [], reason: listingFailureReason(error62) };
     }
     if (targets.length === 0) {
       return { verified: true, method: "windows-snapshot", remaining: [] };
@@ -30220,18 +30269,18 @@ async function reconcileOwnedProcesses(root, options) {
       let currentList;
       try {
         currentList = await list();
-      } catch {
-        return { verified: false, method: "windows-snapshot", remaining };
+      } catch (error62) {
+        return { verified: false, method: "windows-snapshot", remaining, reason: listingFailureReason(error62) };
       }
       remaining = targets.filter((target2) => currentList.some((p) => p.pid === target2.pid && Math.abs(p.createdAt - target2.createdAt) <= 1));
       if (remaining.length === 0) {
         return { verified: true, method: "windows-snapshot", remaining: [] };
       }
     } while (Date.now() < deadline2);
-    return { verified: false, method: "windows-snapshot", remaining };
+    return { verified: false, method: "windows-snapshot", remaining, reason: { code: "processes-remaining" } };
   }
   if (typeof root.pid !== "number" || root.pid <= 0) {
-    return { verified: false, method: "process-group", remaining: [] };
+    return { verified: false, method: "process-group", remaining: [], reason: { code: "pid-unavailable" } };
   }
   const target = root.processGroup ? -root.pid : root.pid;
   if (!isProcessAlive(target)) {
@@ -30251,7 +30300,9 @@ async function reconcileOwnedProcesses(root, options) {
       return { verified: true, method: "process-group", remaining: [] };
     }
   } while (Date.now() < deadline);
-  return { verified: !isProcessAlive(target), method: "process-group", remaining: [] };
+  if (!isProcessAlive(target))
+    return { verified: true, method: "process-group", remaining: [] };
+  return { verified: false, method: "process-group", remaining: [], reason: { code: "process-group-alive" } };
 }
 async function reconcileTrackedProcesses(root, tracked, options) {
   const graceMs = options?.graceMs ?? 3e3;
@@ -30357,7 +30408,7 @@ function windowsLeftovers(list, rootPid, minCreatedAt, maxCreatedAt) {
 async function reconcileLaunchIdentity(launch, options) {
   const pid = launch.pid;
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) {
-    return { verified: false, method: "process-identity", remaining: [] };
+    return { verified: false, method: "process-identity", remaining: [], reason: { code: "pid-unavailable" } };
   }
   const graceMs = options?.graceMs ?? 3e3;
   const platform = options?.platform ?? process.platform;
@@ -30369,17 +30420,17 @@ async function reconcileLaunchIdentity(launch, options) {
   const currentStart = options?.currentStart ?? ((targetPid) => readProcessStart(targetPid, platform));
   const bootId = options?.bootId ?? readBootId;
   if (platform !== "linux" && !Number.isFinite(launch.spawnedAt)) {
-    return { verified: false, method: "process-identity", remaining: [] };
+    return { verified: false, method: "process-identity", remaining: [], reason: { code: "spawned-at-invalid" } };
   }
   let matchLaunch = launch;
   if (platform === "linux" && launch.start !== void 0) {
     const parsed = LINUX_START_RE.exec(launch.start);
     if (!parsed) {
-      return { verified: false, method: "process-identity", remaining: [] };
+      return { verified: false, method: "process-identity", remaining: [], reason: { code: "start-unparseable" } };
     }
     const currentBoot = bootId();
     if (!currentBoot) {
-      return { verified: false, method: "process-identity", remaining: [] };
+      return { verified: false, method: "process-identity", remaining: [], reason: { code: "boot-id-unavailable" } };
     }
     if (parsed[1] !== currentBoot) {
       return { verified: true, method: "process-identity", remaining: [] };
@@ -30389,8 +30440,8 @@ async function reconcileLaunchIdentity(launch, options) {
   let initial;
   try {
     initial = await list();
-  } catch {
-    return { verified: false, method: "process-identity", remaining: [] };
+  } catch (error62) {
+    return { verified: false, method: "process-identity", remaining: [], reason: listingFailureReason(error62) };
   }
   const isPosixGroupAlive = () => {
     try {
@@ -30449,8 +30500,8 @@ async function reconcileLaunchIdentity(launch, options) {
         let currentList;
         try {
           currentList = await list();
-        } catch {
-          return { verified: false, method: "process-identity", remaining: remaining.map(toObservedProcess) };
+        } catch (error62) {
+          return { verified: false, method: "process-identity", remaining: remaining.map(toObservedProcess), reason: listingFailureReason(error62) };
         }
         const currentByKey = /* @__PURE__ */ new Map();
         for (const proc of currentList) {
@@ -30510,23 +30561,34 @@ async function reconcileLaunchIdentity(launch, options) {
           return { verified: true, method: "process-identity", remaining: [] };
         }
       } while (Date.now() < deadline);
-      return { verified: false, method: "process-identity", remaining: remaining.map(toObservedProcess) };
+      return {
+        verified: false,
+        method: "process-identity",
+        remaining: remaining.map(toObservedProcess),
+        reason: { code: remaining.length === 0 ? "process-group-alive" : "pid-alive" }
+      };
     }
     if (!launchHasIdentity(matchLaunch, platform)) {
-      return { verified: false, method: "process-identity", remaining: [] };
+      return { verified: false, method: "process-identity", remaining: [], reason: { code: "start-missing" } };
     }
     if (platform !== "win32") {
-      return { verified: launch.processGroup, method: "process-identity", remaining: [] };
+      return {
+        verified: launch.processGroup,
+        method: "process-identity",
+        remaining: [],
+        ...!launch.processGroup ? { reason: { code: "pid-alive" } } : {}
+      };
     }
     const rootCreatedAt = parseNumericStart(root.start);
     if (rootCreatedAt === void 0) {
-      return { verified: false, method: "process-identity", remaining: [] };
+      return { verified: false, method: "process-identity", remaining: [], reason: { code: "start-unparseable" } };
     }
     const leftovers = windowsLeftovers(initial, pid, launch.spawnedAt - 2e3, rootCreatedAt);
     return {
       verified: leftovers.length === 0,
       method: "process-identity",
-      remaining: leftovers.map(toObservedProcess)
+      remaining: leftovers.map(toObservedProcess),
+      ...leftovers.length ? { reason: { code: "windows-leftovers" } } : {}
     };
   }
   if (platform === "win32") {
@@ -30534,13 +30596,14 @@ async function reconcileLaunchIdentity(launch, options) {
     return {
       verified: leftovers.length === 0,
       method: "process-identity",
-      remaining: leftovers.map(toObservedProcess)
+      remaining: leftovers.map(toObservedProcess),
+      ...leftovers.length ? { reason: { code: "windows-leftovers" } } : {}
     };
   }
   if (!launch.processGroup || !isPosixGroupAlive()) {
     return { verified: true, method: "process-identity", remaining: [] };
   }
-  return { verified: false, method: "process-identity", remaining: [] };
+  return { verified: false, method: "process-identity", remaining: [], reason: { code: "process-group-alive" } };
 }
 
 // dist/src/state-migration.js
@@ -41548,8 +41611,22 @@ var CliAdapter = class {
 };
 
 // dist/src/logger.js
+function cleanupReason(value) {
+  if (!value || typeof value !== "object")
+    return void 0;
+  const { code, cause, elapsedMs } = value;
+  const allowedCode = processCleanupCodes.find((candidate) => candidate === code);
+  if (allowedCode === void 0)
+    return void 0;
+  const allowedCause = processCleanupCauses.find((candidate) => candidate === cause);
+  return {
+    code: allowedCode,
+    ...allowedCause === void 0 ? {} : { cause: allowedCause },
+    ...typeof elapsedMs === "number" && Number.isInteger(elapsedMs) ? { elapsedMs } : {}
+  };
+}
 function logTaskEvent(taskId, type, data) {
-  if (!type.startsWith("task.") && type !== "process.started")
+  if (!type.startsWith("task.") && type !== "process.started" && type !== "process.cleanup")
     return;
   const details = data && typeof data === "object" ? data : {};
   const entry2 = { timestamp: (/* @__PURE__ */ new Date()).toISOString(), taskId, type };
@@ -41557,6 +41634,27 @@ function logTaskEvent(taskId, type, data) {
     entry2.pid = details.pid;
   if (type === "task.failed" && typeof details.code === "string")
     entry2.code = details.code;
+  if (type === "process.cleanup") {
+    if (typeof details.verified === "boolean")
+      entry2.verified = details.verified;
+    if (Number.isInteger(details.remaining))
+      entry2.remaining = details.remaining;
+    if (typeof details.confirmedLater === "boolean")
+      entry2.confirmedLater = details.confirmedLater;
+    if (Number.isInteger(details.cleanupMs))
+      entry2.cleanupMs = details.cleanupMs;
+    if (typeof details.afterDeadlineMs === "number" && Number.isInteger(details.afterDeadlineMs) && details.afterDeadlineMs > 0) {
+      entry2.afterDeadlineMs = details.afterDeadlineMs;
+    }
+    const unconfirmedReason = cleanupReason(details.unconfirmedReason);
+    const initialReason = cleanupReason(details.initialReason);
+    if (unconfirmedReason)
+      entry2.unconfirmedReason = unconfirmedReason;
+    if (initialReason)
+      entry2.initialReason = initialReason;
+    if (details.reason === "boot-id-changed")
+      entry2.reason = details.reason;
+  }
   process.stderr.write(JSON.stringify(entry2) + "\n");
 }
 
@@ -42282,52 +42380,53 @@ function explicitNonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
 }
 var AGY_ADAPTER_VERSION = "1";
-function unconfirmedIdentityCleanup() {
-  return { verified: false, method: "process-identity", remaining: [] };
+function unconfirmedIdentityCleanup(reason) {
+  return { verified: false, method: "process-identity", remaining: [], reason };
 }
 async function confirmCleanupByIdentity(launch, options) {
   const now = options?.now ?? Date.now;
-  const deadlineAt = options?.deadlineAt;
-  if (deadlineAt === void 0 || !Number.isFinite(deadlineAt) || deadlineAt - now() < PROCESS_LISTING_TIMEOUT_MS + 1e3) {
-    return unconfirmedIdentityCleanup();
+  const at = now();
+  const deadlineAt = options?.deadlineAt ?? -Infinity;
+  const minimumWindowMs = options?.minimumWindowMs;
+  const effectiveDeadlineAt = Math.max(Number.isFinite(deadlineAt) ? deadlineAt : -Infinity, minimumWindowMs === void 0 ? -Infinity : at + minimumWindowMs);
+  if (!Number.isFinite(effectiveDeadlineAt) || effectiveDeadlineAt - at < CLEANUP_CONFIRMATION_WINDOW_MS) {
+    return unconfirmedIdentityCleanup({ code: "confirmation-window-insufficient" });
   }
   const controller = new AbortController();
-  const abortDelayMs = Math.min(2147483647, Math.max(0, deadlineAt - 500 - now()));
+  const abortDelayMs = Math.min(2147483647, Math.max(0, effectiveDeadlineAt - 500 - at));
   const abortTimer = setTimeout(() => {
-    controller.abort();
+    controller.abort(new ProcessListingError("aborted", "Process listing aborted"));
   }, abortDelayMs);
   abortTimer.unref();
+  let abortedCleanup;
   let onAbortPromise;
   const abortPromise = new Promise((resolve2) => {
-    if (controller.signal.aborted) {
-      resolve2(unconfirmedIdentityCleanup());
-      return;
-    }
-    onAbortPromise = () => resolve2(unconfirmedIdentityCleanup());
+    onAbortPromise = () => {
+      abortedCleanup = unconfirmedIdentityCleanup({ code: "confirmation-aborted", elapsedMs: Math.max(0, Math.trunc(now() - at)) });
+      resolve2(abortedCleanup);
+    };
     controller.signal.addEventListener("abort", onAbortPromise, { once: true });
   });
   const baseList = options?.list;
-  const graceMs = Math.max(0, Math.min(options?.graceMs ?? 3e3, deadlineAt - 1e3 - now()));
+  const graceMs = Math.max(0, Math.min(options?.graceMs ?? 3e3, effectiveDeadlineAt - 1e3 - at));
   try {
     const cleanup = await Promise.race([
       reconcileLaunchIdentity(launch, {
         graceMs,
         ...options?.platform !== void 0 ? { platform: options.platform } : {},
         list: async () => {
-          if (controller.signal.aborted) {
-            throw new Error("Process listing aborted");
-          }
-          return baseList ? await baseList(controller.signal) : await listProcessIdentities({ signal: controller.signal });
+          controller.signal.throwIfAborted();
+          const identities = baseList ? await baseList(controller.signal) : await listProcessIdentities({ signal: controller.signal });
+          controller.signal.throwIfAborted();
+          return identities;
         }
-      }).catch(unconfirmedIdentityCleanup),
+      }).catch((error62) => unconfirmedIdentityCleanup(listingFailureReason(error62))),
       abortPromise
     ]);
-    return controller.signal.aborted ? unconfirmedIdentityCleanup() : cleanup;
+    return abortedCleanup ?? cleanup;
   } finally {
     clearTimeout(abortTimer);
-    if (onAbortPromise) {
-      controller.signal.removeEventListener("abort", onAbortPromise);
-    }
+    controller.signal.removeEventListener("abort", onAbortPromise);
   }
 }
 var AgyExecutionAdapter = class {
@@ -42730,6 +42829,11 @@ var AgyExecutionAdapter = class {
         }
       }
       exitCode = await closePromise;
+      const exitedAt = Date.now();
+      const terminatingAtExit = Boolean(this.terminationFromSignal(hooks) ?? standaloneTermination);
+      if (standaloneTimer)
+        clearTimeout(standaloneTimer);
+      safeInvoke(() => hooks?.onProcessExited?.());
       safeInvoke(() => checkRegistration(true));
       if (child.pid !== void 0) {
         const listObserved = process.platform === "win32" && this.options?.listProcesses ? async () => {
@@ -42745,28 +42849,37 @@ var AgyExecutionAdapter = class {
           spawnedAt,
           processGroup: isOwnedProcessGroup(child)
         }, listObserved ? { list: listObserved } : void 0);
+        const initialReason = cleanup.reason;
+        let unconfirmedReason = initialReason;
         let confirmedLater = false;
-        const terminating = Boolean(this.terminationFromSignal(hooks) ?? standaloneTermination);
         const deadlineAt = hooks?.signal ? hooks.deadlineAt?.() : standaloneDeadlineAt;
-        if (!terminating && !cleanup.verified && cleanup.remaining.length === 0) {
-          const later = await confirmCleanupByIdentity({
-            pid: child.pid,
-            start: spawnedStart,
-            spawnedAt,
-            processGroup: isOwnedProcessGroup(child)
-          }, {
-            list: this.options?.listProcesses,
-            deadlineAt
-          });
-          if (later.verified) {
-            cleanup = later;
-            confirmedLater = true;
+        if (!cleanup.verified && cleanup.remaining.length === 0) {
+          if (terminatingAtExit) {
+            unconfirmedReason = { code: "confirmation-skipped-terminated" };
+          } else {
+            const later = await confirmCleanupByIdentity({
+              pid: child.pid,
+              start: spawnedStart,
+              spawnedAt,
+              processGroup: isOwnedProcessGroup(child)
+            }, {
+              list: this.options?.listProcesses,
+              deadlineAt,
+              minimumWindowMs: CLEANUP_CONFIRMATION_WINDOW_MS
+            });
+            if (later.verified) {
+              cleanup = later;
+              confirmedLater = true;
+            }
+            unconfirmedReason = later.reason;
           }
         }
+        const cleanedAt = Date.now();
+        const afterDeadlineMs = deadlineAt === void 0 ? 0 : cleanedAt - deadlineAt;
         processCleanup = {
           verified: cleanup.verified,
           spawnedAt: new Date(spawnedAt).toISOString(),
-          checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          checkedAt: new Date(cleanedAt).toISOString(),
           remaining: cleanup.remaining.length,
           containment: this.processContainment,
           ...spawnedStart ? { start: spawnedStart } : {}
@@ -42777,7 +42890,11 @@ var AgyExecutionAdapter = class {
             verified: cleanup.verified,
             method: cleanup.method,
             remaining: cleanup.remaining.length,
-            ...confirmedLater ? { confirmedLater: true } : {}
+            ...confirmedLater ? { confirmedLater: true } : {},
+            cleanupMs: Math.max(0, cleanedAt - exitedAt),
+            ...afterDeadlineMs > 0 ? { afterDeadlineMs } : {},
+            ...!cleanup.verified && unconfirmedReason ? { unconfirmedReason } : {},
+            ...initialReason ? { initialReason } : {}
           });
         });
       }
@@ -72389,6 +72506,14 @@ var TaskManager = class {
         task2.timer = stepTimer;
       }
     };
+    const clearStepTimer = () => {
+      if (stepTimer) {
+        clearTimeout(stepTimer);
+        if (task2.timer === stepTimer)
+          task2.timer = void 0;
+        stepTimer = void 0;
+      }
+    };
     const recordFinalText = (response2, structuredOutput) => {
       if (typeof response2 === "string")
         this.captureMessages(task2, response2, "final", true);
@@ -72513,6 +72638,7 @@ var TaskManager = class {
             this.events.append(record2.taskId, "process.started", isRepair ? { pid, repair: true } : { pid });
             startStepTimer();
           },
+          onProcessExited: clearStepTimer,
           onProcessCleanup: (cleanup) => {
             const containment = cleanup.containment ?? agyLaunch?.containment ?? declaredProcessContainment(executor);
             const start = cleanup.start ?? agyLaunch?.start;
@@ -72667,12 +72793,7 @@ var TaskManager = class {
       }
       throw error62;
     } finally {
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        if (task2.timer === stepTimer)
-          task2.timer = void 0;
-        stepTimer = void 0;
-      }
+      clearStepTimer();
       if (task2.executionAbort === controller)
         task2.executionAbort = void 0;
       if (readOnlySnapshot) {
@@ -73168,9 +73289,10 @@ var TaskManager = class {
     appendMessage(task2.record, status2 === "completed" ? "final" : "error", source, status2 === "completed" ? text : (task2.record.error?.code ?? status2) + ": " + (task2.record.error?.message ?? text), resultReference(task2.record));
     this.events.append(task2.record.taskId, `task.${status2}`, task2.record.error || { exitCode: task2.record.exitCode });
   }
-  unverifiedCleanupError(taskIds) {
+  unverifiedCleanupError(taskIds, reasons) {
     const unique = [...new Set(taskIds)];
-    return new BridgeError("PROCESS_CLEANUP_UNVERIFIED", `Processes started by task ${unique.join(", ")} may still be running; discard the task (black_gravity_discard) to release this copy`);
+    const details = reasons?.map(({ taskId, reason: { code, cause, elapsedMs } }) => `${taskId}=${code}${cause === void 0 ? "" : `/${cause}`}${elapsedMs === void 0 ? "" : ` ${elapsedMs}ms`}`).join(", ");
+    return new BridgeError("PROCESS_CLEANUP_UNVERIFIED", `Processes started by task ${unique.join(", ")} may still be running; discard the task (black_gravity_discard) to release this copy` + (details ? ` [cleanup: ${details}]` : ""));
   }
   assertNoUnconfirmedUntrackedLaunch(copyDirectory) {
     const copyKey = workspaceCopyLockPath(copyDirectory);
@@ -73181,7 +73303,7 @@ var TaskManager = class {
       }
     }
     if (blockingTaskIds.length > 0) {
-      throw this.unverifiedCleanupError(blockingTaskIds);
+      throw this.unverifiedCleanupError(blockingTaskIds, blockingTaskIds.map((taskId) => ({ taskId, reason: { code: "untracked-launch" } })));
     }
   }
   rebootCleanupProof(task2) {
@@ -73272,9 +73394,9 @@ var TaskManager = class {
       };
     }
     if (marker && marker.entries.length > 0) {
-      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, marker);
-      if (blockingTaskIds.length)
-        return { confirmed: false, blockingTaskIds };
+      const blocked = await this.reconcileTrackedCleanupEntries(project, marker);
+      if (blocked.length)
+        return { confirmed: false, blockingTaskIds: blocked.map((item) => item.taskId) };
     }
     const stillUnconfirmed = unconfirmedTasks.filter((candidate) => candidate.record.processCleanup?.verified === false && this.tasks.get(candidate.record.taskId)?.record.processCleanup?.verified !== true);
     const failedRecordIds = [];
@@ -73531,18 +73653,18 @@ var TaskManager = class {
     }
   }
   async reconcileTrackedCleanupEntries(project, marker) {
-    const untrackedEntries = marker.entries.filter((entry2) => this.entryContainment(entry2) !== "tracked");
+    const untrackedEntries = this.untrackedCleanupEntries(marker);
     if (untrackedEntries.length)
-      return untrackedEntries.map((entry2) => entry2.taskId);
+      return untrackedEntries;
     const taskIds = [...new Set(marker.entries.map((entry2) => entry2.taskId))];
     const owners = /* @__PURE__ */ new Map();
     for (const taskId of taskIds) {
       const owner = this.state.readTaskOwner(taskId);
       if (owner && !this.canWriteOwner(owner))
-        return [taskId];
+        return [{ taskId, reason: { code: "foreign-owner" } }];
       owners.set(taskId, owner);
     }
-    const failedTaskIds = [];
+    const blocked = [];
     for (const entry2 of marker.entries) {
       const launch = {
         pid: entry2.pid,
@@ -73550,24 +73672,41 @@ var TaskManager = class {
         spawnedAt: Date.parse(entry2.spawnedAt),
         processGroup: process.platform !== "win32"
       };
-      const verified = entry2.provider === "windows-processcontainer" ? entry2.processContainerStorage !== void 0 && await recoverProcessContainer(launch, this.config.stateDirectory, entry2.processContainerStorage).catch(() => false) : (await reconcileLaunchIdentity(launch)).verified;
-      if (!verified)
-        failedTaskIds.push(entry2.taskId);
+      let reason;
+      if (entry2.provider !== "windows-processcontainer") {
+        const cleanup = await reconcileLaunchIdentity(launch);
+        if (!cleanup.verified)
+          reason = cleanup.reason ?? { code: "listing-failed", cause: "other" };
+      } else if (entry2.processContainerStorage === void 0) {
+        reason = { code: "processcontainer-storage-missing" };
+      } else {
+        try {
+          if (!await recoverProcessContainer(launch, this.config.stateDirectory, entry2.processContainerStorage)) {
+            reason = { code: "processcontainer-unconfirmed", cause: "not-ended" };
+          }
+        } catch {
+          reason = { code: "processcontainer-unconfirmed", cause: "error" };
+        }
+      }
+      if (reason)
+        blocked.push({ taskId: entry2.taskId, reason });
     }
-    if (failedTaskIds.length)
-      return failedTaskIds;
+    if (blocked.length)
+      return blocked;
     const release = this.lockTaskSnapshots(taskIds, true);
     if (!release)
-      return taskIds;
+      return taskIds.map((taskId) => ({ taskId, reason: { code: "snapshot-lock-unavailable" } }));
     try {
       for (const taskId of taskIds) {
         const expected = owners.get(taskId);
         const current = this.state.readTaskOwner(taskId);
-        if (current ? !expected || !sameTaskOwner(expected, current) || !this.canWriteOwner(current) : expected !== void 0)
-          return [taskId];
+        if (current ? !expected || !sameTaskOwner(expected, current) || !this.canWriteOwner(current) : expected !== void 0) {
+          return [{ taskId, reason: { code: "owner-changed" } }];
+        }
         const task2 = this.tasks.get(taskId);
-        if (task2?.record.processCleanup?.verified === false && !this.checkTaskWritable(task2))
-          return [taskId];
+        if (task2?.record.processCleanup?.verified === false && !this.checkTaskWritable(task2)) {
+          return [{ taskId, reason: { code: "task-not-writable" } }];
+        }
       }
       for (const taskId of taskIds)
         this.recordVerifiedCleanup(taskId);
@@ -73576,6 +73715,9 @@ var TaskManager = class {
     } finally {
       release();
     }
+  }
+  untrackedCleanupEntries(marker) {
+    return marker.entries.filter((entry2) => this.entryContainment(entry2) !== "tracked").map(({ taskId }) => ({ taskId, reason: { code: "untracked-entry" } }));
   }
   async assertCopyCleanupConfirmed(project, options) {
     if (!options?.allowMissingCopy) {
@@ -73589,9 +73731,9 @@ var TaskManager = class {
     const marker = readProcessCleanupMarkerSync(project);
     if (!marker || marker.entries.length === 0)
       return;
-    const untrackedEntries = marker.entries.filter((entry2) => this.entryContainment(entry2) !== "tracked");
+    const untrackedEntries = this.untrackedCleanupEntries(marker);
     if (untrackedEntries.length > 0) {
-      throw this.unverifiedCleanupError(untrackedEntries.map((entry2) => entry2.taskId));
+      throw this.unverifiedCleanupError(untrackedEntries.map((entry2) => entry2.taskId), untrackedEntries);
     }
     const copyKey = this.projectKey(project);
     const hasNonTerminal = [...this.tasks.values()].some((task2) => task2.project && this.projectKey(task2.project) === copyKey && task2.record.taskId !== options?.excludeTaskId && !terminal3.has(task2.record.status));
@@ -73607,9 +73749,9 @@ var TaskManager = class {
       const freshMarker = options?.lockHeld ? marker : readProcessCleanupMarkerSync(project);
       if (!freshMarker || freshMarker.entries.length === 0)
         return;
-      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, freshMarker);
-      if (blockingTaskIds.length)
-        throw this.unverifiedCleanupError(blockingTaskIds);
+      const blocked = await this.reconcileTrackedCleanupEntries(project, freshMarker);
+      if (blocked.length)
+        throw this.unverifiedCleanupError(blocked.map((item) => item.taskId), blocked);
     } finally {
       release?.();
       if (!options?.lockHeld)

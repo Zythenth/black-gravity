@@ -83,7 +83,7 @@ The default copy limits are 10,000 files and 256 MiB (`MAX_COPY_FILES` and `MAX_
 
 ### Running tests without Docker
 
-Call `black_gravity_test` with `taskId`, `expectedSha256` and `command: { executable, args }`. It starts a continuation in the same copy and returns another `taskId`. Follow that ID through events and result, and review and integrate the latest task. `retries` defaults to 0 and accepts up to three explicitly requested repair attempts. `timeoutSeconds` defaults to 600.
+Call `black_gravity_test` with `taskId`, `expectedSha256` and `command: { executable, args }`. It starts a continuation in the same copy and returns another `taskId`. Follow that ID through events and result, and review and integrate the latest task. `retries` defaults to 0 and accepts up to three explicitly requested repair attempts. `timeoutSeconds` defaults to 600. The native test deadline includes preparation and still applies during repair cleanup.
 
 After a Windows infrastructure failure, an explicit `black_gravity_test` can create a new attempt after native lease recovery. The failed receipt is retained. The retry requires the current preview and hash and is refused during active execution or incomplete recovery. CLI sessions cancelled, expired or failed due to model errors are ineligible.
 

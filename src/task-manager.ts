@@ -26,7 +26,7 @@ import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeE
 import { OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
-import { currentTaskOwner, launchEndedByReboot, readBootId, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
+import { currentTaskOwner, launchEndedByReboot, readBootId, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type ProcessCleanupReason, type TaskOwner } from './process-tree.js';
 import { sanitizePayload } from './payload-safety.js';
 import { providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
 import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
@@ -5271,6 +5271,13 @@ export class TaskManager {
         task.timer = stepTimer;
       }
     };
+    const clearStepTimer = () => {
+      if (stepTimer) {
+        clearTimeout(stepTimer);
+        if (task.timer === stepTimer) task.timer = undefined;
+        stepTimer = undefined;
+      }
+    };
     const recordFinalText = (response: unknown, structuredOutput: unknown) => {
       if (typeof response === 'string') this.captureMessages(task, response, 'final', true);
       if (structuredOutput && typeof structuredOutput === 'object' && typeof (structuredOutput as { summary?: unknown }).summary === 'string') {
@@ -5386,6 +5393,7 @@ export class TaskManager {
             this.events.append(record.taskId, 'process.started', isRepair ? { pid, repair: true } : { pid });
             startStepTimer();
           },
+          onProcessExited: clearStepTimer,
           onProcessCleanup: cleanup => {
             const containment = cleanup.containment ?? agyLaunch?.containment ?? declaredProcessContainment(executor);
             const start = cleanup.start ?? agyLaunch?.start;
@@ -5535,11 +5543,7 @@ export class TaskManager {
       }
       throw error;
     } finally {
-      if (stepTimer) {
-        clearTimeout(stepTimer);
-        if (task.timer === stepTimer) task.timer = undefined;
-        stepTimer = undefined;
-      }
+      clearStepTimer();
       if (task.executionAbort === controller) task.executionAbort = undefined;
       if (readOnlySnapshot) {
         try {
@@ -6061,11 +6065,18 @@ export class TaskManager {
     this.events.append(task.record.taskId, `task.${status}`, task.record.error || { exitCode: task.record.exitCode });
   }
 
-  private unverifiedCleanupError(taskIds: readonly string[]): BridgeError {
+  private unverifiedCleanupError(
+    taskIds: readonly string[],
+    reasons?: readonly { taskId: string; reason: ProcessCleanupReason }[],
+  ): BridgeError {
     const unique = [...new Set(taskIds)];
+    const details = reasons?.map(({ taskId, reason: { code, cause, elapsedMs } }) =>
+      `${taskId}=${code}${cause === undefined ? '' : `/${cause}`}${elapsedMs === undefined ? '' : ` ${elapsedMs}ms`}`,
+    ).join(', ');
     return new BridgeError(
       'PROCESS_CLEANUP_UNVERIFIED',
-      `Processes started by task ${unique.join(', ')} may still be running; discard the task (black_gravity_discard) to release this copy`,
+      `Processes started by task ${unique.join(', ')} may still be running; discard the task (black_gravity_discard) to release this copy` +
+        (details ? ` [cleanup: ${details}]` : ''),
     );
   }
 
@@ -6078,7 +6089,7 @@ export class TaskManager {
       }
     }
     if (blockingTaskIds.length > 0) {
-      throw this.unverifiedCleanupError(blockingTaskIds);
+      throw this.unverifiedCleanupError(blockingTaskIds, blockingTaskIds.map(taskId => ({ taskId, reason: { code: 'untracked-launch' } })));
     }
   }
 
@@ -6176,8 +6187,8 @@ export class TaskManager {
       };
     }
     if (marker && marker.entries.length > 0) {
-      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, marker);
-      if (blockingTaskIds.length) return { confirmed: false, blockingTaskIds };
+      const blocked = await this.reconcileTrackedCleanupEntries(project, marker);
+      if (blocked.length) return { confirmed: false, blockingTaskIds: blocked.map(item => item.taskId) };
     }
     const stillUnconfirmed = unconfirmedTasks.filter(candidate =>
       candidate.record.processCleanup?.verified === false &&
@@ -6514,17 +6525,17 @@ export class TaskManager {
   private async reconcileTrackedCleanupEntries(
     project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>,
     marker: ProcessCleanupMarker,
-  ): Promise<string[]> {
-    const untrackedEntries = marker.entries.filter(entry => this.entryContainment(entry) !== 'tracked');
-    if (untrackedEntries.length) return untrackedEntries.map(entry => entry.taskId);
+  ): Promise<{ taskId: string; reason: ProcessCleanupReason }[]> {
+    const untrackedEntries = this.untrackedCleanupEntries(marker);
+    if (untrackedEntries.length) return untrackedEntries;
     const taskIds = [...new Set(marker.entries.map(entry => entry.taskId))];
     const owners = new Map<string, TaskOwner | undefined>();
     for (const taskId of taskIds) {
       const owner = this.state.readTaskOwner(taskId);
-      if (owner && !this.canWriteOwner(owner)) return [taskId];
+      if (owner && !this.canWriteOwner(owner)) return [{ taskId, reason: { code: 'foreign-owner' } }];
       owners.set(taskId, owner);
     }
-    const failedTaskIds: string[] = [];
+    const blocked: { taskId: string; reason: ProcessCleanupReason }[] = [];
     for (const entry of marker.entries) {
       const launch = {
         pid: entry.pid,
@@ -6532,27 +6543,47 @@ export class TaskManager {
         spawnedAt: Date.parse(entry.spawnedAt),
         processGroup: process.platform !== 'win32',
       };
-      const verified = entry.provider === 'windows-processcontainer'
-        ? entry.processContainerStorage !== undefined &&
-          await recoverProcessContainer(launch, this.config.stateDirectory, entry.processContainerStorage).catch(() => false)
-        : (await reconcileLaunchIdentity(launch)).verified;
-      if (!verified) failedTaskIds.push(entry.taskId);
+      let reason: ProcessCleanupReason | undefined;
+      if (entry.provider !== 'windows-processcontainer') {
+        const cleanup = await reconcileLaunchIdentity(launch);
+        if (!cleanup.verified) reason = cleanup.reason ?? { code: 'listing-failed', cause: 'other' };
+      } else if (entry.processContainerStorage === undefined) {
+        reason = { code: 'processcontainer-storage-missing' };
+      } else {
+        try {
+          if (!await recoverProcessContainer(launch, this.config.stateDirectory, entry.processContainerStorage)) {
+            reason = { code: 'processcontainer-unconfirmed', cause: 'not-ended' };
+          }
+        } catch {
+          reason = { code: 'processcontainer-unconfirmed', cause: 'error' };
+        }
+      }
+      if (reason) blocked.push({ taskId: entry.taskId, reason });
     }
-    if (failedTaskIds.length) return failedTaskIds;
+    if (blocked.length) return blocked;
     const release = this.lockTaskSnapshots(taskIds, true);
-    if (!release) return taskIds;
+    if (!release) return taskIds.map(taskId => ({ taskId, reason: { code: 'snapshot-lock-unavailable' } }));
     try {
       for (const taskId of taskIds) {
         const expected = owners.get(taskId);
         const current = this.state.readTaskOwner(taskId);
-        if (current ? !expected || !sameTaskOwner(expected, current) || !this.canWriteOwner(current) : expected !== undefined) return [taskId];
+        if (current ? !expected || !sameTaskOwner(expected, current) || !this.canWriteOwner(current) : expected !== undefined) {
+          return [{ taskId, reason: { code: 'owner-changed' } }];
+        }
         const task = this.tasks.get(taskId);
-        if (task?.record.processCleanup?.verified === false && !this.checkTaskWritable(task)) return [taskId];
+        if (task?.record.processCleanup?.verified === false && !this.checkTaskWritable(task)) {
+          return [{ taskId, reason: { code: 'task-not-writable' } }];
+        }
       }
       for (const taskId of taskIds) this.recordVerifiedCleanup(taskId);
       removeProcessCleanupMarkerEntriesSync(project, marker.entries.map(entry => entry.launchId));
       return [];
     } finally { release(); }
+  }
+
+  private untrackedCleanupEntries(marker: ProcessCleanupMarker): { taskId: string; reason: ProcessCleanupReason }[] {
+    return marker.entries.filter(entry => this.entryContainment(entry) !== 'tracked')
+      .map(({ taskId }) => ({ taskId, reason: { code: 'untracked-entry' } }));
   }
 
   private async assertCopyCleanupConfirmed(
@@ -6570,9 +6601,9 @@ export class TaskManager {
     const marker = readProcessCleanupMarkerSync(project);
     if (!marker || marker.entries.length === 0) return;
 
-    const untrackedEntries = marker.entries.filter(entry => this.entryContainment(entry) !== 'tracked');
+    const untrackedEntries = this.untrackedCleanupEntries(marker);
     if (untrackedEntries.length > 0) {
-      throw this.unverifiedCleanupError(untrackedEntries.map(entry => entry.taskId));
+      throw this.unverifiedCleanupError(untrackedEntries.map(entry => entry.taskId), untrackedEntries);
     }
 
     const copyKey = this.projectKey(project);
@@ -6593,8 +6624,8 @@ export class TaskManager {
       if (!options?.lockHeld) release = this.state.acquire(this.projectLock(project));
       const freshMarker = options?.lockHeld ? marker : readProcessCleanupMarkerSync(project);
       if (!freshMarker || freshMarker.entries.length === 0) return;
-      const blockingTaskIds = await this.reconcileTrackedCleanupEntries(project, freshMarker);
-      if (blockingTaskIds.length) throw this.unverifiedCleanupError(blockingTaskIds);
+      const blocked = await this.reconcileTrackedCleanupEntries(project, freshMarker);
+      if (blocked.length) throw this.unverifiedCleanupError(blocked.map(item => item.taskId), blocked);
     } finally {
       release?.();
       if (!options?.lockHeld) this.busyProjects.delete(copyKey);

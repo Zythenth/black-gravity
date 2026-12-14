@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An `agy` task whose process closes on time no longer times out during cleanup. If the first check observes no remaining processes but cannot confirm cleanup, confirmation by identity gets a window of about 16 seconds. Cleanup events and logs report why a check did not confirm, and a blocked preview includes the reason in `PROCESS_CLEANUP_UNVERIFIED`.
+
 - Windows process listings no longer report their own PowerShell process, or the helpers it starts after itself, as live processes. When Windows reuses a finished workload's PID for the listing itself, ProcessContainer and process-tree cleanup no longer stay unverified with a spurious `PROCESS_CLEANUP_UNVERIFIED`. Processes whose relation to the listing cannot be proven stay listed, including older processes whose parent PID was reused and processes without a creation time; a third party that reuses the workload PID still keeps cleanup unverified.
 
 - A contained OpenCode task interrupted by a Linux machine restart no longer blocks its copy with `PROCESS_CLEANUP_UNVERIFIED`. When the recorded launch carries a valid boot ID and the current boot ID is valid and different, preview, resume, discard, retention cleanup and eviction confirm its cleanup, remove its matching marker entries and record a `process.cleanup` event with `reason: "boot-id-changed"`. Same-boot results, unreadable or missing boot IDs, tasks owned by another server and pending ProcessContainer cleanup still refuse. Tracked launches, Windows and macOS are unchanged.

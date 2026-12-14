@@ -12,6 +12,8 @@
   ["bridge", 121893, 763487],
   ["capability-registry", 1609, 2195],
   ["chunks", 130, 154],
+  ["cleanup-reason", 4500, 14000],
+  ["cleanup-window", 11000, 65000],
   ["cli-environment", 196, 320],
   ["copy-presence", 10899, 62978],
   ["craft-runtime", 6540, 62620],

@@ -2,7 +2,16 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileTimeToMilliseconds, readWindowsProcessListing, windowsProcessListingScript, withoutListingObserver } from './windows-process-listing.js';
+import {
+  fileTimeToMilliseconds,
+  processListingCauses,
+  ProcessListingError,
+  readWindowsProcessListing,
+  windowsProcessListingScript,
+  withoutListingObserver,
+} from './windows-process-listing.js';
+
+export { processListingCauses, ProcessListingError, type ProcessListingCause } from './windows-process-listing.js';
 
 export interface ObservedProcess {
   pid: number;
@@ -20,6 +29,26 @@ export interface ProcessCleanup {
   verified: boolean;
   method: 'process-group' | 'windows-snapshot' | 'process-tree' | 'process-identity';
   remaining: ObservedProcess[];
+  reason?: ProcessCleanupReason;
+}
+
+export const processCleanupCauses = [...processListingCauses, 'not-ended', 'error'] as const;
+export type ProcessCleanupCause = typeof processCleanupCauses[number];
+
+export const processCleanupCodes = [
+  'listing-failed', 'start-missing', 'pid-alive', 'windows-leftovers', 'processes-remaining',
+  'process-group-alive', 'pid-unavailable', 'spawned-at-invalid', 'start-unparseable',
+  'boot-id-unavailable', 'confirmation-window-insufficient', 'confirmation-aborted',
+  'confirmation-skipped-terminated', 'untracked-entry', 'untracked-launch', 'foreign-owner',
+  'snapshot-lock-unavailable', 'owner-changed', 'task-not-writable',
+  'processcontainer-storage-missing', 'processcontainer-unconfirmed',
+] as const;
+export type ProcessCleanupCode = typeof processCleanupCodes[number];
+
+export interface ProcessCleanupReason {
+  code: ProcessCleanupCode;
+  cause?: ProcessCleanupCause;
+  elapsedMs?: number;
 }
 
 export interface RecordedLaunch {
@@ -30,9 +59,19 @@ export interface RecordedLaunch {
 }
 
 export const PROCESS_LISTING_TIMEOUT_MS = 15_000;
+export const CLEANUP_CONFIRMATION_WINDOW_MS = PROCESS_LISTING_TIMEOUT_MS + 1000;
 
-function abortListingError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error('Process listing aborted');
+export function listingFailureReason(error: unknown): ProcessCleanupReason {
+  const cause = error instanceof ProcessListingError && processListingCauses.includes(error.cause) ? error.cause : 'other';
+  return { code: 'listing-failed', cause };
+}
+
+function abortListingError(signal: AbortSignal): ProcessListingError {
+  return new ProcessListingError('aborted', signal.reason instanceof Error ? signal.reason.message : 'Process listing aborted');
+}
+
+function spawnListingError(error: unknown): ProcessListingError {
+  return new ProcessListingError('spawn-error', error instanceof Error ? error.message : String(error));
 }
 
 function runBoundedCommand(
@@ -54,13 +93,13 @@ function runBoundedCommand(
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
-      reject(err);
+      reject(spawnListingError(err));
       return;
     }
 
     let settled = false;
     const timer = setTimeout(() => {
-      fail(new Error('Process listing timed out after 15s'));
+      fail(new ProcessListingError('timeout', 'Process listing timed out after 15s'));
     }, PROCESS_LISTING_TIMEOUT_MS);
     timer.unref();
 
@@ -87,7 +126,7 @@ function runBoundedCommand(
       child.stdout.on('data', (chunk: Buffer) => {
         totalBytes += chunk.length;
         if (totalBytes > MAX_STDOUT_BYTES) {
-          fail(new Error('Process listing stdout exceeded 16 MiB'));
+          fail(new ProcessListingError('output-limit', 'Process listing stdout exceeded 16 MiB'));
           return;
         }
         chunks.push(chunk);
@@ -99,7 +138,7 @@ function runBoundedCommand(
     }
 
     child.on('error', (err) => {
-      fail(err);
+      fail(spawnListingError(err));
     });
 
     child.on('close', (code) => {
@@ -108,7 +147,7 @@ function runBoundedCommand(
       if (settled) return;
       settled = true;
       if (code !== 0) {
-        reject(new Error(`Process listing exited with code ${code}`));
+        reject(new ProcessListingError('exit-code', `Process listing exited with code ${code}`));
         return;
       }
       resolve(Buffer.concat(chunks).toString('utf8'));
@@ -555,7 +594,7 @@ export async function reconcileOwnedProcesses(
 
   if (process.platform === 'win32') {
     if (typeof root.pid !== 'number' || root.pid <= 0) {
-      return { verified: false, method: 'windows-snapshot', remaining: [] };
+      return { verified: false, method: 'windows-snapshot', remaining: [], reason: { code: 'pid-unavailable' } };
     }
 
     const list = options?.list ?? listWindowsProcesses;
@@ -563,8 +602,8 @@ export async function reconcileOwnedProcesses(
     try {
       const snapshot = await list();
       targets = ownedProcesses(snapshot, root.pid, root.spawnedAt);
-    } catch {
-      return { verified: false, method: 'windows-snapshot', remaining: [] };
+    } catch (error) {
+      return { verified: false, method: 'windows-snapshot', remaining: [], reason: listingFailureReason(error) };
     }
 
     if (targets.length === 0) {
@@ -586,8 +625,8 @@ export async function reconcileOwnedProcesses(
       let currentList: ObservedProcess[];
       try {
         currentList = await list();
-      } catch {
-        return { verified: false, method: 'windows-snapshot', remaining };
+      } catch (error) {
+        return { verified: false, method: 'windows-snapshot', remaining, reason: listingFailureReason(error) };
       }
       remaining = targets.filter(target =>
         currentList.some(p => p.pid === target.pid && Math.abs(p.createdAt - target.createdAt) <= 1)
@@ -597,12 +636,12 @@ export async function reconcileOwnedProcesses(
       }
     } while (Date.now() < deadline);
 
-    return { verified: false, method: 'windows-snapshot', remaining };
+    return { verified: false, method: 'windows-snapshot', remaining, reason: { code: 'processes-remaining' } };
   }
 
   // POSIX
   if (typeof root.pid !== 'number' || root.pid <= 0) {
-    return { verified: false, method: 'process-group', remaining: [] };
+    return { verified: false, method: 'process-group', remaining: [], reason: { code: 'pid-unavailable' } };
   }
 
   const target = root.processGroup ? -root.pid : root.pid;
@@ -628,7 +667,8 @@ export async function reconcileOwnedProcesses(
     }
   } while (Date.now() < deadline);
 
-  return { verified: !isProcessAlive(target), method: 'process-group', remaining: [] };
+  if (!isProcessAlive(target)) return { verified: true, method: 'process-group', remaining: [] };
+  return { verified: false, method: 'process-group', remaining: [], reason: { code: 'process-group-alive' } };
 }
 
 export async function reconcileTrackedProcesses(
@@ -771,7 +811,7 @@ export async function reconcileLaunchIdentity(
 ): Promise<ProcessCleanup> {
   const pid = launch.pid;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1) {
-    return { verified: false, method: 'process-identity', remaining: [] };
+    return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'pid-unavailable' } };
   }
 
   const graceMs = options?.graceMs ?? 3000;
@@ -785,7 +825,7 @@ export async function reconcileLaunchIdentity(
   const bootId = options?.bootId ?? readBootId;
 
   if (platform !== 'linux' && !Number.isFinite(launch.spawnedAt)) {
-    return { verified: false, method: 'process-identity', remaining: [] };
+    return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'spawned-at-invalid' } };
   }
 
   let matchLaunch = launch;
@@ -794,11 +834,11 @@ export async function reconcileLaunchIdentity(
     // conversely, a different boot ID proves every process from that launch already ended.
     const parsed = LINUX_START_RE.exec(launch.start);
     if (!parsed) {
-      return { verified: false, method: 'process-identity', remaining: [] };
+      return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'start-unparseable' } };
     }
     const currentBoot = bootId();
     if (!currentBoot) {
-      return { verified: false, method: 'process-identity', remaining: [] };
+      return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'boot-id-unavailable' } };
     }
     if (parsed[1] !== currentBoot) {
       return { verified: true, method: 'process-identity', remaining: [] };
@@ -809,8 +849,8 @@ export async function reconcileLaunchIdentity(
   let initial: ProcessIdentity[];
   try {
     initial = await list();
-  } catch {
-    return { verified: false, method: 'process-identity', remaining: [] };
+  } catch (error) {
+    return { verified: false, method: 'process-identity', remaining: [], reason: listingFailureReason(error) };
   }
 
   const isPosixGroupAlive = (): boolean => {
@@ -877,8 +917,8 @@ export async function reconcileLaunchIdentity(
         let currentList: ProcessIdentity[];
         try {
           currentList = await list();
-        } catch {
-          return { verified: false, method: 'process-identity', remaining: remaining.map(toObservedProcess) };
+        } catch (error) {
+          return { verified: false, method: 'process-identity', remaining: remaining.map(toObservedProcess), reason: listingFailureReason(error) };
         }
 
         const currentByKey = new Map<string, ProcessIdentity>();
@@ -939,27 +979,38 @@ export async function reconcileLaunchIdentity(
         }
       } while (Date.now() < deadline);
 
-      return { verified: false, method: 'process-identity', remaining: remaining.map(toObservedProcess) };
+      return {
+        verified: false,
+        method: 'process-identity',
+        remaining: remaining.map(toObservedProcess),
+        reason: { code: remaining.length === 0 ? 'process-group-alive' : 'pid-alive' },
+      };
     }
 
     if (!launchHasIdentity(matchLaunch, platform)) {
-      return { verified: false, method: 'process-identity', remaining: [] };
+      return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'start-missing' } };
     }
 
     // Identity mismatch means the PID was reused; never signal the new process.
     if (platform !== 'win32') {
-      return { verified: launch.processGroup, method: 'process-identity', remaining: [] };
+      return {
+        verified: launch.processGroup,
+        method: 'process-identity',
+        remaining: [],
+        ...(!launch.processGroup ? { reason: { code: 'pid-alive' as const } } : {}),
+      };
     }
 
     const rootCreatedAt = parseNumericStart(root.start);
     if (rootCreatedAt === undefined) {
-      return { verified: false, method: 'process-identity', remaining: [] };
+      return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'start-unparseable' } };
     }
     const leftovers = windowsLeftovers(initial, pid, launch.spawnedAt - 2000, rootCreatedAt);
     return {
       verified: leftovers.length === 0,
       method: 'process-identity',
       remaining: leftovers.map(toObservedProcess),
+      ...(leftovers.length ? { reason: { code: 'windows-leftovers' as const } } : {}),
     };
   }
 
@@ -970,6 +1021,7 @@ export async function reconcileLaunchIdentity(
       verified: leftovers.length === 0,
       method: 'process-identity',
       remaining: leftovers.map(toObservedProcess),
+      ...(leftovers.length ? { reason: { code: 'windows-leftovers' as const } } : {}),
     };
   }
 
@@ -978,5 +1030,5 @@ export async function reconcileLaunchIdentity(
     return { verified: true, method: 'process-identity', remaining: [] };
   }
 
-  return { verified: false, method: 'process-identity', remaining: [] };
+  return { verified: false, method: 'process-identity', remaining: [], reason: { code: 'process-group-alive' } };
 }

@@ -135,6 +135,8 @@ Mantenha o projeto, o estado do bridge e os dados nativos em diretórios separad
 
 Quando `BRIDGE_TEST_EXECUTOR` não está definido no Linux, `black_gravity_test` usa `linux-bwrap` apenas se a detecção inicial encontrar o `bwrap` e aprovar o teste de user namespace; caso contrário permanece em `agy` (também selecionável explicitamente com `BRIDGE_TEST_EXECUTOR=agy`).
 
+O prazo dos testes nativos inclui o preparo. Para uma tarefa do `agy` cujo processo fechou no prazo, a limpeza não gera `timeout`: a tarefa pode terminar cerca de 16 segundos depois do prazo enquanto confirma a limpeza. Se a confirmação falhar, o motivo aparece em `process.cleanup` e, quando a prévia for bloqueada, na mensagem de `PROCESS_CLEANUP_UNVERIFIED`.
+
 Use o pacote da distribuição se ele fornecer uma versão funcional do Bubblewrap. Para escrita com OpenCode, use os comandos abaixo somente se a versão instalada oferecer montagens de overlay e o host conseguir realizá-las. Consultar a versão ou `--help` não basta para confirmar o suporte à montagem. Sem Bubblewrap funcionando, `black_gravity_test` permanece em `agy` quando `BRIDGE_TEST_EXECUTOR` não está definido.
 
 ```bash

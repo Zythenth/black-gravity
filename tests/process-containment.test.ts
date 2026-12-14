@@ -1296,7 +1296,7 @@ test('C8) a launch recorded with an unreadable boot stays unconfirmed without si
   }
 });
 
-test('C9) a slow process listing with an almost exhausted deadline never extends the task', async t => {
+test('C9) a slow process listing with a nearly exhausted deadline gets its own bounded confirmation window', async t => {
   // (a) Platform-independent unit checks for deadline gating and abort timing.
   {
     let listCalls = 0;
@@ -1367,46 +1367,37 @@ test('C9) a slow process listing with an almost exhausted deadline never extends
     assert.equal(discovery.installed, true, discovery.error ?? 'mock agy was not discovered');
 
     const timeoutSeconds = 20;
-    let taskId: string | undefined;
-    let listCalls = 0;
-    const fallbackStartedAt = Date.now();
-    let tasks!: TaskManager;
+    let confirmationCalls = 0;
+    let offset = 0;
+    const realNow = Date.now;
+    st.mock.method(Date, 'now', () => realNow() + offset);
 
     const agyAdapter = new AgyExecutionAdapter(cli, ws.config, undefined, {
       listProcesses: async signal => {
-        listCalls += 1;
-        if (listCalls === 1) {
-          const startedEvent = taskId
-            ? tasks.readEvents(taskId).events.find(event => event.type === 'process.started')
-            : undefined;
-          const startedMs = startedEvent ? Date.parse(startedEvent.timestamp) : fallbackStartedAt;
-          const approxDeadlineAt = startedMs + timeoutSeconds * 1000;
-          const waitMs = Math.max(0, approxDeadlineAt - 2000 - Date.now());
-          await new Promise(resolve => setTimeout(resolve, waitMs));
+        if (!signal) {
+          offset = (timeoutSeconds - 2) * 1000;
           throw new Error('simulated slow post-exit Windows snapshot failure');
         }
-        return await new Promise<ProcessIdentity[]>((_, reject) => {
-          if (!signal) return;
-          if (signal.aborted) {
-            reject(new Error('Process listing aborted'));
-            return;
-          }
-          signal.addEventListener('abort', () => reject(new Error('Process listing aborted')), { once: true });
-        });
+        confirmationCalls += 1;
+        throw new Error('simulated confirmation listing failure');
       },
     });
 
-    tasks = ws.track(new TaskManager(cli, ws.config, agyAdapter));
+    const tasks = ws.track(new TaskManager(cli, ws.config, agyAdapter));
     const queued = await tasks.run({
       prompt: 'write:c9-win32',
       workingDirectory: ws.repoDir,
       mode: 'write',
       timeoutSeconds,
     });
-    taskId = queued.taskId;
     const completed = await waitForTask(tasks, queued.taskId);
 
     assert.equal(completed.status, 'completed');
     assert.equal(completed.processCleanup?.verified, false);
+    assert.equal(confirmationCalls, 1);
+    const cleanup = tasks.readEvents(queued.taskId).events.find(event => event.type === 'process.cleanup');
+    assert.deepEqual((cleanup?.data as { unconfirmedReason?: unknown } | undefined)?.unconfirmedReason, {
+      code: 'listing-failed', cause: 'other',
+    });
   });
 });
