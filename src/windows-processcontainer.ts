@@ -187,6 +187,7 @@ export function windowsPowerShellModulePath(root: string): string {
 }
 
 let nativeWindowsX64: boolean | undefined;
+const inspectPhase = /^BG_MXC_INSPECT_PHASE (start|cim|authenticode|version)\r?(?:\n|$)/gm;
 
 export async function inspectWindows(root: string, input: { node: string; architecture: boolean } | { orphanLogArgument: string } | { listProcesses: true },
   signal?: AbortSignal,
@@ -205,21 +206,38 @@ export async function inspectWindows(root: string, input: { node: string; archit
       }
       'absent'; exit
     }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE start')
     if ($inputData.architecture) {
+      [Console]::WriteLine('BG_MXC_INSPECT_PHASE cim')
       try { $processors = @(Get-CimInstance Win32_Processor) }
       catch { 'architecture-unverified'; exit }
       if ($processors.Count -eq 0) { 'architecture-unverified'; exit }
       if (@($processors | Where-Object { $_.Architecture -ne 9 }).Count -ne 0) { 'unsupported'; exit }
     }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE authenticode')
     if ((Get-AuthenticodeSignature -LiteralPath $inputData.node).Status -ne 'Valid') { 'unsigned'; exit }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE version')
     (Get-Item -LiteralPath $inputData.node).VersionInfo.ProductVersion
   `;
   const cwd = path.win32.join(root, 'System32');
   const executable = path.win32.join(cwd, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const { stdout } = await run(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-    { cwd, encoding: 'utf8', env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input) },
-      windowsHide: true, timeout: 15000, maxBuffer: 'listProcesses' in input ? 16 * 1024 * 1024 : 8192, signal });
-  return stdout.trim();
+  const startedAt = performance.now();
+  try {
+    const { stdout } = await run(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { cwd, encoding: 'utf8', env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input) },
+        windowsHide: true, timeout: 15000, maxBuffer: 'listProcesses' in input ? 16 * 1024 * 1024 : 8192, signal });
+    return ('node' in input ? stdout.replace(inspectPhase, '') : stdout).trim();
+  } catch (error) {
+    if (!('node' in input)) throw error;
+    const elapsedMs = Math.trunc(performance.now() - startedAt);
+    assertRunning(signal);
+    const failure = error as (ExecFileException & { stdout?: string }) | undefined;
+    const phase = typeof failure?.stdout === 'string' ? [...failure.stdout.matchAll(inspectPhase)].at(-1)?.[1] : undefined;
+    const message = failure?.killed && failure.signal === 'SIGTERM'
+      ? 'Windows PowerShell timed out while verifying system Node.js'
+      : 'Could not verify system Node.js; check Windows PowerShell and the Node.js installation';
+    throw new BridgeError('WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE', `${message} [inspect: ${phase ? `phase=${phase} ` : ''}elapsedMs=${elapsedMs}]`);
+  }
 }
 
 async function inspectProcessContainerProcesses(signal?: AbortSignal): Promise<string> {
@@ -300,17 +318,7 @@ async function prepare(command: TestCommand, settings: Settings): Promise<Prepar
     writePaths: settings.sandbox.writePaths.map(physicalPath),
   }, [...protectedPaths, state, temp, cwd, nodeDirectory, installation], settings.maxFiles);
   assertRunning(settings.signal);
-  let version: string;
-  try {
-    version = await inspectWindows(root, { node, architecture: nativeWindowsX64 === undefined }, settings.signal);
-  } catch (error) {
-    assertRunning(settings.signal);
-    const failure = error as ExecFileException | undefined;
-    const message = failure?.killed && failure.signal === 'SIGTERM'
-      ? 'Windows PowerShell timed out while verifying system Node.js'
-      : 'Could not verify system Node.js; check Windows PowerShell and the Node.js installation';
-    throw new BridgeError('WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE', message);
-  }
+  const version = await inspectWindows(root, { node, architecture: nativeWindowsX64 === undefined }, settings.signal);
   if (version === 'architecture-unverified') {
     throw new BridgeError('WINDOWS_PROCESSCONTAINER_UNSUPPORTED', 'Could not verify native Windows architecture; check Windows CIM availability');
   }

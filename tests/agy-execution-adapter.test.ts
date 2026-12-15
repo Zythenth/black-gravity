@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { AGY_ADAPTER_VERSION, AgyExecutionAdapter, type AgyExecutionHooks } from '../src/agy-execution-adapter.js';
@@ -25,6 +25,7 @@ import type { RunOptions } from '../src/types.js';
 import { AgyExecutionFixture } from './agy-fixture.js';
 import { ControlledCliAdapter, fixtureDiscovery } from './controlled-cli-adapter.js';
 import { OtherProviderExecutionFixture } from './other-fixture.js';
+import { describeTaskWait, waitForBudget } from './test-budget.js';
 import { waitForTask } from './wait-for-task.js';
 
 const { finishAgyTurn } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
@@ -230,14 +231,20 @@ function createWorkspace(): {
   };
 }
 
+let settleTestName = '';
+beforeEach(t => {
+  settleTestName = t.name;
+});
+
 async function settleTask(tasks: TaskManager, taskId: string, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const { value } = await waitForBudget(settleTestName, 'task settlement', () => {
     const record = tasks.status(taskId);
-    if (TERMINAL_STATUSES.has(record.status)) return record;
-    await delay(25);
-  }
-  throw new Error(`Task ${taskId} did not settle within ${timeoutMs}ms`);
+    return TERMINAL_STATUSES.has(record.status) ? record : undefined;
+  }, () => describeTaskWait(tasks.status(taskId), tasks.readEvents(taskId, 0, Infinity).events), {
+    capMs: timeoutMs, pollMs: 25,
+    report: settleTestName.startsWith('Rejects soft tool denials (including stderr-only'),
+  });
+  return value;
 }
 
 function makeRequest(overrides: Partial<ExecutionRequest> & { workingDirectory: string }): ExecutionRequest {

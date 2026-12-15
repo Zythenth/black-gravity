@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { mxc } from '../src/mxc-pin.js';
+import { reportBudget } from './test-budget.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const pluginExe = path.join(root, 'plugin', 'mxc', 'wxc-exec.exe');
@@ -170,7 +171,12 @@ test('npm pack delivers MXC beside the bundled server, and Windows CI exercises 
           const args = { taskId: started.taskId, expectedSha256: preview.sha256, timeoutSeconds: 90,
             command: { executable: process.execPath, args: ['-e', 'process.stdout.write("test workload ran")'] } };
           if (backend === 'windows-processcontainer') {
-            await call('test', args, windowsCi ? 'WINDOWS_PROCESSCONTAINER_PSEC_UNAVAILABLE' : 'WINDOWS_PROCESSCONTAINER_UNSUPPORTED');
+            const startedAt = Date.now();
+            try {
+              await call('test', args, windowsCi ? 'WINDOWS_PROCESSCONTAINER_PSEC_UNAVAILABLE' : 'WINDOWS_PROCESSCONTAINER_UNSUPPORTED');
+            } finally {
+              reportBudget(t.name, 'ProcessContainer test', Date.now() - startedAt, args.timeoutSeconds * 1000);
+            }
             const launches = (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
             assert.deepEqual(launches, windowsCi ? [['hash', exe], ['wxc-exec.exe', '--probe']] : []);
             assert.equal((await wait(started.taskId)).tests?.length ?? 0, 0);

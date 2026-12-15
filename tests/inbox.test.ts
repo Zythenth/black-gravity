@@ -15,6 +15,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { clientTask } from '../src/messages.js';
 import { successOutputSchemas } from '../src/output-schemas.js';
 import type { RunOptions, CallerInboxItem } from '../src/types.js';
+import { waitForBudget } from './test-budget.js';
 
 const { finishAgyChild } = await import(new URL('../../tests/subprocess-fixtures.mjs', import.meta.url).href);
 
@@ -57,10 +58,10 @@ async function fixture(hold = true, configOverrides: Record<string, string> = {}
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } };
 }
-async function until(check: () => boolean, diagnostics?: () => unknown) {
+async function until(check: () => boolean) {
   const deadline = Date.now() + 15000;
   while (!check()) {
-    if (Date.now() >= deadline) throw new Error('Condition was not reached' + (diagnostics ? ': ' + JSON.stringify(diagnostics()) : ''));
+    if (Date.now() >= deadline) throw new Error('Condition was not reached');
     await delay(10);
   }
 }
@@ -81,16 +82,44 @@ test('active inputs are scoped and idempotent, and two inputs resume sequentiall
     await f.tasks.sendMessage(id, two, 'second reply');
     assert.equal(f.adapter.calls.length, 1); assert.equal(f.tasks.inbox(id).length, 2);
     assert.equal('inbox' in clientTask(f.tasks.status(id)), false);
-    f.adapter.releaseFirst!();
-    await until(() => f.adapter.calls.length === 3 && f.adapter.active === 0 && f.tasks.inbox(id).every(row => row.receipt.state === 'sent' && Boolean(row.receipt.continuationTaskId) && f.tasks.status(row.receipt.continuationTaskId!).status === 'completed'), () => {
-      const inbox = f.tasks.inbox(id);
-      return { taskId: id, calls: f.adapter.calls.length, active: f.adapter.active, maxActive: f.adapter.maxActive,
-        receipts: [one, two].map(messageId => {
-          const receipt = inbox.find(row => row.receipt.messageId === messageId)?.receipt;
-          const taskId = receipt?.continuationTaskId;
-          return { messageId, state: receipt?.state ?? 'missing', continuation: taskId ? { taskId, status: f.tasks.status(taskId).status } : null };
-        }) };
+    const testName = 'active inputs are scoped and idempotent, and two inputs resume sequentially with inherited constraints';
+    const budget = { capMs: 15000, pollMs: 10 };
+    const receipt = (messageId: string) => f.tasks.inbox(id).find(row => row.receipt.messageId === messageId)?.receipt;
+    const taskState = (taskId: string | undefined) => {
+      if (!taskId) return null;
+      const status = f.tasks.status(taskId).status;
+      const { events } = f.tasks.readEvents(taskId, 0, Infinity);
+      const last = events.at(-1);
+      return { status, lastEvent: last ? { type: last.type, timestamp: last.timestamp } : null };
+    };
+    const completionCheck = (messageId: string) => {
+      let taskId: string | undefined;
+      return () => {
+        taskId ??= receipt(messageId)?.continuationTaskId;
+        return taskId !== undefined &&
+          f.tasks.events.read(taskId, 0, Infinity).events.some(event => event.type === 'task.completed') &&
+          f.tasks.status(taskId).status === 'completed';
+      };
+    };
+    const diagnostics = (firstConsumedMs: number, secondConsumedMs: number) => ({
+      calls: f.adapter.calls.length, active: f.adapter.active, firstConsumedMs, secondConsumedMs,
+      original: taskState(id),
+      continuations: [one, two].map(messageId => {
+        const row = receipt(messageId);
+        return { receipt: row?.state ?? 'missing', task: taskState(row?.continuationTaskId) };
+      }),
     });
+    const firstCompleted = completionCheck(one);
+    const secondCompleted = completionCheck(two);
+    f.adapter.releaseFirst!();
+    const first = await waitForBudget(testName, 'first continuation',
+      () => f.adapter.calls.length >= 2 && (f.adapter.active === 0 || f.adapter.calls.length >= 3) &&
+        firstCompleted() ? true : undefined, consumedMs => diagnostics(consumedMs, 0), budget);
+    await waitForBudget(testName, 'second continuation',
+      () => f.adapter.calls.length === 3 && f.adapter.active === 0 && secondCompleted() &&
+        f.tasks.inbox(id).every(row => row.receipt.state === 'sent' && row.receipt.continuationTaskId &&
+          f.tasks.status(row.receipt.continuationTaskId).status === 'completed') ? true : undefined,
+      consumedMs => diagnostics(first.consumedMs, consumedMs), budget);
     assert.deepEqual(f.adapter.calls.map(call => call.options.prompt), ['initial request', 'first reply', 'second reply']);
     assert.equal(f.adapter.maxActive, 1);
     assert.equal(new Set(f.adapter.calls.map(call => call.directory)).size, 1);

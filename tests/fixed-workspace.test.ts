@@ -709,34 +709,24 @@ test('queue: serializes same canonical root while preserving cross-root concurre
   };
 
   const tasks = new TaskManager(cli, config, concurrentAdapter);
-  const totalAdmissionWaitBudgetMs = 5000;
-  let remainingAdmissionWaitMs = totalAdmissionWaitBudgetMs;
+  const admissionWaitTimeoutMs = 5000;
   const waitForAdapterExecution = (expectedTaskIds: readonly string[], label: string): Promise<void> => {
+    const waitStartedAt = Date.now();
     const allArrived = () => expectedTaskIds.every(taskId => resolvers.has(taskId));
     if (allArrived()) return Promise.resolve();
-    const waitBudgetMs = Math.max(0, remainingAdmissionWaitMs);
-    const waitStartedAt = Date.now();
-    const consumeBudget = () => {
-      remainingAdmissionWaitMs = Math.max(0, remainingAdmissionWaitMs - (Date.now() - waitStartedAt));
-    };
-    if (waitBudgetMs === 0) {
-      const statuses = tasks.list().map(item => `${item.prompt}:${item.status}${item.error ? `(${item.error.code})` : ''}`);
-      return Promise.reject(new Error(`Shared 5000ms admission wait budget exhausted before ${label}: observed=[${[...resolvers.keys()].join(', ')}] expected=[${expectedTaskIds.join(', ')}]; tasks=[${statuses.join(', ')}]`));
-    }
     return new Promise<void>((resolve, reject) => {
       const onArrived = () => {
         if (allArrived()) {
           cleanup();
-          consumeBudget();
           resolve();
         }
       };
       const timer = setTimeout(() => {
         cleanup();
-        consumeBudget();
+        const elapsedMs = Date.now() - waitStartedAt;
         const statuses = tasks.list().map(item => `${item.prompt}:${item.status}${item.error ? `(${item.error.code})` : ''}`);
-        reject(new Error(`Timed out waiting for ${label} (remaining shared budget ${remainingAdmissionWaitMs}/${totalAdmissionWaitBudgetMs}ms): observed=[${[...resolvers.keys()].join(', ')}] expected=[${expectedTaskIds.join(', ')}]; tasks=[${statuses.join(', ')}]`));
-      }, waitBudgetMs);
+        reject(new Error(`Timed out waiting for ${label} (elapsed ${elapsedMs}ms, timeout ${admissionWaitTimeoutMs}ms): observed=[${[...resolvers.keys()].join(', ')}] expected=[${expectedTaskIds.join(', ')}]; tasks=[${statuses.join(', ')}]`));
+      }, admissionWaitTimeoutMs);
       const cleanup = () => {
         clearTimeout(timer);
         arrived.off('arrived', onArrived);

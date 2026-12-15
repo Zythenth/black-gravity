@@ -30214,8 +30214,33 @@ function ownedProcesses(processes, rootPid, spawnedAt) {
 function sleep(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, Math.max(0, ms)));
 }
-function killProcess(pid) {
+function taskkillWithinBudget(kill) {
+  const deadline = Date.now() + PROCESS_LISTING_TIMEOUT_MS;
+  return async (pid) => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0)
+      return void 0;
+    const controller = new AbortController();
+    let timer;
+    try {
+      const timeout = new Promise((resolve2) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve2(false);
+        }, remainingMs);
+      });
+      return await Promise.race([timeout, kill(pid, controller.signal).then(() => !controller.signal.aborted)]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+function killProcess(pid, signal) {
   return new Promise((resolve2) => {
+    if (signal?.aborted) {
+      resolve2();
+      return;
+    }
     try {
       const systemRoot = process.env.SystemRoot || "C:\\Windows";
       const taskkill = path2.join(systemRoot, "System32", "taskkill.exe");
@@ -30224,8 +30249,21 @@ function killProcess(pid) {
         shell: false,
         stdio: "ignore"
       });
-      child.once("error", () => resolve2());
-      child.once("close", () => resolve2());
+      const finish = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve2();
+      };
+      const abort = () => {
+        try {
+          child.kill();
+        } catch {
+        }
+        child.unref();
+        finish();
+      };
+      child.once("error", finish);
+      child.once("close", finish);
+      signal?.addEventListener("abort", abort, { once: true });
     } catch {
       resolve2();
     }
@@ -30241,7 +30279,7 @@ function isProcessAlive(target) {
 }
 async function reconcileOwnedProcesses(root, options) {
   const graceMs = options?.graceMs ?? 3e3;
-  if (process.platform === "win32") {
+  if ((options?.platform ?? process.platform) === "win32") {
     if (typeof root.pid !== "number" || root.pid <= 0) {
       return { verified: false, method: "windows-snapshot", remaining: [], reason: { code: "pid-unavailable" } };
     }
@@ -30256,8 +30294,10 @@ async function reconcileOwnedProcesses(root, options) {
     if (targets.length === 0) {
       return { verified: true, method: "windows-snapshot", remaining: [] };
     }
+    const taskkill = taskkillWithinBudget(options?.kill ?? killProcess);
     for (const target2 of targets) {
-      await killProcess(target2.pid);
+      if (!await taskkill(target2.pid))
+        break;
     }
     const deadline2 = Date.now() + graceMs;
     let remaining = targets;
@@ -30306,6 +30346,7 @@ async function reconcileOwnedProcesses(root, options) {
 }
 async function reconcileTrackedProcesses(root, tracked, options) {
   const graceMs = options?.graceMs ?? 3e3;
+  const platform = options?.platform ?? process.platform;
   const list = options?.list ?? listProcessIdentities;
   const kill = options?.kill ?? ((pid, signal) => process.kill(pid, signal));
   const verifyIdentity = options?.verifyIdentity ?? verifyProcessIdentity;
@@ -30319,54 +30360,47 @@ async function reconcileTrackedProcesses(root, tracked, options) {
   for (const item of tracked) {
     knownTargets.set(`${item.pid}\0${item.start}`, { pid: item.pid, start: item.start });
   }
-  const killedKeys = /* @__PURE__ */ new Set();
-  const killTargets = async (currentTargets) => {
-    if (process.platform === "win32" && !options?.kill) {
-      for (const target of currentTargets) {
-        const key = `${target.pid}\0${target.start}`;
-        if (killedKeys.has(key))
-          continue;
-        if (!verifyIdentity(target))
-          continue;
-        killedKeys.add(key);
-        if (target.pid > 1) {
-          await killProcess(target.pid);
-        }
-      }
-      return;
-    }
-    for (const target of currentTargets) {
-      const key = `${target.pid}\0${target.start}`;
-      if (killedKeys.has(key))
-        continue;
-      if (!verifyIdentity(target))
-        continue;
-      killedKeys.add(key);
-      if (target.pid > 1) {
-        try {
-          kill(target.pid, "SIGKILL");
-        } catch {
-        }
-      }
-    }
-  };
   let initial;
   try {
     initial = await list();
   } catch {
     return { verified: false, method: "process-tree", remaining: [] };
   }
-  let remaining = expandMatchedTargets(initial, [...knownTargets.values()]);
+  let remaining = expandMatchedTargets(initial, [...knownTargets.values()], platform);
   for (const target of remaining) {
     knownTargets.set(`${target.pid}\0${target.start}`, { pid: target.pid, start: target.start });
   }
   if (remaining.length === 0) {
     return { verified: true, method: "process-tree", remaining: [] };
   }
+  const killedKeys = /* @__PURE__ */ new Set();
+  const taskkill = platform === "win32" && !options?.kill ? taskkillWithinBudget(options?.killWindows ?? killProcess) : void 0;
+  const killTargets = async (currentTargets) => {
+    for (const target of currentTargets) {
+      const key = `${target.pid}\0${target.start}`;
+      if (killedKeys.has(key) || !verifyIdentity(target))
+        continue;
+      killedKeys.add(key);
+      if (target.pid <= 1)
+        continue;
+      if (taskkill) {
+        const killed = await taskkill(target.pid);
+        if (!killed)
+          return killed === false;
+      } else {
+        try {
+          kill(target.pid, "SIGKILL");
+        } catch {
+        }
+      }
+    }
+    return false;
+  };
   await killTargets(remaining);
   const deadline = Date.now() + graceMs;
+  let listAfterTimeout = false;
   do {
-    if (graceMs > 0) {
+    if (graceMs > 0 && !listAfterTimeout) {
       const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
       await sleep(waitMs);
     }
@@ -30376,15 +30410,15 @@ async function reconcileTrackedProcesses(root, tracked, options) {
     } catch {
       return { verified: false, method: "process-tree", remaining: remaining.map(toObservedProcess) };
     }
-    remaining = expandMatchedTargets(currentList, [...knownTargets.values()]);
+    remaining = expandMatchedTargets(currentList, [...knownTargets.values()], platform);
     for (const target of remaining) {
       knownTargets.set(`${target.pid}\0${target.start}`, { pid: target.pid, start: target.start });
     }
     if (remaining.length === 0) {
       return { verified: true, method: "process-tree", remaining: [] };
     }
-    await killTargets(remaining);
-  } while (Date.now() < deadline);
+    listAfterTimeout = await killTargets(remaining);
+  } while (listAfterTimeout || Date.now() < deadline);
   return { verified: false, method: "process-tree", remaining: remaining.map(toObservedProcess) };
 }
 function parseNumericStart(start) {
@@ -30416,7 +30450,6 @@ async function reconcileLaunchIdentity(launch, options) {
   const signal = options?.signal ?? ((target, sig) => {
     process.kill(target, sig);
   });
-  const killWindows = options?.killWindows ?? killProcess;
   const currentStart = options?.currentStart ?? ((targetPid) => readProcessStart(targetPid, platform));
   const bootId = options?.bootId ?? readBootId;
   if (platform !== "linux" && !Number.isFinite(launch.spawnedAt)) {
@@ -30455,25 +30488,23 @@ async function reconcileLaunchIdentity(launch, options) {
   if (root) {
     if (launchIdentityMatches(root, matchLaunch, platform)) {
       const identityKey = (identity) => `${identity.pid}\0${identity.start}`;
-      const signalTarget = (target) => {
-        if (target.pid <= 1 || currentStart(target.pid) !== target.start) {
-          return;
-        }
-        if (platform === "win32") {
-          return killWindows(target.pid);
-        }
-        try {
-          signal(target.pid, "SIGKILL");
-        } catch {
-        }
-      };
+      const taskkill = platform === "win32" ? taskkillWithinBudget(options?.killWindows ?? killProcess) : void 0;
       const signalTargets = async (listToSignal) => {
         for (const target of listToSignal) {
-          const pending = signalTarget(target);
-          if (pending) {
-            await pending;
+          if (target.pid <= 1 || currentStart(target.pid) !== target.start)
+            continue;
+          if (taskkill) {
+            const killed = await taskkill(target.pid);
+            if (!killed)
+              return killed === false;
+          } else {
+            try {
+              signal(target.pid, "SIGKILL");
+            } catch {
+            }
           }
         }
+        return false;
       };
       const targets = expandMatchedTargets(initial, [{ pid, start: root.start }], platform);
       if (platform !== "win32" && matchLaunch.processGroup && currentStart(pid) === matchLaunch.start) {
@@ -30492,8 +30523,9 @@ async function reconcileLaunchIdentity(launch, options) {
       }
       let remaining = targets;
       const deadline = Date.now() + graceMs;
+      let listAfterTimeout = false;
       do {
-        if (graceMs > 0) {
+        if (graceMs > 0 && !listAfterTimeout) {
           const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
           await sleep(waitMs);
         }
@@ -30555,12 +30587,12 @@ async function reconcileLaunchIdentity(launch, options) {
             queue.push({ parent: proc, signalable: entry2.signalable });
           }
         }
-        await signalTargets(toSignal);
+        listAfterTimeout = await signalTargets(toSignal);
         remaining = [...alive, ...newlyAttributed];
         if (remaining.length === 0 && (platform === "win32" || !launch.processGroup || !isPosixGroupAlive())) {
           return { verified: true, method: "process-identity", remaining: [] };
         }
-      } while (Date.now() < deadline);
+      } while (listAfterTimeout || Date.now() < deadline);
       return {
         verified: false,
         method: "process-identity",
@@ -66218,6 +66250,7 @@ function windowsPowerShellModulePath(root) {
   ].join(delimiter);
 }
 var nativeWindowsX64;
+var inspectPhase = /^BG_MXC_INSPECT_PHASE (start|cim|authenticode|version)\r?(?:\n|$)/gm;
 async function inspectWindows(root, input2, signal, run = powershell) {
   const script = `
     $ErrorActionPreference = 'Stop'
@@ -66233,27 +66266,43 @@ async function inspectWindows(root, input2, signal, run = powershell) {
       }
       'absent'; exit
     }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE start')
     if ($inputData.architecture) {
+      [Console]::WriteLine('BG_MXC_INSPECT_PHASE cim')
       try { $processors = @(Get-CimInstance Win32_Processor) }
       catch { 'architecture-unverified'; exit }
       if ($processors.Count -eq 0) { 'architecture-unverified'; exit }
       if (@($processors | Where-Object { $_.Architecture -ne 9 }).Count -ne 0) { 'unsupported'; exit }
     }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE authenticode')
     if ((Get-AuthenticodeSignature -LiteralPath $inputData.node).Status -ne 'Valid') { 'unsigned'; exit }
+    [Console]::WriteLine('BG_MXC_INSPECT_PHASE version')
     (Get-Item -LiteralPath $inputData.node).VersionInfo.ProductVersion
   `;
   const cwd = path34.win32.join(root, "System32");
   const executable = path34.win32.join(cwd, "WindowsPowerShell", "v1.0", "powershell.exe");
-  const { stdout } = await run(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    cwd,
-    encoding: "utf8",
-    env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input2) },
-    windowsHide: true,
-    timeout: 15e3,
-    maxBuffer: "listProcesses" in input2 ? 16 * 1024 * 1024 : 8192,
-    signal
-  });
-  return stdout.trim();
+  const startedAt = performance.now();
+  try {
+    const { stdout } = await run(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      cwd,
+      encoding: "utf8",
+      env: { ...minimalEnvironment(root), PSModulePath: windowsPowerShellModulePath(root), BG_MXC_INSPECT: JSON.stringify(input2) },
+      windowsHide: true,
+      timeout: 15e3,
+      maxBuffer: "listProcesses" in input2 ? 16 * 1024 * 1024 : 8192,
+      signal
+    });
+    return ("node" in input2 ? stdout.replace(inspectPhase, "") : stdout).trim();
+  } catch (error62) {
+    if (!("node" in input2))
+      throw error62;
+    const elapsedMs = Math.trunc(performance.now() - startedAt);
+    assertRunning(signal);
+    const failure3 = error62;
+    const phase = typeof failure3?.stdout === "string" ? [...failure3.stdout.matchAll(inspectPhase)].at(-1)?.[1] : void 0;
+    const message = failure3?.killed && failure3.signal === "SIGTERM" ? "Windows PowerShell timed out while verifying system Node.js" : "Could not verify system Node.js; check Windows PowerShell and the Node.js installation";
+    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", `${message} [inspect: ${phase ? `phase=${phase} ` : ""}elapsedMs=${elapsedMs}]`);
+  }
 }
 async function inspectProcessContainerProcesses(signal) {
   const root = await windowsInstallationRoot();
@@ -66335,15 +66384,7 @@ async function prepare(command2, settings) {
     writePaths: settings.sandbox.writePaths.map(physicalPath)
   }, [...protectedPaths2, state, temp, cwd, nodeDirectory, installation], settings.maxFiles);
   assertRunning(settings.signal);
-  let version2;
-  try {
-    version2 = await inspectWindows(root, { node: node2, architecture: nativeWindowsX64 === void 0 }, settings.signal);
-  } catch (error62) {
-    assertRunning(settings.signal);
-    const failure3 = error62;
-    const message = failure3?.killed && failure3.signal === "SIGTERM" ? "Windows PowerShell timed out while verifying system Node.js" : "Could not verify system Node.js; check Windows PowerShell and the Node.js installation";
-    throw new BridgeError("WINDOWS_PROCESSCONTAINER_NODE_UNAVAILABLE", message);
-  }
+  const version2 = await inspectWindows(root, { node: node2, architecture: nativeWindowsX64 === void 0 }, settings.signal);
   if (version2 === "architecture-unverified") {
     throw new BridgeError("WINDOWS_PROCESSCONTAINER_UNSUPPORTED", "Could not verify native Windows architecture; check Windows CIM availability");
   }

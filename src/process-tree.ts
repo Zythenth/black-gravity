@@ -559,8 +559,36 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
 }
 
-function killProcess(pid: number): Promise<void> {
+type Taskkill = (pid: number, signal?: AbortSignal) => Promise<void>;
+
+function taskkillWithinBudget(kill: Taskkill) {
+  const deadline = Date.now() + PROCESS_LISTING_TIMEOUT_MS;
+  // Only an in-flight timeout requires another listing after grace expires.
+  return async (pid: number): Promise<boolean | undefined> => {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return undefined;
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<false>(resolve => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(false);
+        }, remainingMs);
+      });
+      return await Promise.race([timeout, kill(pid, controller.signal).then(() => !controller.signal.aborted)]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+function killProcess(pid: number, signal?: AbortSignal): Promise<void> {
   return new Promise(resolve => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
     try {
       const systemRoot = process.env.SystemRoot || 'C:\\Windows';
       const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
@@ -569,8 +597,18 @@ function killProcess(pid: number): Promise<void> {
         shell: false,
         stdio: 'ignore',
       });
-      child.once('error', () => resolve());
-      child.once('close', () => resolve());
+      const finish = () => {
+        signal?.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        try { child.kill(); } catch { /* already exited or inaccessible */ }
+        child.unref();
+        finish();
+      };
+      child.once('error', finish);
+      child.once('close', finish);
+      signal?.addEventListener('abort', abort, { once: true });
     } catch {
       resolve();
     }
@@ -588,11 +626,11 @@ function isProcessAlive(target: number): boolean {
 
 export async function reconcileOwnedProcesses(
   root: { pid?: number; spawnedAt: number; processGroup: boolean },
-  options?: { graceMs?: number; list?: () => Promise<ObservedProcess[]> }
+  options?: { graceMs?: number; platform?: NodeJS.Platform; list?: () => Promise<ObservedProcess[]>; kill?: Taskkill }
 ): Promise<ProcessCleanup> {
   const graceMs = options?.graceMs ?? 3000;
 
-  if (process.platform === 'win32') {
+  if ((options?.platform ?? process.platform) === 'win32') {
     if (typeof root.pid !== 'number' || root.pid <= 0) {
       return { verified: false, method: 'windows-snapshot', remaining: [], reason: { code: 'pid-unavailable' } };
     }
@@ -610,8 +648,9 @@ export async function reconcileOwnedProcesses(
       return { verified: true, method: 'windows-snapshot', remaining: [] };
     }
 
+    const taskkill = taskkillWithinBudget(options?.kill ?? killProcess);
     for (const target of targets) {
-      await killProcess(target.pid);
+      if (!await taskkill(target.pid)) break;
     }
 
     const deadline = Date.now() + graceMs;
@@ -676,12 +715,15 @@ export async function reconcileTrackedProcesses(
   tracked: readonly ProcessIdentity[],
   options?: {
     graceMs?: number;
+    platform?: NodeJS.Platform;
     list?: () => Promise<ProcessIdentity[]>;
     kill?: (pid: number, signal: NodeJS.Signals) => void;
+    killWindows?: Taskkill;
     verifyIdentity?: (identity: ProcessIdentity) => boolean;
   }
 ): Promise<ProcessCleanup> {
   const graceMs = options?.graceMs ?? 3000;
+  const platform = options?.platform ?? process.platform;
   const list = options?.list ?? listProcessIdentities;
   const kill: (pid: number, signal: NodeJS.Signals) => void =
     options?.kill ?? ((pid, signal) => process.kill(pid, signal));
@@ -699,37 +741,6 @@ export async function reconcileTrackedProcesses(
     knownTargets.set(`${item.pid}\0${item.start}`, { pid: item.pid, start: item.start });
   }
 
-  const killedKeys = new Set<string>();
-
-  const killTargets = async (currentTargets: readonly ProcessIdentity[]) => {
-    if (process.platform === 'win32' && !options?.kill) {
-      for (const target of currentTargets) {
-        const key = `${target.pid}\0${target.start}`;
-        if (killedKeys.has(key)) continue;
-        if (!verifyIdentity(target)) continue;
-        killedKeys.add(key);
-        if (target.pid > 1) {
-          await killProcess(target.pid);
-        }
-      }
-      return;
-    }
-
-    for (const target of currentTargets) {
-      const key = `${target.pid}\0${target.start}`;
-      if (killedKeys.has(key)) continue;
-      if (!verifyIdentity(target)) continue;
-      killedKeys.add(key);
-      if (target.pid > 1) {
-        try {
-          kill(target.pid, 'SIGKILL');
-        } catch {
-          // Ignore ESRCH or already terminated process
-        }
-      }
-    }
-  };
-
   let initial: ProcessIdentity[];
   try {
     initial = await list();
@@ -737,7 +748,7 @@ export async function reconcileTrackedProcesses(
     return { verified: false, method: 'process-tree', remaining: [] };
   }
 
-  let remaining = expandMatchedTargets(initial, [...knownTargets.values()]);
+  let remaining = expandMatchedTargets(initial, [...knownTargets.values()], platform);
   for (const target of remaining) {
     knownTargets.set(`${target.pid}\0${target.start}`, { pid: target.pid, start: target.start });
   }
@@ -745,11 +756,35 @@ export async function reconcileTrackedProcesses(
     return { verified: true, method: 'process-tree', remaining: [] };
   }
 
+  const killedKeys = new Set<string>();
+  const taskkill = platform === 'win32' && !options?.kill
+    ? taskkillWithinBudget(options?.killWindows ?? killProcess)
+    : undefined;
+  const killTargets = async (currentTargets: readonly ProcessIdentity[]) => {
+    for (const target of currentTargets) {
+      const key = `${target.pid}\0${target.start}`;
+      if (killedKeys.has(key) || !verifyIdentity(target)) continue;
+      killedKeys.add(key);
+      if (target.pid <= 1) continue;
+      if (taskkill) {
+        const killed = await taskkill(target.pid);
+        if (!killed) return killed === false;
+      } else {
+        try {
+          kill(target.pid, 'SIGKILL');
+        } catch {
+          // Ignore ESRCH or already terminated process.
+        }
+      }
+    }
+    return false;
+  };
   await killTargets(remaining);
 
   const deadline = Date.now() + graceMs;
+  let listAfterTimeout = false;
   do {
-    if (graceMs > 0) {
+    if (graceMs > 0 && !listAfterTimeout) {
       const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
       await sleep(waitMs);
     }
@@ -759,15 +794,15 @@ export async function reconcileTrackedProcesses(
     } catch {
       return { verified: false, method: 'process-tree', remaining: remaining.map(toObservedProcess) };
     }
-    remaining = expandMatchedTargets(currentList, [...knownTargets.values()]);
+    remaining = expandMatchedTargets(currentList, [...knownTargets.values()], platform);
     for (const target of remaining) {
       knownTargets.set(`${target.pid}\0${target.start}`, { pid: target.pid, start: target.start });
     }
     if (remaining.length === 0) {
       return { verified: true, method: 'process-tree', remaining: [] };
     }
-    await killTargets(remaining);
-  } while (Date.now() < deadline);
+    listAfterTimeout = await killTargets(remaining);
+  } while (listAfterTimeout || Date.now() < deadline);
 
   return { verified: false, method: 'process-tree', remaining: remaining.map(toObservedProcess) };
 }
@@ -804,7 +839,7 @@ export async function reconcileLaunchIdentity(
     platform?: NodeJS.Platform;
     list?: () => Promise<ProcessIdentity[]>;
     signal?: (target: number, signal: NodeJS.Signals | 0) => void;
-    killWindows?: (pid: number) => Promise<void>;
+    killWindows?: Taskkill;
     currentStart?: (pid: number) => string | undefined;
     bootId?: () => string | undefined;
   },
@@ -820,7 +855,6 @@ export async function reconcileLaunchIdentity(
   const signal = options?.signal ?? ((target: number, sig: NodeJS.Signals | 0) => {
     process.kill(target, sig);
   });
-  const killWindows = options?.killWindows ?? killProcess;
   const currentStart = options?.currentStart ?? ((targetPid: number) => readProcessStart(targetPid, platform));
   const bootId = options?.bootId ?? readBootId;
 
@@ -867,26 +901,22 @@ export async function reconcileLaunchIdentity(
   if (root) {
     if (launchIdentityMatches(root, matchLaunch, platform)) {
       const identityKey = (identity: ProcessIdentity): string => `${identity.pid}\0${identity.start}`;
-      const signalTarget = (target: ProcessIdentity): Promise<void> | void => {
-        if (target.pid <= 1 || currentStart(target.pid) !== target.start) {
-          return;
-        }
-        if (platform === 'win32') {
-          return killWindows(target.pid);
-        }
-        try {
-          signal(target.pid, 'SIGKILL');
-        } catch {
-          // Ignore ESRCH or already terminated process.
-        }
-      };
-      const signalTargets = async (listToSignal: readonly ProcessIdentity[]): Promise<void> => {
+      const taskkill = platform === 'win32' ? taskkillWithinBudget(options?.killWindows ?? killProcess) : undefined;
+      const signalTargets = async (listToSignal: readonly ProcessIdentity[]): Promise<boolean> => {
         for (const target of listToSignal) {
-          const pending = signalTarget(target);
-          if (pending) {
-            await pending;
+          if (target.pid <= 1 || currentStart(target.pid) !== target.start) continue;
+          if (taskkill) {
+            const killed = await taskkill(target.pid);
+            if (!killed) return killed === false;
+          } else {
+            try {
+              signal(target.pid, 'SIGKILL');
+            } catch {
+              // Ignore ESRCH or already terminated process.
+            }
           }
         }
+        return false;
       };
 
       const targets = expandMatchedTargets(initial, [{ pid, start: root.start }], platform);
@@ -909,8 +939,9 @@ export async function reconcileLaunchIdentity(
 
       let remaining = targets;
       const deadline = Date.now() + graceMs;
+      let listAfterTimeout = false;
       do {
-        if (graceMs > 0) {
+        if (graceMs > 0 && !listAfterTimeout) {
           const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
           await sleep(waitMs);
         }
@@ -972,12 +1003,12 @@ export async function reconcileLaunchIdentity(
           }
         }
 
-        await signalTargets(toSignal);
+        listAfterTimeout = await signalTargets(toSignal);
         remaining = [...alive, ...newlyAttributed];
         if (remaining.length === 0 && (platform === 'win32' || !launch.processGroup || !isPosixGroupAlive())) {
           return { verified: true, method: 'process-identity', remaining: [] };
         }
-      } while (Date.now() < deadline);
+      } while (listAfterTimeout || Date.now() < deadline);
 
       return {
         verified: false,
