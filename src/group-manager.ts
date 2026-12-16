@@ -4,13 +4,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertForbiddenDirectoriesUsable, type Config } from './config.js';
 import type { TaskManager } from './task-manager.js';
-import { BridgeError, type TaskRecord, type RunOptions } from './types.js';
+import { BridgeError, type CallerMessageReceipt, type TaskRecord, type RunOptions } from './types.js';
 import { validateWorkingDirectory, validatePrompt, validateRuntimeCacheSeparation, validateStateSeparation } from './validation.js';
-import { validateProjectRoot } from './isolation.js';
+import { ManagedCopyMissingError, validateProjectRoot } from './isolation.js';
 import { applyRoleDefaults, resolveRole } from './roles.js';
 import { taskPrompt } from './cli-adapter.js';
 import { GroupStore } from './group-store.js';
-import { groupDefinitionSchema, groupDefinitionSha256, summarizeGroup, type GroupDefinition, type GroupRecord, type PeerDelivery, type CoordinationCause } from './group-contract.js';
+import { coordinationCauseSchema, coordinationErrorFields, groupDefinitionSchema, groupDefinitionSha256, summarizeGroup, type GroupDefinition, type GroupRecord, type PeerDelivery, type PeerDeliveryCause, type CoordinationCause } from './group-contract.js';
 import { groupReadiness, initialGroupProgress, type GroupNodeStatus } from './task-groups.js';
 import { jointWaitPage, waitCursorsSchema, type WaitTarget } from './joint-wait.js';
 import { isPeerRouteAllowed } from './peer-messages.js';
@@ -19,13 +19,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const finished = new Set(['completed', 'failed', 'cancelled']);
+const transientPeerRefusals = new Set(['COPY_PREPARING', 'TASK_NOT_READY', 'PROCESS_CLEANUP_UNVERIFIED']);
+const PEER_RETRY_LIMIT_MS = 30_000;
+const PEER_INPUT_NOT_ACCEPTED = 'Peer input was not accepted';
+const PEER_ROUTE_DENIED_MESSAGE = 'This directed peer route was not selected';
+const PEER_DISPATCH_UNVERIFIED_MESSAGE = 'Delivery acknowledgment is unavailable; inspect the persisted input before resuming';
+let peerRetryLimitForTesting: number | undefined;
+
+export function setPeerRetryLimitForTesting(limitMs: number | undefined): void {
+  peerRetryLimitForTesting = limitMs;
+}
+
 const bridgeDirectory = path.dirname(fileURLToPath(import.meta.url));
 function coordinationCause(error: unknown): CoordinationCause {
-  const name = error instanceof Error ? error.constructor?.name : undefined;
-  const cause: CoordinationCause = { errorClass: typeof name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : error instanceof Error ? 'Error' : 'NonError' };
-  const fields = error !== null && typeof error === 'object' ? error as { code?: unknown; syscall?: unknown } : {};
-  if (typeof fields.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(fields.code)) cause.code = fields.code;
-  if (typeof fields.syscall === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(fields.syscall)) cause.syscall = fields.syscall;
+  const cause: CoordinationCause = coordinationErrorFields(error);
   const stack = error instanceof Error && typeof error.stack === 'string' ? error.stack : '';
   const message = error instanceof Error && typeof error.message === 'string' ? error.message : '', label = error instanceof Error ? String(error.name) : '';
   const end = message ? stack.lastIndexOf(message) : -1;
@@ -55,6 +62,7 @@ export class GroupManager {
   private readonly store: GroupStore;
   private readonly ownerId = randomUUID();
   private readonly loops = new Map<string, Promise<void>>();
+  private readonly peerRetryStartedAt = new Map<string, number>();
   private stopped = false;
   private waiting = 0;
   private conversation(record: GroupRecord, key: string, retained: TaskRecord[]) {
@@ -108,11 +116,50 @@ export class GroupManager {
     const record = this.store.read(groupId), deliveries = record.peerDeliveries ?? [];
     const receipts = deliveries.slice(after, after + limit).map(({ messageId, sourceTaskId, sourceNode, toNode, state, sha256, continuationTaskId, error }) => ({
       messageId, sourceTaskId, fromNode: sourceNode, toNode, state, sha256, source: 'agy-reported' as const,
-      ...(continuationTaskId ? { continuationTaskId } : {}), ...(error ? { error } : {}),
+      ...(continuationTaskId ? { continuationTaskId } : {}),
+      ...(error ? { error: { code: error.code, message: error.message, ...(error.cause ? { cause: error.cause } : {}) } } : {}),
     }));
     return { receipts, nextCursor: after + receipts.length, hasMore: after + receipts.length < deliveries.length };
   }
-  private collectPeers(record: GroupRecord, retained: TaskRecord[]): PeerDelivery | undefined {
+  private failPeer(record: GroupRecord, item: PeerDelivery, failures: PeerDelivery[], code: string, message: string, cause: PeerDeliveryCause, state: 'failed' | 'cancelled' = 'failed'): void {
+    this.peerRetryStartedAt.delete(item.transportId);
+    item.error = { code, message, cause };
+    failures.push(item);
+    if (cause.category === 'unverified') {
+      // Keep the persisted ID for an explicit same-input recovery, never invent a new turn.
+      item.state = 'pending';
+      record.state = 'paused';
+      record.error = { code, message };
+    } else {
+      item.state = state;
+      if (cause.category !== 'route-denied') {
+        item.pausedGroup = true;
+        if (record.state !== 'paused') {
+          record.state = 'paused';
+          const causeCode = coordinationCauseSchema.shape.code.safeParse(code);
+          record.error = { code: 'PEER_DELIVERY_FAILED', message: 'Peer delivery failed; inspect the receipt before resuming',
+            cause: { errorClass: 'BridgeError', ...(causeCode.success ? { code } : {}) } };
+        }
+      }
+    }
+  }
+
+  private reportPeerFailures(record: GroupRecord, failures: PeerDelivery[]): void {
+    for (const item of failures) {
+      const { code, cause } = item.error!;
+      this.tasks.appendPeerDeliveryEvent(item.targetTaskId ?? record.nodes[item.toNode]?.taskId, item.sourceTaskId, {
+        groupId: record.groupId, messageId: item.messageId, fromNode: item.sourceNode, toNode: item.toNode,
+        code: coordinationCauseSchema.shape.code.safeParse(code).success ? code : 'PEER_DELIVERY_FAILED', ...cause!,
+      });
+    }
+  }
+
+  private observePeerReceipt(item: PeerDelivery, receipt: CallerMessageReceipt): void {
+    if (item.state !== receipt.state) this.peerRetryStartedAt.delete(item.transportId);
+    item.state = receipt.state; item.continuationTaskId = receipt.continuationTaskId; item.error = receipt.error;
+  }
+
+  private collectPeers(record: GroupRecord, retained: TaskRecord[], failures: PeerDelivery[]): PeerDelivery | undefined {
     const deliveries = record.peerDeliveries ??= [];
     const members = retained.filter(task => task.group?.groupId.toLowerCase() === record.groupId.toLowerCase());
     for (const task of members) {
@@ -127,10 +174,11 @@ export class GroupManager {
         }
         if (deliveries.length >= 100 || deliveries.filter(item => item.sourceNode === task.group!.nodeKey).length >= 20) throw new BridgeError('PEER_LIMIT_EXCEEDED', 'At most100 messages per group and20 per source node are supported');
         const allowed = isPeerRouteAllowed(graph(record), record.definition.peerRoutes ?? [], task.group!.nodeKey, input.toNode);
-        deliveries.push({ sourceTaskId: task.taskId, sourceNode: task.group!.nodeKey, messageId, toNode: input.toNode,
+        const item: PeerDelivery = { sourceTaskId: task.taskId, sourceNode: task.group!.nodeKey, messageId, toNode: input.toNode,
           text: input.text, sha256: createHash('sha256').update(input.text).digest('hex'), transportId: randomUUID(),
-          state: allowed ? 'pending' : 'failed',
-          ...(!allowed ? { error: { code: 'PEER_ROUTE_DENIED', message: 'This directed peer route was not selected' } } : {}) });
+          state: 'pending' };
+        deliveries.push(item);
+        if (!allowed) this.failPeer(record, item, failures, 'PEER_ROUTE_DENIED', PEER_ROUTE_DENIED_MESSAGE, { category: 'route-denied' });
       }
     }
     let selected: PeerDelivery | undefined;
@@ -141,11 +189,13 @@ export class GroupManager {
       const node = record.nodes[item.toNode];
       if (!node) throw new BridgeError('INVALID_STATE', 'Peer delivery target is unavailable');
       if (record.definition.workflow && node.checkpoint) {
-        item.state = 'failed'; item.error = { code: 'WORKFLOW_NODE_CLOSED', message: 'Checkpointed workflow outputs cannot accept another input' }; continue;
+        this.failPeer(record, item, failures, 'WORKFLOW_NODE_CLOSED', 'Checkpointed workflow outputs cannot accept another input', { category: 'definitive' });
+        continue;
       }
       if (['failed','cancelled','blocked'].includes(node.state)) {
-        item.state = node.state === 'cancelled' ? 'cancelled' : 'failed';
-        item.error = { code: 'PEER_TARGET_FAILED', message: 'Target stopped before delivery' }; continue;
+        this.failPeer(record, item, failures, 'PEER_TARGET_FAILED', 'Target stopped before delivery', { category: 'definitive' },
+          node.state === 'cancelled' ? 'cancelled' : 'failed');
+        continue;
       }
       const target = item.targetTaskId ? retained.find(task => task.taskId === item.targetTaskId) : this.conversation(record, item.toNode, retained).latest;
       if (!target) {
@@ -155,11 +205,12 @@ export class GroupManager {
       this.assertMember(record, item.toNode, target);
       const inbox = target.inbox?.find(input => input.messageId === item.transportId);
       if (inbox) {
-        item.state = inbox.receipt.state; item.continuationTaskId = inbox.receipt.continuationTaskId; item.error = inbox.receipt.error;
+        this.observePeerReceipt(item, inbox.receipt);
         if (item.state !== 'queued') continue;
       } else if (item.state === 'queued') throw new BridgeError('INVALID_STATE', 'Queued peer input is unavailable; it was not repeated');
       if (target.integratedAt || target.discardedAt || ['failed','timeout','cancelled'].includes(target.status)) {
-        item.state = 'failed'; item.error = { code: 'INVALID_MESSAGE_TARGET', message: 'Target no longer retains a successful conversation' }; continue;
+        this.failPeer(record, item, failures, 'INVALID_MESSAGE_TARGET', 'Target no longer retains a successful conversation', { category: 'definitive' });
+        continue;
       }
       if (!selected && (item.state === 'pending' || !this.conversation(record, item.toNode, retained).executing)) {
         item.targetTaskId ??= target.taskId; selected = structuredClone(item);
@@ -170,26 +221,41 @@ export class GroupManager {
   private async dispatchPeer(groupId: string, delivery: PeerDelivery) {
     const current = this.store.read(groupId);
     if (current.state !== 'running' || current.ownerId !== this.ownerId || this.stopped) return;
-    let receipt: Awaited<ReturnType<TaskManager['sendMessage']>>['receipt'] | undefined, failure: string | undefined;
+    let receipt: CallerMessageReceipt | undefined;
+    let failure: { code: string; message: string; cause: PeerDeliveryCause } | undefined;
     try {
       receipt = (await this.tasks.sendMessage(delivery.targetTaskId!, delivery.transportId, delivery.text, {
         groupId, fromNode: delivery.sourceNode, sourceTaskId: delivery.sourceTaskId, messageId: delivery.messageId,
       })).receipt;
     } catch (error) {
-      if (error instanceof BridgeError && error.code === 'STATE_BUSY') return;
-      failure = error instanceof BridgeError ? error.code : 'PEER_DISPATCH_UNVERIFIED';
+      const code = error instanceof BridgeError ? error.code : 'PEER_DISPATCH_UNVERIFIED';
+      if (code === 'STATE_BUSY') return;
+      if (transientPeerRefusals.has(code)) {
+        const now = performance.now(), first = this.peerRetryStartedAt.get(delivery.transportId) ?? now;
+        this.peerRetryStartedAt.set(delivery.transportId, first);
+        if (now - first < (peerRetryLimitForTesting ?? PEER_RETRY_LIMIT_MS)) return;
+        failure = { code, message: PEER_INPUT_NOT_ACCEPTED, cause: { category: 'transient-exhausted' } };
+      } else if (code === 'PEER_DISPATCH_UNVERIFIED') failure = { code, message: PEER_DISPATCH_UNVERIFIED_MESSAGE, cause: { category: 'unverified' } };
+      else if (code === 'PEER_ROUTE_DENIED') failure = { code, message: PEER_ROUTE_DENIED_MESSAGE, cause: { category: 'route-denied' } };
+      else {
+        failure = { code, message: PEER_INPUT_NOT_ACCEPTED, cause: { category: 'definitive',
+          ...(error instanceof ManagedCopyMissingError ? { missingEntry: error.missingEntry } : {}) } };
+      }
     }
+    if (!receipt && !failure) return;
+    const failures: PeerDelivery[] = [];
     const release = this.store.state.acquire('group-' + groupId);
+    let record: GroupRecord;
     try {
-      const record = this.store.read(groupId), item = record.peerDeliveries?.find(item => item.transportId === delivery.transportId);
+      record = this.store.read(groupId);
+      const item = record.peerDeliveries?.find(item => item.transportId === delivery.transportId);
       if (!item || record.state !== 'running' || record.ownerId !== this.ownerId) return;
-      if (receipt) { item.state = receipt.state; item.continuationTaskId = receipt.continuationTaskId; item.error = receipt.error; }
-      else if (failure === 'PEER_DISPATCH_UNVERIFIED') {
-        // Keep the persisted ID for an explicit same-input recovery, never invent a new turn.
-        record.state = 'paused'; record.error = { code: failure, message: 'Delivery acknowledgment is unavailable; inspect the persisted input before resuming' };
-      } else { item.state = 'failed'; item.error = { code: failure!, message: 'Peer input was not accepted' }; }
+      if (receipt) this.observePeerReceipt(item, receipt);
+      else if (failure) this.failPeer(record, item, failures, failure.code, failure.message, failure.cause);
       record.updatedAt = new Date().toISOString(); this.store.write(record);
+      if (receipt) this.peerRetryStartedAt.delete(delivery.transportId);
     } finally { release(); }
+    this.reportPeerFailures(record, failures);
   }
 
   async create(groupId: string, input: GroupDefinition) {
@@ -238,8 +304,15 @@ export class GroupManager {
       if (record.definitionSha256 !== expectedDefinitionSha256) throw new BridgeError('GROUP_CHANGED', 'Inspect the current group definition before starting');
       if (finished.has(record.state)) return this.summary(record);
       if (record.state === 'running' && record.ownerId !== this.ownerId && record.ownerPid && processAlive(record.ownerPid)) throw new BridgeError('GROUP_OWNED_BY_OTHER_SERVER', 'Another live server coordinates this group');
+      const resuming = record.state === 'paused';
+      if (resuming && record.error?.code === 'PEER_DELIVERY_FAILED') {
+        for (const item of record.peerDeliveries ?? []) if (item.pausedGroup) {
+          item.state = 'pending'; delete item.error; delete item.pausedGroup;
+        }
+      }
       record.state = 'running'; record.ownerPid = process.pid; record.ownerId = this.ownerId; delete record.error;
       record.updatedAt = new Date().toISOString(); this.store.write(record);
+      if (resuming) for (const item of record.peerDeliveries ?? []) this.peerRetryStartedAt.delete(item.transportId);
     } finally { release(); }
     this.launch(record.groupId);
     return this.summary(record);
@@ -340,6 +413,8 @@ export class GroupManager {
   private async advance(groupId: string): Promise<boolean> {
     let selected: GroupDefinition['jobs'][number] | undefined, definitionSha256 = '', workingDirectory = '';
     let delivery: PeerDelivery | undefined, targets: string[] = [], prepared: RunOptions | undefined;
+    const peerFailures: PeerDelivery[] = [];
+    let peerFailureRecord: GroupRecord | undefined;
     let registry: (() => void) | undefined;
     const release = this.store.state.acquire('group-' + groupId);
     try {
@@ -358,7 +433,12 @@ export class GroupManager {
         else if (node.taskId) { node.state = 'failed'; node.error = { code: 'GROUP_TASK_MISSING', message: 'Accepted task state is unavailable; it was not repeated' }; }
         else if (node.state === 'starting') { node.state = 'failed'; node.error = { code: 'GROUP_ADMISSION_UNVERIFIED', message: 'Admission checkpoint has no retained task identity; no model execution was repeated' }; }
       }
-      delivery = this.collectPeers(record, retained);
+      delivery = this.collectPeers(record, retained, peerFailures);
+      if (peerFailures.length) {
+        record.updatedAt = new Date().toISOString(); this.store.write(record);
+        peerFailureRecord = record;
+        if (record.state !== 'running') return false;
+      }
       const pendingPeers = record.peerDeliveries?.some(item => ['pending','queued'].includes(item.state));
       const modelReadiness = groupReadiness(graph(record), progress(record));
       const { inputs, paused, dirty } = await this.checkWorkflow(record, retained, modelReadiness.ready.length > 0 || modelReadiness.terminal);
@@ -402,7 +482,10 @@ export class GroupManager {
       }
       record.updatedAt = new Date().toISOString(); this.store.write(record);
       if (record.state !== 'running') return false;
-    } finally { registry?.(); release(); }
+    } finally {
+      registry?.(); release();
+      if (peerFailureRecord) this.reportPeerFailures(peerFailureRecord, peerFailures);
+    }
     if (delivery) { await this.dispatchPeer(groupId, delivery); return true; }
     if (!selected) return true;
     let task: TaskRecord | undefined, failure: { code: string; message: string } | undefined;
@@ -443,6 +526,7 @@ export class GroupManager {
       for (const item of record.peerDeliveries ?? []) if (['pending','queued'].includes(item.state)) { item.state = 'cancelled'; item.error = { code: 'GROUP_CANCELLED', message: 'Group stopped before delivery' }; }
       for (const node of Object.values(record.nodes)) if (node.state === 'pending' || (node.state === 'starting' && !node.taskId)) node.state = 'cancelled';
       record.updatedAt = new Date().toISOString(); this.store.write(record);
+      for (const item of record.peerDeliveries ?? []) this.peerRetryStartedAt.delete(item.transportId);
     } finally { release(); }
     await Promise.all(ids.map(id => this.tasks.cancel(id)));
     return this.status(groupId);
@@ -484,6 +568,7 @@ export class GroupManager {
   async shutdown(): Promise<void> {
     this.stopped = true;
     await Promise.all(this.loops.values());
+    this.peerRetryStartedAt.clear();
     for (const record of this.store.list()) if (record.ownerId === this.ownerId && record.state === 'running') {
       const release = this.store.state.acquire('group-' + record.groupId);
       try { record.state = 'paused'; record.updatedAt = new Date().toISOString(); this.store.write(record); }

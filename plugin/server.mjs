@@ -28516,8 +28516,8 @@ import path from "node:path";
 var OPENCODE_WRITE_DATA_DIRECTORY = "opencode-data";
 var BridgeError = class extends Error {
   code;
-  constructor(code, message) {
-    super(message);
+  constructor(code, message, options) {
+    super(message, options);
     this.code = code;
     this.name = "BridgeError";
   }
@@ -36953,13 +36953,20 @@ function removeProcessCleanupMarkerEntrySync(project, launchId) {
 }
 var COPY_MISSING_MESSAGE = "The isolated copy of this task no longer exists; a restart or a temporary-directory cleanup may have removed it. The bridge does not recreate it and never runs in the original project. Discard the task and start a new one.";
 var BASELINE_MISSING_MESSAGE = "The private baseline of this task's isolated copy no longer exists; a restart or a temporary-directory cleanup may have removed it. The bridge does not recreate it and never runs in the original project. Discard the task and start a new one.";
-async function lstatManagedEntry(target, kind2, missingMessage) {
+var ManagedCopyMissingError = class extends BridgeError {
+  missingEntry;
+  constructor(message, missingEntry) {
+    super("COPY_MISSING", message);
+    this.missingEntry = missingEntry;
+  }
+};
+async function lstatManagedEntry(target, kind2, missingMessage, missingEntry) {
   let info;
   try {
     info = await lstat7(target);
   } catch (error62) {
     if (error62.code === "ENOENT") {
-      throw new BridgeError("COPY_MISSING", missingMessage);
+      throw new ManagedCopyMissingError(missingMessage, missingEntry);
     }
     throw error62;
   }
@@ -36969,9 +36976,9 @@ async function lstatManagedEntry(target, kind2, missingMessage) {
   }
 }
 async function assertManagedCopyPresent(project) {
-  await lstatManagedEntry(project.copyDirectory, "dir", COPY_MISSING_MESSAGE);
-  await lstatManagedEntry(project.gitDirectory, "dir", BASELINE_MISSING_MESSAGE);
-  await lstatManagedEntry(path14.join(project.gitDirectory, "HEAD"), "file", BASELINE_MISSING_MESSAGE);
+  await lstatManagedEntry(project.copyDirectory, "dir", COPY_MISSING_MESSAGE, "copy");
+  await lstatManagedEntry(project.gitDirectory, "dir", BASELINE_MISSING_MESSAGE, "baseline");
+  await lstatManagedEntry(path14.join(project.gitDirectory, "HEAD"), "file", BASELINE_MISSING_MESSAGE, "baseline-head");
 }
 async function verifyManagedCopy(project) {
   await assertManagedCopyPresent(project);
@@ -37290,6 +37297,7 @@ async function copyVerifiedFile(source, target, relative2, record2, budget, erro
     });
   }
 }
+var prepareWaitHook;
 async function createProjectCopy(sourceDirectory, includePaths, onCreated, limits = DEFAULT_PROJECT_LIMITS, skills = [], execution, workspace) {
   const prepareStartMs = performance.now();
   const unignored = await enumerateGitCandidates(sourceDirectory);
@@ -37419,6 +37427,9 @@ async function createProjectCopy(sourceDirectory, includePaths, onCreated, limit
       }
     }
     onCreated?.(project);
+    const wait = prepareWaitHook?.("after-created", { project, taskId: workspace?.taskId });
+    if (wait)
+      await wait;
     const budget = { remainingBytes: limits.maxCopyBytes };
     for (const relative2 of selected) {
       const source = await checkedPath(sourceDirectory, relative2, true);
@@ -37592,7 +37603,7 @@ async function inspectOpenCodeWriteIdentity(project) {
   if (!project.executionPolicy) {
     for (const entry2 of AGENT_GUARD_PATHS) {
       await assertNoLinkAncestryAsync(path14.join(project.copyDirectory, entry2), project.copyDirectory);
-      await lstatManagedEntry(path14.join(project.copyDirectory, entry2), "file", "A managed file in the isolated copy is missing");
+      await lstatManagedEntry(path14.join(project.copyDirectory, entry2), "file", "A managed file in the isolated copy is missing", "copy");
     }
   }
   const copy = await lstat7(project.copyDirectory, { bigint: true });
@@ -41643,6 +41654,16 @@ var CliAdapter = class {
 };
 
 // dist/src/logger.js
+var uuidPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+var peerEventFields = {
+  groupId: uuidPattern,
+  messageId: uuidPattern,
+  fromNode: KEY_REGEX,
+  toNode: KEY_REGEX,
+  code: /^[A-Z][A-Z0-9_]{0,63}$/,
+  category: /^(?:transient-exhausted|definitive|route-denied|unverified)$/,
+  missingEntry: /^(?:copy|baseline|baseline-head)$/
+};
 function cleanupReason(value) {
   if (!value || typeof value !== "object")
     return void 0;
@@ -41658,10 +41679,20 @@ function cleanupReason(value) {
   };
 }
 function logTaskEvent(taskId, type, data) {
-  if (!type.startsWith("task.") && type !== "process.started" && type !== "process.cleanup")
+  const peerDelivery = type === "peer.delivery-failed" || type === "peer.delivery-unverified";
+  if (!peerDelivery && !type.startsWith("task.") && type !== "process.started" && type !== "process.cleanup")
     return;
   const details = data && typeof data === "object" ? data : {};
   const entry2 = { timestamp: (/* @__PURE__ */ new Date()).toISOString(), taskId, type };
+  if (peerDelivery) {
+    if (!uuidPattern.test(taskId))
+      return;
+    for (const [key, pattern] of Object.entries(peerEventFields)) {
+      const value = details[key];
+      if (typeof value === "string" && pattern.test(value))
+        entry2[key] = value;
+    }
+  }
   if (type === "process.started" && typeof details.pid === "number")
     entry2.pid = details.pid;
   if (type === "task.failed" && typeof details.code === "string")
@@ -48241,7 +48272,7 @@ function processAlive2(pid) {
   }
 }
 var lockRecordVersion = 1;
-var uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var uuidPattern2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function sameLockFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.size === right.size;
 }
@@ -48269,7 +48300,7 @@ function parsePreparationLock(content) {
     const pid = record2.pid;
     if (!Number.isSafeInteger(pid) || typeof pid !== "number" || pid < 1)
       return void 0;
-    if (typeof record2.nonce !== "string" || !uuidPattern.test(record2.nonce))
+    if (typeof record2.nonce !== "string" || !uuidPattern2.test(record2.nonce))
       return void 0;
     return { pid, isV1: true };
   }
@@ -55018,6 +55049,15 @@ var groupNodeRecordSchema = external_exports.object({
   error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
 }).strict();
 var peerDeliveryStateSchema = external_exports.enum(["pending", "queued", "sent", "failed", "cancelled"]);
+var peerDeliveryCauseSchema = external_exports.object({
+  category: external_exports.enum(["transient-exhausted", "definitive", "route-denied", "unverified"]),
+  missingEntry: external_exports.enum(["copy", "baseline", "baseline-head"]).optional()
+}).strict();
+var peerDeliveryErrorSchema = external_exports.object({
+  code: external_exports.string(),
+  message: external_exports.string(),
+  cause: peerDeliveryCauseSchema.optional()
+}).strict().refine((error62) => !error62.cause?.missingEntry || error62.code === "COPY_MISSING");
 var peerDeliverySchema = external_exports.object({
   sourceTaskId: external_exports.string().uuid(),
   sourceNode: nodeKeySchema,
@@ -55029,7 +55069,8 @@ var peerDeliverySchema = external_exports.object({
   targetTaskId: external_exports.string().uuid().optional(),
   state: peerDeliveryStateSchema,
   continuationTaskId: external_exports.string().uuid().optional(),
-  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional()
+  error: peerDeliveryErrorSchema.optional(),
+  pausedGroup: external_exports.literal(true).optional()
 }).strict().superRefine((delivery, ctx) => {
   if (typeof delivery.text === "string") {
     const expectedSha256 = createHash23("sha256").update(delivery.text, "utf8").digest("hex");
@@ -55055,6 +55096,9 @@ var peerDeliverySchema = external_exports.object({
       path: ["continuationTaskId"]
     });
   }
+  if (delivery.pausedGroup && (delivery.state !== "failed" && delivery.state !== "cancelled" || delivery.error?.cause?.category !== "definitive" && delivery.error?.cause?.category !== "transient-exhausted")) {
+    ctx.addIssue({ code: "custom", message: "A delivery that paused its group requires a definitive failure", path: ["pausedGroup"] });
+  }
 });
 var peerReceiptSchema = external_exports.object({
   messageId: external_exports.string().uuid(),
@@ -55064,7 +55108,7 @@ var peerReceiptSchema = external_exports.object({
   state: peerDeliveryStateSchema,
   sha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
   continuationTaskId: external_exports.string().uuid().optional(),
-  error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).strict().optional(),
+  error: peerDeliveryErrorSchema.optional(),
   source: external_exports.literal("agy-reported")
 }).strict();
 var peerReceiptsPageSchema = external_exports.object({
@@ -55078,6 +55122,18 @@ var coordinationCauseSchema = external_exports.object({
   syscall: external_exports.string().regex(/^[a-z][a-z0-9_]{0,31}$/).optional(),
   frame: external_exports.string().max(128).regex(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/).optional()
 }).strict();
+function coordinationErrorFields(error62) {
+  const name = error62 instanceof Error ? error62.constructor?.name : void 0;
+  const fields2 = error62 !== null && typeof error62 === "object" ? error62 : {};
+  const cause = {
+    errorClass: typeof name === "string" && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : error62 instanceof Error ? "Error" : "NonError"
+  };
+  if (typeof fields2.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(fields2.code))
+    cause.code = fields2.code;
+  if (typeof fields2.syscall === "string" && /^[a-z][a-z0-9_]{0,31}$/.test(fields2.syscall))
+    cause.syscall = fields2.syscall;
+  return cause;
+}
 var groupRecordSchema = external_exports.object({
   version: external_exports.literal(1),
   groupId: external_exports.string().uuid(),
@@ -55123,8 +55179,20 @@ var groupRecordSchema = external_exports.object({
     }
   }
 });
+var MAX_SUMMARY_DELIVERY_FAILURES = 20;
+var deliveryFailureSummarySchema = external_exports.object({
+  messageId: external_exports.string().uuid(),
+  fromNode: nodeKeySchema,
+  toNode: nodeKeySchema,
+  code: external_exports.string()
+}).strict();
 var groupSummarySchema = external_exports.object({
   budget: groupBudgetStatusSchema.optional(),
+  deliveries: external_exports.object({
+    counts: external_exports.record(peerDeliveryStateSchema, external_exports.number().int().nonnegative()),
+    failed: external_exports.array(deliveryFailureSummarySchema).max(MAX_SUMMARY_DELIVERY_FAILURES),
+    truncated: external_exports.boolean()
+  }).strict().optional(),
   workflow: external_exports.object({ finalNode: external_exports.string(), fileSources: external_exports.record(external_exports.string(), external_exports.string()).optional() }).strict().optional(),
   groupId: external_exports.string().uuid(),
   definitionSha256: external_exports.string().regex(/^[a-f0-9]{64}$/),
@@ -55153,6 +55221,14 @@ var groupSummarySchema = external_exports.object({
   }).strict()).max(32)
 }).strict();
 function summarizeGroup(record2, resumeRequired = record2.state === "paused") {
+  const counts = { pending: 0, queued: 0, sent: 0, failed: 0, cancelled: 0 };
+  const failed = [];
+  for (const item of record2.peerDeliveries ?? []) {
+    counts[item.state]++;
+    if (item.error && (item.state === "failed" || item.state === "cancelled" && item.error.code !== "GROUP_CANCELLED")) {
+      failed.push({ messageId: item.messageId, fromNode: item.sourceNode, toNode: item.toNode, code: item.error.code });
+    }
+  }
   return groupSummarySchema.parse({
     groupId: record2.groupId,
     definitionSha256: record2.definitionSha256,
@@ -55164,6 +55240,7 @@ function summarizeGroup(record2, resumeRequired = record2.state === "paused") {
     updatedAt: record2.updatedAt,
     resumeRequired,
     error: record2.error,
+    ...record2.peerDeliveries?.length ? { deliveries: { counts, failed: failed.slice(0, MAX_SUMMARY_DELIVERY_FAILURES), truncated: failed.length > MAX_SUMMARY_DELIVERY_FAILURES } } : {},
     nodes: record2.definition.jobs.map(({ key, owner, dependsOn }) => {
       const { checkpoint, ...node2 } = record2.nodes[key];
       return { key, owner, dependsOn, ...node2, ...checkpoint ? { checkpoint: {
@@ -64413,25 +64490,42 @@ var GroupStore = class {
   }
   read(groupId) {
     const file3 = this.file(groupId);
+    let check2 = "lstat";
+    let reason;
     try {
       const stat4 = lstatSync10(file3);
-      if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1 || stat4.size > 5 * 1024 * 1024)
+      if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1 || stat4.size > 5 * 1024 * 1024) {
+        check2 = "unsafe-file";
+        reason = stat4.isSymbolicLink() ? "symlink" : !stat4.isFile() ? "not-file" : stat4.nlink !== 1 ? "nlink" : "size";
         throw Error("Unsafe group file");
-      const record2 = groupRecordSchema.parse(JSON.parse(readFileSync9(file3, "utf8")));
+      }
+      check2 = "read";
+      const content = readFileSync9(file3, "utf8");
+      check2 = "json";
+      const parsed = JSON.parse(content);
+      check2 = "schema";
+      const record2 = groupRecordSchema.parse(parsed);
+      check2 = "identity";
       if (record2.groupId.toLowerCase() !== groupId.toLowerCase() || record2.definitionSha256 !== groupDefinitionSha256(record2.definition))
         throw Error("Group identity or definition changed");
+      check2 = "checkpoint";
       for (const node2 of Object.values(record2.nodes))
         if (node2.checkpoint && node2.checkpoint.sha256 !== workflowCheckpointSha256(node2.checkpoint.data))
           throw Error("Workflow checkpoint identity changed");
+      check2 = "profiles";
       const keys2 = record2.definition.jobs.map((job) => job.key);
       if (Object.keys(record2.profiles).length !== keys2.length || keys2.some((key) => !Object.hasOwn(record2.profiles, key)))
         throw Error("Group profiles mismatch");
+      check2 = "readiness";
       groupReadiness({ nodes: record2.definition.jobs.map(({ key, owner, dependsOn }) => ({ key, owner, dependsOn })) }, Object.fromEntries(Object.entries(record2.nodes).map(([key, value]) => [key, value.state])));
       return record2;
     } catch (error62) {
-      if (error62.code === "ENOENT")
+      const fields2 = coordinationErrorFields(error62);
+      if (fields2.code === "ENOENT")
         throw new BridgeError("GROUP_NOT_FOUND", "Unknown group");
-      throw new BridgeError("INVALID_STATE", "Invalid private group state");
+      const cause = { ...fields2, check: check2, ...reason ? { reason } : {} };
+      process.stderr.write("Group state rejected: " + JSON.stringify({ groupId, ...cause }) + "\n");
+      throw new BridgeError("INVALID_STATE", "Invalid private group state", { cause });
     }
   }
   list() {
@@ -64461,15 +64555,15 @@ import { setTimeout as delay3 } from "node:timers/promises";
 import path32 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 var finished = /* @__PURE__ */ new Set(["completed", "failed", "cancelled"]);
+var transientPeerRefusals = /* @__PURE__ */ new Set(["COPY_PREPARING", "TASK_NOT_READY", "PROCESS_CLEANUP_UNVERIFIED"]);
+var PEER_RETRY_LIMIT_MS = 3e4;
+var PEER_INPUT_NOT_ACCEPTED = "Peer input was not accepted";
+var PEER_ROUTE_DENIED_MESSAGE = "This directed peer route was not selected";
+var PEER_DISPATCH_UNVERIFIED_MESSAGE = "Delivery acknowledgment is unavailable; inspect the persisted input before resuming";
+var peerRetryLimitForTesting;
 var bridgeDirectory = path32.dirname(fileURLToPath3(import.meta.url));
 function coordinationCause(error62) {
-  const name = error62 instanceof Error ? error62.constructor?.name : void 0;
-  const cause = { errorClass: typeof name === "string" && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : error62 instanceof Error ? "Error" : "NonError" };
-  const fields2 = error62 !== null && typeof error62 === "object" ? error62 : {};
-  if (typeof fields2.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(fields2.code))
-    cause.code = fields2.code;
-  if (typeof fields2.syscall === "string" && /^[a-z][a-z0-9_]{0,31}$/.test(fields2.syscall))
-    cause.syscall = fields2.syscall;
+  const cause = coordinationErrorFields(error62);
   const stack = error62 instanceof Error && typeof error62.stack === "string" ? error62.stack : "";
   const message = error62 instanceof Error && typeof error62.message === "string" ? error62.message : "", label2 = error62 instanceof Error ? String(error62.name) : "";
   const end = message ? stack.lastIndexOf(message) : -1;
@@ -64520,6 +64614,7 @@ var GroupManager = class {
   store;
   ownerId = randomUUID17();
   loops = /* @__PURE__ */ new Map();
+  peerRetryStartedAt = /* @__PURE__ */ new Map();
   stopped = false;
   waiting = 0;
   conversation(record2, key, retained) {
@@ -64591,11 +64686,55 @@ var GroupManager = class {
       sha256: sha2562,
       source: "agy-reported",
       ...continuationTaskId ? { continuationTaskId } : {},
-      ...error62 ? { error: error62 } : {}
+      ...error62 ? { error: { code: error62.code, message: error62.message, ...error62.cause ? { cause: error62.cause } : {} } } : {}
     }));
     return { receipts, nextCursor: after + receipts.length, hasMore: after + receipts.length < deliveries.length };
   }
-  collectPeers(record2, retained) {
+  failPeer(record2, item, failures, code, message, cause, state = "failed") {
+    this.peerRetryStartedAt.delete(item.transportId);
+    item.error = { code, message, cause };
+    failures.push(item);
+    if (cause.category === "unverified") {
+      item.state = "pending";
+      record2.state = "paused";
+      record2.error = { code, message };
+    } else {
+      item.state = state;
+      if (cause.category !== "route-denied") {
+        item.pausedGroup = true;
+        if (record2.state !== "paused") {
+          record2.state = "paused";
+          const causeCode = coordinationCauseSchema.shape.code.safeParse(code);
+          record2.error = {
+            code: "PEER_DELIVERY_FAILED",
+            message: "Peer delivery failed; inspect the receipt before resuming",
+            cause: { errorClass: "BridgeError", ...causeCode.success ? { code } : {} }
+          };
+        }
+      }
+    }
+  }
+  reportPeerFailures(record2, failures) {
+    for (const item of failures) {
+      const { code, cause } = item.error;
+      this.tasks.appendPeerDeliveryEvent(item.targetTaskId ?? record2.nodes[item.toNode]?.taskId, item.sourceTaskId, {
+        groupId: record2.groupId,
+        messageId: item.messageId,
+        fromNode: item.sourceNode,
+        toNode: item.toNode,
+        code: coordinationCauseSchema.shape.code.safeParse(code).success ? code : "PEER_DELIVERY_FAILED",
+        ...cause
+      });
+    }
+  }
+  observePeerReceipt(item, receipt) {
+    if (item.state !== receipt.state)
+      this.peerRetryStartedAt.delete(item.transportId);
+    item.state = receipt.state;
+    item.continuationTaskId = receipt.continuationTaskId;
+    item.error = receipt.error;
+  }
+  collectPeers(record2, retained, failures) {
     const deliveries = record2.peerDeliveries ??= [];
     const members2 = retained.filter((task2) => task2.group?.groupId.toLowerCase() === record2.groupId.toLowerCase());
     for (const task2 of members2) {
@@ -64604,16 +64743,16 @@ var GroupManager = class {
         throw new BridgeError("PEER_LIMIT_EXCEEDED", "Public peer requests were truncated; inspect retained task results");
       for (const input2 of task2.peerRequests ?? []) {
         const messageId = input2.messageId.toLowerCase();
-        const existing = deliveries.find((item) => item.sourceTaskId.toLowerCase() === task2.taskId.toLowerCase() && item.messageId.toLowerCase() === messageId);
+        const existing = deliveries.find((item2) => item2.sourceTaskId.toLowerCase() === task2.taskId.toLowerCase() && item2.messageId.toLowerCase() === messageId);
         if (existing) {
           if (existing.toNode !== input2.toNode || existing.text !== input2.text)
             throw new BridgeError("PEER_MESSAGE_CONFLICT", "A public peer message ID identifies different content");
           continue;
         }
-        if (deliveries.length >= 100 || deliveries.filter((item) => item.sourceNode === task2.group.nodeKey).length >= 20)
+        if (deliveries.length >= 100 || deliveries.filter((item2) => item2.sourceNode === task2.group.nodeKey).length >= 20)
           throw new BridgeError("PEER_LIMIT_EXCEEDED", "At most100 messages per group and20 per source node are supported");
         const allowed = isPeerRouteAllowed(graph(record2), record2.definition.peerRoutes ?? [], task2.group.nodeKey, input2.toNode);
-        deliveries.push({
+        const item = {
           sourceTaskId: task2.taskId,
           sourceNode: task2.group.nodeKey,
           messageId,
@@ -64621,9 +64760,11 @@ var GroupManager = class {
           text: input2.text,
           sha256: createHash26("sha256").update(input2.text).digest("hex"),
           transportId: randomUUID17(),
-          state: allowed ? "pending" : "failed",
-          ...!allowed ? { error: { code: "PEER_ROUTE_DENIED", message: "This directed peer route was not selected" } } : {}
-        });
+          state: "pending"
+        };
+        deliveries.push(item);
+        if (!allowed)
+          this.failPeer(record2, item, failures, "PEER_ROUTE_DENIED", PEER_ROUTE_DENIED_MESSAGE, { category: "route-denied" });
       }
     }
     let selected;
@@ -64637,13 +64778,11 @@ var GroupManager = class {
       if (!node2)
         throw new BridgeError("INVALID_STATE", "Peer delivery target is unavailable");
       if (record2.definition.workflow && node2.checkpoint) {
-        item.state = "failed";
-        item.error = { code: "WORKFLOW_NODE_CLOSED", message: "Checkpointed workflow outputs cannot accept another input" };
+        this.failPeer(record2, item, failures, "WORKFLOW_NODE_CLOSED", "Checkpointed workflow outputs cannot accept another input", { category: "definitive" });
         continue;
       }
       if (["failed", "cancelled", "blocked"].includes(node2.state)) {
-        item.state = node2.state === "cancelled" ? "cancelled" : "failed";
-        item.error = { code: "PEER_TARGET_FAILED", message: "Target stopped before delivery" };
+        this.failPeer(record2, item, failures, "PEER_TARGET_FAILED", "Target stopped before delivery", { category: "definitive" }, node2.state === "cancelled" ? "cancelled" : "failed");
         continue;
       }
       const target = item.targetTaskId ? retained.find((task2) => task2.taskId === item.targetTaskId) : this.conversation(record2, item.toNode, retained).latest;
@@ -64655,16 +64794,13 @@ var GroupManager = class {
       this.assertMember(record2, item.toNode, target);
       const inbox = target.inbox?.find((input2) => input2.messageId === item.transportId);
       if (inbox) {
-        item.state = inbox.receipt.state;
-        item.continuationTaskId = inbox.receipt.continuationTaskId;
-        item.error = inbox.receipt.error;
+        this.observePeerReceipt(item, inbox.receipt);
         if (item.state !== "queued")
           continue;
       } else if (item.state === "queued")
         throw new BridgeError("INVALID_STATE", "Queued peer input is unavailable; it was not repeated");
       if (target.integratedAt || target.discardedAt || ["failed", "timeout", "cancelled"].includes(target.status)) {
-        item.state = "failed";
-        item.error = { code: "INVALID_MESSAGE_TARGET", message: "Target no longer retains a successful conversation" };
+        this.failPeer(record2, item, failures, "INVALID_MESSAGE_TARGET", "Target no longer retains a successful conversation", { category: "definitive" });
         continue;
       }
       if (!selected && (item.state === "pending" || !this.conversation(record2, item.toNode, retained).executing)) {
@@ -64678,7 +64814,8 @@ var GroupManager = class {
     const current = this.store.read(groupId);
     if (current.state !== "running" || current.ownerId !== this.ownerId || this.stopped)
       return;
-    let receipt, failure3;
+    let receipt;
+    let failure3;
     try {
       receipt = (await this.tasks.sendMessage(delivery.targetTaskId, delivery.transportId, delivery.text, {
         groupId,
@@ -64687,31 +64824,48 @@ var GroupManager = class {
         messageId: delivery.messageId
       })).receipt;
     } catch (error62) {
-      if (error62 instanceof BridgeError && error62.code === "STATE_BUSY")
+      const code = error62 instanceof BridgeError ? error62.code : "PEER_DISPATCH_UNVERIFIED";
+      if (code === "STATE_BUSY")
         return;
-      failure3 = error62 instanceof BridgeError ? error62.code : "PEER_DISPATCH_UNVERIFIED";
+      if (transientPeerRefusals.has(code)) {
+        const now = performance.now(), first = this.peerRetryStartedAt.get(delivery.transportId) ?? now;
+        this.peerRetryStartedAt.set(delivery.transportId, first);
+        if (now - first < (peerRetryLimitForTesting ?? PEER_RETRY_LIMIT_MS))
+          return;
+        failure3 = { code, message: PEER_INPUT_NOT_ACCEPTED, cause: { category: "transient-exhausted" } };
+      } else if (code === "PEER_DISPATCH_UNVERIFIED")
+        failure3 = { code, message: PEER_DISPATCH_UNVERIFIED_MESSAGE, cause: { category: "unverified" } };
+      else if (code === "PEER_ROUTE_DENIED")
+        failure3 = { code, message: PEER_ROUTE_DENIED_MESSAGE, cause: { category: "route-denied" } };
+      else {
+        failure3 = { code, message: PEER_INPUT_NOT_ACCEPTED, cause: {
+          category: "definitive",
+          ...error62 instanceof ManagedCopyMissingError ? { missingEntry: error62.missingEntry } : {}
+        } };
+      }
     }
+    if (!receipt && !failure3)
+      return;
+    const failures = [];
     const release = this.store.state.acquire("group-" + groupId);
+    let record2;
     try {
-      const record2 = this.store.read(groupId), item = record2.peerDeliveries?.find((item2) => item2.transportId === delivery.transportId);
+      record2 = this.store.read(groupId);
+      const item = record2.peerDeliveries?.find((item2) => item2.transportId === delivery.transportId);
       if (!item || record2.state !== "running" || record2.ownerId !== this.ownerId)
         return;
-      if (receipt) {
-        item.state = receipt.state;
-        item.continuationTaskId = receipt.continuationTaskId;
-        item.error = receipt.error;
-      } else if (failure3 === "PEER_DISPATCH_UNVERIFIED") {
-        record2.state = "paused";
-        record2.error = { code: failure3, message: "Delivery acknowledgment is unavailable; inspect the persisted input before resuming" };
-      } else {
-        item.state = "failed";
-        item.error = { code: failure3, message: "Peer input was not accepted" };
-      }
+      if (receipt)
+        this.observePeerReceipt(item, receipt);
+      else if (failure3)
+        this.failPeer(record2, item, failures, failure3.code, failure3.message, failure3.cause);
       record2.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       this.store.write(record2);
+      if (receipt)
+        this.peerRetryStartedAt.delete(delivery.transportId);
     } finally {
       release();
     }
+    this.reportPeerFailures(record2, failures);
   }
   async create(groupId, input2) {
     groupId = groupId.toLowerCase();
@@ -64782,12 +64936,24 @@ var GroupManager = class {
         return this.summary(record2);
       if (record2.state === "running" && record2.ownerId !== this.ownerId && record2.ownerPid && processAlive3(record2.ownerPid))
         throw new BridgeError("GROUP_OWNED_BY_OTHER_SERVER", "Another live server coordinates this group");
+      const resuming = record2.state === "paused";
+      if (resuming && record2.error?.code === "PEER_DELIVERY_FAILED") {
+        for (const item of record2.peerDeliveries ?? [])
+          if (item.pausedGroup) {
+            item.state = "pending";
+            delete item.error;
+            delete item.pausedGroup;
+          }
+      }
       record2.state = "running";
       record2.ownerPid = process.pid;
       record2.ownerId = this.ownerId;
       delete record2.error;
       record2.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       this.store.write(record2);
+      if (resuming)
+        for (const item of record2.peerDeliveries ?? [])
+          this.peerRetryStartedAt.delete(item.transportId);
     } finally {
       release();
     }
@@ -64929,6 +65095,8 @@ var GroupManager = class {
   async advance(groupId) {
     let selected, definitionSha256 = "", workingDirectory = "";
     let delivery, targets = [], prepared;
+    const peerFailures = [];
+    let peerFailureRecord;
     let registry2;
     const release = this.store.state.acquire("group-" + groupId);
     try {
@@ -64960,7 +65128,14 @@ var GroupManager = class {
           node2.error = { code: "GROUP_ADMISSION_UNVERIFIED", message: "Admission checkpoint has no retained task identity; no model execution was repeated" };
         }
       }
-      delivery = this.collectPeers(record2, retained);
+      delivery = this.collectPeers(record2, retained, peerFailures);
+      if (peerFailures.length) {
+        record2.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        this.store.write(record2);
+        peerFailureRecord = record2;
+        if (record2.state !== "running")
+          return false;
+      }
       const pendingPeers = record2.peerDeliveries?.some((item) => ["pending", "queued"].includes(item.state));
       const modelReadiness = groupReadiness(graph(record2), progress(record2));
       const { inputs, paused, dirty } = await this.checkWorkflow(record2, retained, modelReadiness.ready.length > 0 || modelReadiness.terminal);
@@ -65028,6 +65203,8 @@ var GroupManager = class {
     } finally {
       registry2?.();
       release();
+      if (peerFailureRecord)
+        this.reportPeerFailures(peerFailureRecord, peerFailures);
     }
     if (delivery) {
       await this.dispatchPeer(groupId, delivery);
@@ -65098,6 +65275,8 @@ var GroupManager = class {
           node2.state = "cancelled";
       record2.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
       this.store.write(record2);
+      for (const item of record2.peerDeliveries ?? [])
+        this.peerRetryStartedAt.delete(item.transportId);
     } finally {
       release();
     }
@@ -65152,6 +65331,7 @@ var GroupManager = class {
   async shutdown() {
     this.stopped = true;
     await Promise.all(this.loops.values());
+    this.peerRetryStartedAt.clear();
     for (const record2 of this.store.list())
       if (record2.ownerId === this.ownerId && record2.state === "running") {
         const release = this.store.state.acquire("group-" + record2.groupId);
@@ -67307,6 +67487,7 @@ var TaskManager = class {
   queue = [];
   active = 0;
   activeTasks = /* @__PURE__ */ new Map();
+  preparingCopies = /* @__PURE__ */ new WeakMap();
   waiting = 0;
   batching = 0;
   stopped = false;
@@ -70992,6 +71173,23 @@ var TaskManager = class {
     this.status(taskId);
     return this.events.read(taskId, after, limit);
   }
+  appendPeerDeliveryEvent(targetTaskId, sourceTaskId, data) {
+    try {
+      const release = this.state.acquire("registry");
+      try {
+        this.refresh();
+        const target = targetTaskId ? this.tasks.get(targetTaskId) : void 0;
+        const task2 = target ?? this.tasks.get(sourceTaskId);
+        if (!task2)
+          return;
+        const type = data.category === "unverified" ? "peer.delivery-unverified" : "peer.delivery-failed";
+        this.writeTaskRecord(task2, (current) => this.events.append(current.record.taskId, type, data));
+      } finally {
+        release();
+      }
+    } catch {
+    }
+  }
   async waitMany(input2, timeoutSeconds = 30, signal) {
     this.assertStateDirectoryUsable();
     const targets = waitTargetsSchema.parse(input2);
@@ -71516,9 +71714,12 @@ var TaskManager = class {
           lockHeld: true
         });
         const lineageId = randomUUID20();
+        let preparingProject;
         try {
           task2.project = await createProjectCopy(record2.workingDirectory, task2.options.includePaths, (project) => {
+            preparingProject = project;
             task2.project = project;
+            this.preparingCopies.set(project, task2);
             this.events.append(record2.taskId, "copy.created", { copyDirectory: project.copyDirectory });
           }, this.config, task2.options.skills, policyStageOptions, {
             stateDirectory: this.config.stateDirectory,
@@ -71539,6 +71740,9 @@ var TaskManager = class {
             task2.project = void 0;
           }
           throw error62;
+        } finally {
+          if (preparingProject)
+            this.preparingCopies.delete(preparingProject);
         }
       }
       policyPreparation.rollbackHelpers = void 0;
@@ -73762,7 +73966,15 @@ var TaskManager = class {
   }
   async assertCopyCleanupConfirmed(project, options) {
     if (!options?.allowMissingCopy) {
-      await assertManagedCopyPresent(project);
+      try {
+        await assertManagedCopyPresent(project);
+      } catch (error62) {
+        const task2 = this.preparingCopies.get(project);
+        if (error62 instanceof ManagedCopyMissingError && task2?.owned && task2.project === project && !task2.workspacePrepared && (task2.record.status === "queued" || task2.record.status === "starting")) {
+          throw new BridgeError("COPY_PREPARING", "The isolated copy of this task is still being prepared; retry after preparation finishes.");
+        }
+        throw error62;
+      }
     }
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError("TASK_NOT_READY", "Another snapshot of this copy is quarantined");

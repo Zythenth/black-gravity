@@ -82,7 +82,13 @@ Delivery waits until the destination is admitted and its active turn ends, using
 
 `black_gravity_peer_receipts` takes `groupId`, `after` and a `limit` of one to 20. Receipts show `agy-reported` provenance, destinations, status and SHA-256. Bodies and internal transport IDs are omitted. The cursor pages through a snapshot. Reread a page to check updated states. The destination's public results may reproduce received data and remain available through the normal readers.
 
-The same ID and content preserve identity. Conflicting content pauses with `PEER_MESSAGE_CONFLICT`. Limits and truncation pause with `PEER_LIMIT_EXCEEDED`. Ambiguous confirmation requires inspection and explicit resumption with the persisted ID. A denied route or terminal destination fails without starting another session. Cancellation reaches active continuations and terminal groups reject new turns.
+The same ID and content preserve identity. Conflicting content pauses with `PEER_MESSAGE_CONFLICT`. Limits and truncation pause with `PEER_LIMIT_EXCEEDED`.
+
+Delivery stays pending while the target copy is being prepared (`COPY_PREPARING`), the task is not ready (`TASK_NOT_READY`), or process cleanup is unverified (`PROCESS_CLEANUP_UNVERIFIED`). These refusals retry for up to 30 seconds from the first refusal of the delivery. `STATE_BUSY` still retries without a limit. A definitive refusal or exhausted retry pauses the group with `PEER_DELIVERY_FAILED`. After addressing the cause, resume explicitly with `black_gravity_group_start` to retry the failed input with the same ID.
+
+Ambiguous confirmation still pauses with `PEER_DISPATCH_UNVERIFIED`, leaves the input pending, and requires inspection and explicit resumption with the persisted ID. A denied route still fails its receipt without pausing the group. Cancellation reaches active continuations and terminal groups reject new turns.
+
+Group status includes `deliveries` when there are receipts: counts by state and up to 20 failed entries with their message IDs, routes and codes, plus a truncation flag. Receipt errors can include `cause.category`: `definitive`, `transient-exhausted`, `route-denied` or `unverified`. For `COPY_MISSING`, `cause.missingEntry` can name `copy`, `baseline` or `baseline-head`. `black_gravity_events` reports `peer.delivery-failed` or `peer.delivery-unverified` on the retained target task, or the source if no target is retained. These events omit bodies and transport IDs.
 
 Implementation tasks under native policy without an explicit output schema use `{"summary":"..."}` to make the guarded `finish` call available. Explicit schemas and other role contracts are preserved. Envelopes in the public `summary` field are recognized without exposing private reasoning.
 

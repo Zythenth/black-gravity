@@ -54,6 +54,7 @@
   ["output-schemas", 258, 288],
   ["payload-safety", 266, 291],
   ["peer-contract", 194, 255],
+  ["peer-delivery", 30000, 130000],
   ["peer-input", 29579, 126541],
   ["peer-messages", 125, 181],
   ["permissions-command", 689, 1033],

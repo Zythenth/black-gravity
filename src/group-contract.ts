@@ -74,6 +74,17 @@ export const groupNodeRecordSchema = z.object({
 export const peerDeliveryStateSchema = z.enum(['pending', 'queued', 'sent', 'failed', 'cancelled']);
 export type PeerDeliveryState = z.infer<typeof peerDeliveryStateSchema>;
 
+const peerDeliveryCauseSchema = z.object({
+  category: z.enum(['transient-exhausted', 'definitive', 'route-denied', 'unverified']),
+  missingEntry: z.enum(['copy', 'baseline', 'baseline-head']).optional(),
+}).strict();
+export type PeerDeliveryCause = z.infer<typeof peerDeliveryCauseSchema>;
+export type PeerDeliveryEvent = PeerDeliveryCause & { groupId: string; messageId: string; fromNode: string; toNode: string; code: string };
+
+const peerDeliveryErrorSchema = z.object({
+  code: z.string(), message: z.string(), cause: peerDeliveryCauseSchema.optional(),
+}).strict().refine(error => !error.cause?.missingEntry || error.code === 'COPY_MISSING');
+
 export const peerDeliverySchema = z.object({
   sourceTaskId: z.string().uuid(),
   sourceNode: nodeKeySchema,
@@ -85,7 +96,8 @@ export const peerDeliverySchema = z.object({
   targetTaskId: z.string().uuid().optional(),
   state: peerDeliveryStateSchema,
   continuationTaskId: z.string().uuid().optional(),
-  error: z.object({ code: z.string(), message: z.string() }).strict().optional(),
+  error: peerDeliveryErrorSchema.optional(),
+  pausedGroup: z.literal(true).optional(),
 }).strict().superRefine((delivery, ctx) => {
   if (typeof delivery.text === 'string') {
     const expectedSha256 = createHash('sha256').update(delivery.text, 'utf8').digest('hex');
@@ -111,6 +123,10 @@ export const peerDeliverySchema = z.object({
       path: ['continuationTaskId'],
     });
   }
+  if (delivery.pausedGroup && ((delivery.state !== 'failed' && delivery.state !== 'cancelled') ||
+      (delivery.error?.cause?.category !== 'definitive' && delivery.error?.cause?.category !== 'transient-exhausted'))) {
+    ctx.addIssue({ code: 'custom', message: 'A delivery that paused its group requires a definitive failure', path: ['pausedGroup'] });
+  }
 });
 export type PeerDelivery = z.infer<typeof peerDeliverySchema>;
 
@@ -122,7 +138,7 @@ export const peerReceiptSchema = z.object({
   state: peerDeliveryStateSchema,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   continuationTaskId: z.string().uuid().optional(),
-  error: z.object({ code: z.string(), message: z.string() }).strict().optional(),
+  error: peerDeliveryErrorSchema.optional(),
   source: z.literal('agy-reported'),
 }).strict();
 export type PeerReceipt = z.infer<typeof peerReceiptSchema>;
@@ -141,6 +157,17 @@ export const coordinationCauseSchema = z.object({
   frame: z.string().max(128).regex(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/).optional(),
 }).strict();
 export type CoordinationCause = z.infer<typeof coordinationCauseSchema>;
+
+export function coordinationErrorFields(error: unknown): Omit<CoordinationCause, 'frame'> {
+  const name = error instanceof Error ? error.constructor?.name : undefined;
+  const fields = error !== null && typeof error === 'object' ? error as { code?: unknown; syscall?: unknown } : {};
+  const cause: Omit<CoordinationCause, 'frame'> = {
+    errorClass: typeof name === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(name) ? name : error instanceof Error ? 'Error' : 'NonError',
+  };
+  if (typeof fields.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(fields.code)) cause.code = fields.code;
+  if (typeof fields.syscall === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(fields.syscall)) cause.syscall = fields.syscall;
+  return cause;
+}
 
 export const groupRecordSchema = z.object({
   version: z.literal(1), groupId: z.string().uuid(), definitionSha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -182,8 +209,19 @@ export const groupRecordSchema = z.object({
   }
 });
 export type GroupRecord = z.infer<typeof groupRecordSchema>;
+const MAX_SUMMARY_DELIVERY_FAILURES = 20;
+
+const deliveryFailureSummarySchema = z.object({
+  messageId: z.string().uuid(), fromNode: nodeKeySchema, toNode: nodeKeySchema, code: z.string(),
+}).strict();
+
 export const groupSummarySchema = z.object({
   budget: groupBudgetStatusSchema.optional(),
+  deliveries: z.object({
+    counts: z.record(peerDeliveryStateSchema, z.number().int().nonnegative()),
+    failed: z.array(deliveryFailureSummarySchema).max(MAX_SUMMARY_DELIVERY_FAILURES),
+    truncated: z.boolean(),
+  }).strict().optional(),
   workflow: z.object({ finalNode: z.string(), fileSources: z.record(z.string(), z.string()).optional() }).strict().optional(),
   groupId: z.string().uuid(), definitionSha256: z.string().regex(/^[a-f0-9]{64}$/),
   workingDirectory: z.string(), title: z.string(), state: groupStateSchema,
@@ -199,11 +237,20 @@ export const groupSummarySchema = z.object({
   }).strict()).max(32),
 }).strict();
 export function summarizeGroup(record: GroupRecord, resumeRequired = record.state === 'paused') {
+  const counts = { pending: 0, queued: 0, sent: 0, failed: 0, cancelled: 0 };
+  const failed: z.infer<typeof deliveryFailureSummarySchema>[] = [];
+  for (const item of record.peerDeliveries ?? []) {
+    counts[item.state]++;
+    if (item.error && (item.state === 'failed' || (item.state === 'cancelled' && item.error.code !== 'GROUP_CANCELLED'))) {
+      failed.push({ messageId: item.messageId, fromNode: item.sourceNode, toNode: item.toNode, code: item.error.code });
+    }
+  }
   return groupSummarySchema.parse({
     groupId: record.groupId, definitionSha256: record.definitionSha256,
     ...(record.definition.workflow ? { workflow: { finalNode: record.definition.workflow.finalNode, ...(record.definition.workflow.fileSources ? { fileSources: record.definition.workflow.fileSources } : {}) } } : {}),
     workingDirectory: record.definition.workingDirectory, title: record.definition.title, state: record.state,
     createdAt: record.createdAt, updatedAt: record.updatedAt, resumeRequired, error: record.error,
+    ...(record.peerDeliveries?.length ? { deliveries: { counts, failed: failed.slice(0, MAX_SUMMARY_DELIVERY_FAILURES), truncated: failed.length > MAX_SUMMARY_DELIVERY_FAILURES } } : {}),
     nodes: record.definition.jobs.map(({ key, owner, dependsOn }) => {
       const { checkpoint, ...node } = record.nodes[key]!;
       return { key, owner, dependsOn, ...node, ...(checkpoint ? { checkpoint: { sha256: checkpoint.sha256, phase: checkpoint.phase,

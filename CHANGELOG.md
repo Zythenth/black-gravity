@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Group peer messages retry while a target copy is being prepared. Definitive delivery failures and exhausted retries pause the group; resuming retries the same input ID. Group status, receipts and task events show delivery failures without exposing message bodies.
+
 - Windows process cleanup shares a 15-second `taskkill` budget across all targets in each reconciliation. Cleanup still depends on a valid process listing. ProcessContainer reports the last observed step and elapsed time when PowerShell fails while checking system Node.js.
 
 - An `agy` task whose process closes on time no longer times out during cleanup. If the first check observes no remaining processes but cannot confirm cleanup, confirmation by identity gets a window of about 16 seconds. Cleanup events and logs report why a check did not confirm, and a blocked preview includes the reason in `PROCESS_CLEANUP_UNVERIFIED`.

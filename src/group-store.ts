@@ -4,8 +4,11 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { BridgeError } from './types.js';
 import { StateStore, replaceStateFile } from './state-store.js';
-import { groupRecordSchema, groupDefinitionSha256, type GroupRecord } from './group-contract.js';
+import { coordinationErrorFields, groupRecordSchema, groupDefinitionSha256, type GroupRecord } from './group-contract.js';
 import { groupReadiness } from './task-groups.js';
+
+type GroupStateCheck = 'lstat' | 'unsafe-file' | 'read' | 'json' | 'schema' | 'identity' | 'checkpoint' | 'profiles' | 'readiness';
+type UnsafeFileReason = 'not-file' | 'symlink' | 'nlink' | 'size';
 
 export class GroupStore {
   readonly state: StateStore;
@@ -33,20 +36,38 @@ export class GroupStore {
   }
   read(groupId: string): GroupRecord {
     const file = this.file(groupId);
+    let check: GroupStateCheck = 'lstat';
+    let reason: UnsafeFileReason | undefined;
     try {
       const stat = lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 5 * 1024 * 1024) throw Error('Unsafe group file');
-      const record = groupRecordSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 5 * 1024 * 1024) {
+        check = 'unsafe-file';
+        reason = stat.isSymbolicLink() ? 'symlink' : !stat.isFile() ? 'not-file' : stat.nlink !== 1 ? 'nlink' : 'size';
+        throw Error('Unsafe group file');
+      }
+      check = 'read';
+      const content = readFileSync(file, 'utf8');
+      check = 'json';
+      const parsed: unknown = JSON.parse(content);
+      check = 'schema';
+      const record = groupRecordSchema.parse(parsed);
+      check = 'identity';
       if (record.groupId.toLowerCase() !== groupId.toLowerCase() || record.definitionSha256 !== groupDefinitionSha256(record.definition)) throw Error('Group identity or definition changed');
+      check = 'checkpoint';
       for (const node of Object.values(record.nodes)) if (node.checkpoint && node.checkpoint.sha256 !== workflowCheckpointSha256(node.checkpoint.data)) throw Error('Workflow checkpoint identity changed');
+      check = 'profiles';
       const keys = record.definition.jobs.map(job => job.key);
       if (Object.keys(record.profiles).length !== keys.length || keys.some(key => !Object.hasOwn(record.profiles, key))) throw Error('Group profiles mismatch');
+      check = 'readiness';
       groupReadiness({ nodes: record.definition.jobs.map(({ key, owner, dependsOn }) => ({ key, owner, dependsOn })) },
         Object.fromEntries(Object.entries(record.nodes).map(([key, value]) => [key, value.state])));
       return record;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new BridgeError('GROUP_NOT_FOUND', 'Unknown group');
-      throw new BridgeError('INVALID_STATE', 'Invalid private group state');
+      const fields = coordinationErrorFields(error);
+      if (fields.code === 'ENOENT') throw new BridgeError('GROUP_NOT_FOUND', 'Unknown group');
+      const cause = { ...fields, check, ...(reason ? { reason } : {}) };
+      process.stderr.write('Group state rejected: ' + JSON.stringify({ groupId, ...cause }) + '\n');
+      throw new BridgeError('INVALID_STATE', 'Invalid private group state', { cause });
     }
   }
   list(): GroupRecord[] {

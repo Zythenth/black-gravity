@@ -1,4 +1,16 @@
 import { processCleanupCauses, processCleanupCodes, type ProcessCleanupReason } from './process-tree.js';
+import { KEY_REGEX } from './task-groups.js';
+
+const uuidPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+const peerEventFields = {
+  groupId: uuidPattern,
+  messageId: uuidPattern,
+  fromNode: KEY_REGEX,
+  toNode: KEY_REGEX,
+  code: /^[A-Z][A-Z0-9_]{0,63}$/,
+  category: /^(?:transient-exhausted|definitive|route-denied|unverified)$/,
+  missingEntry: /^(?:copy|baseline|baseline-head)$/,
+};
 
 function cleanupReason(value: unknown): ProcessCleanupReason | undefined {
   if (!value || typeof value !== 'object') return undefined;
@@ -14,9 +26,17 @@ function cleanupReason(value: unknown): ProcessCleanupReason | undefined {
 }
 
 export function logTaskEvent(taskId: string, type: string, data: unknown): void {
-  if (!type.startsWith('task.') && type !== 'process.started' && type !== 'process.cleanup') return;
+  const peerDelivery = type === 'peer.delivery-failed' || type === 'peer.delivery-unverified';
+  if (!peerDelivery && !type.startsWith('task.') && type !== 'process.started' && type !== 'process.cleanup') return;
   const details = data && typeof data === 'object' ? data as Record<string, unknown> : {};
   const entry: Record<string, unknown> = { timestamp: new Date().toISOString(), taskId, type };
+  if (peerDelivery) {
+    if (!uuidPattern.test(taskId)) return;
+    for (const [key, pattern] of Object.entries(peerEventFields)) {
+      const value = details[key];
+      if (typeof value === 'string' && pattern.test(value)) entry[key] = value;
+    }
+  }
   if (type === 'process.started' && typeof details.pid === 'number') entry.pid = details.pid;
   if (type === 'task.failed' && typeof details.code === 'string') entry.code = details.code;
   if (type === 'process.cleanup') {

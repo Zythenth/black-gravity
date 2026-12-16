@@ -337,13 +337,19 @@ const COPY_MISSING_MESSAGE =
 const BASELINE_MISSING_MESSAGE =
   "The private baseline of this task's isolated copy no longer exists; a restart or a temporary-directory cleanup may have removed it. The bridge does not recreate it and never runs in the original project. Discard the task and start a new one.";
 
-async function lstatManagedEntry(target: string, kind: 'dir' | 'file', missingMessage: string): Promise<void> {
+export class ManagedCopyMissingError extends BridgeError {
+  constructor(message: string, public readonly missingEntry: 'copy' | 'baseline' | 'baseline-head') {
+    super('COPY_MISSING', message);
+  }
+}
+
+async function lstatManagedEntry(target: string, kind: 'dir' | 'file', missingMessage: string, missingEntry: ManagedCopyMissingError['missingEntry']): Promise<void> {
   let info;
   try {
     info = await lstat(target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new BridgeError('COPY_MISSING', missingMessage);
+      throw new ManagedCopyMissingError(missingMessage, missingEntry);
     }
     throw error;
   }
@@ -354,9 +360,9 @@ async function lstatManagedEntry(target: string, kind: 'dir' | 'file', missingMe
 }
 
 export async function assertManagedCopyPresent(project: Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'>): Promise<void> {
-  await lstatManagedEntry(project.copyDirectory, 'dir', COPY_MISSING_MESSAGE);
-  await lstatManagedEntry(project.gitDirectory, 'dir', BASELINE_MISSING_MESSAGE);
-  await lstatManagedEntry(path.join(project.gitDirectory, 'HEAD'), 'file', BASELINE_MISSING_MESSAGE);
+  await lstatManagedEntry(project.copyDirectory, 'dir', COPY_MISSING_MESSAGE, 'copy');
+  await lstatManagedEntry(project.gitDirectory, 'dir', BASELINE_MISSING_MESSAGE, 'baseline');
+  await lstatManagedEntry(path.join(project.gitDirectory, 'HEAD'), 'file', BASELINE_MISSING_MESSAGE, 'baseline-head');
 }
 
 export async function verifyManagedCopy(project: ProjectCopy): Promise<void> {
@@ -725,6 +731,12 @@ export async function copyVerifiedFile(
   }
 }
 
+let prepareWaitHook: ((point: 'after-created', info: { project: ProjectCopy; taskId?: string }) => Promise<void> | undefined) | undefined;
+
+export function setPrepareWaitHookForTesting(hook: typeof prepareWaitHook): void {
+  prepareWaitHook = hook;
+}
+
 export async function createProjectCopy(
   sourceDirectory: string,
   includePaths?: string[],
@@ -862,6 +874,8 @@ export async function createProjectCopy(
       }
     }
     onCreated?.(project);
+    const wait = prepareWaitHook?.('after-created', { project, taskId: workspace?.taskId });
+    if (wait) await wait;
     const budget = { remainingBytes: limits.maxCopyBytes };
     for (const relative of selected) {
       const source = await checkedPath(sourceDirectory, relative, true);
@@ -1048,7 +1062,7 @@ export async function inspectOpenCodeWriteIdentity(project: ProjectCopy): Promis
   if (!project.executionPolicy) {
     for (const entry of AGENT_GUARD_PATHS) {
       await assertNoLinkAncestryAsync(path.join(project.copyDirectory, entry), project.copyDirectory);
-      await lstatManagedEntry(path.join(project.copyDirectory, entry), 'file', 'A managed file in the isolated copy is missing');
+      await lstatManagedEntry(path.join(project.copyDirectory, entry), 'file', 'A managed file in the isolated copy is missing', 'copy');
     }
   }
   const copy = await lstat(project.copyDirectory, { bigint: true });

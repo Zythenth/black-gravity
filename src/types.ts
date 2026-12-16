@@ -203,8 +203,8 @@ export interface RunOptions extends AgentPolicySelection {
 }
 
 export class BridgeError extends Error {
-  constructor(public readonly code: string, message: string) {
-    super(message);
+  constructor(public readonly code: string, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'BridgeError';
   }
 }

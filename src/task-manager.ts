@@ -3,11 +3,11 @@ import { observeGroupBudget, requireGroupBudget } from './group-budget.js';
 import { extractPeerMessages, peerOriginSchema, peerContextSchema, isPeerRouteAllowed, type PeerOrigin } from './peer-messages.js';
 import { GroupStore } from './group-store.js';
 import { jointWaitPage, waitTargetsSchema } from './joint-wait.js';
-import { groupAdmissionSchema, type GroupAdmission } from './group-contract.js';
+import { groupAdmissionSchema, type GroupAdmission, type PeerDeliveryEvent } from './group-contract.js';
 import { GroupManager } from './group-manager.js';
 import { ProjectMemoryStore, type MemorySnapshot } from './project-memory.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
-import { validateProjectRoot, listProjectFiles } from './isolation.js';
+import { validateProjectRoot, listProjectFiles, ManagedCopyMissingError } from './isolation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -238,6 +238,7 @@ export class TaskManager {
   private readonly queue: string[] = [];
   private active = 0;
   private readonly activeTasks = new Map<string, { projectKey: string; kind: string; copyLock?: string }>();
+  private readonly preparingCopies = new WeakMap<ProjectCopy, InternalTask>();
   private waiting = 0;
   private batching = 0;
   private stopped = false;
@@ -3725,6 +3726,22 @@ export class TaskManager {
     return this.events.read(taskId, after, limit);
   }
 
+  appendPeerDeliveryEvent(targetTaskId: string | undefined, sourceTaskId: string, data: PeerDeliveryEvent): void {
+    try {
+      const release = this.state.acquire('registry');
+      try {
+        this.refresh();
+        const target = targetTaskId ? this.tasks.get(targetTaskId) : undefined;
+        const task = target ?? this.tasks.get(sourceTaskId);
+        if (!task) return;
+        const type = data.category === 'unverified' ? 'peer.delivery-unverified' : 'peer.delivery-failed';
+        this.writeTaskRecord(task, current => this.events.append(current.record.taskId, type, data));
+      } finally { release(); }
+    } catch {
+      // Event reporting is best effort; the persisted group receipt records the failure.
+    }
+  }
+
   async waitMany(input: unknown, timeoutSeconds = 30, signal?: AbortSignal) {
     this.assertStateDirectoryUsable();
     const targets = waitTargetsSchema.parse(input);
@@ -4235,12 +4252,15 @@ export class TaskManager {
           lockHeld: true,
         });
         const lineageId = randomUUID();
+        let preparingProject: ProjectCopy | undefined;
         try {
           task.project = await createProjectCopy(
             record.workingDirectory,
             task.options.includePaths,
             project => {
+              preparingProject = project;
               task.project = project;
+              this.preparingCopies.set(project, task);
               this.events.append(record.taskId, 'copy.created', { copyDirectory: project.copyDirectory });
             },
             this.config,
@@ -4264,6 +4284,8 @@ export class TaskManager {
             task.project = undefined;
           }
           throw error;
+        } finally {
+          if (preparingProject) this.preparingCopies.delete(preparingProject);
         }
       }
 
@@ -6591,7 +6613,16 @@ export class TaskManager {
     options?: { excludeTaskId?: string; lockHeld?: boolean; allowMissingCopy?: boolean },
   ): Promise<void> {
     if (!options?.allowMissingCopy) {
-      await assertManagedCopyPresent(project);
+      try {
+        await assertManagedCopyPresent(project);
+      } catch (error) {
+        const task = this.preparingCopies.get(project);
+        if (error instanceof ManagedCopyMissingError && task?.owned && task.project === project && !task.workspacePrepared &&
+            (task.record.status === 'queued' || task.record.status === 'starting')) {
+          throw new BridgeError('COPY_PREPARING', 'The isolated copy of this task is still being prepared; retry after preparation finishes.');
+        }
+        throw error;
+      }
     }
     if (this.hasQuarantinedCopySibling(project)) {
       throw new BridgeError('TASK_NOT_READY', 'Another snapshot of this copy is quarantined');
