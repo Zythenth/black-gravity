@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { git, type HostGitOptions } from './host-git.js';
 import { isUtf8 } from 'node:buffer';
-import { constants, createReadStream, lstatSync, readFileSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { constants, createReadStream, lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { makeOwnedTempDirectory, removeTempDirectoryOwner } from './temporary-directories.js';
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -482,7 +483,10 @@ export async function discardProjectCopy(project: ProjectCopy): Promise<void> {
       if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to delete a replaced copy directory');
     }
   }
-  for (const [directory] of targets) await rm(path.resolve(directory!), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const [directory] of targets) {
+    await rm(path.resolve(directory!), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (!ownedWorkspaceDir) removeTempDirectoryOwner(directory);
+  }
   if (ownedWorkspaceDir) {
     await rm(path.join(ownedWorkspaceDir, 'workspace.json'), { force: true }).catch(() => {});
     const remaining = await readdir(ownedWorkspaceDir).catch(() => []);
@@ -846,8 +850,7 @@ export async function createProjectCopy(
     copyDirectory = fixedWorkspace.copyDirectory;
     gitDirectory = fixedWorkspace.gitDirectory;
   } else {
-    copyDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-copy-'));
-    gitDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-baseline-'));
+    ({ copyDirectory, gitDirectory } = makeTemporaryProjectDirectories());
   }
   const baseline = new Map<string, string>();
   const project: ProjectCopy = {
@@ -1782,11 +1785,22 @@ export async function snapshotCopyFiles(project: ProjectCopy, limits: ProjectLim
   return new Map(checked.eligible.map(file => [file, checked.records.get(file)!.sha256]));
 }
 
+function makeTemporaryProjectDirectories(): Pick<ProjectCopy, 'copyDirectory' | 'gitDirectory'> {
+  const temp = realpathSync(os.tmpdir());
+  const copyDirectory = makeOwnedTempDirectory(path.join(temp, 'black-gravity-copy-'));
+  try {
+    return { copyDirectory, gitDirectory: makeOwnedTempDirectory(path.join(temp, 'black-gravity-baseline-')) };
+  } catch (error) {
+    rmSync(copyDirectory, { recursive: true, force: true });
+    removeTempDirectoryOwner(copyDirectory);
+    throw error;
+  }
+}
+
 export async function forkProjectCopy(project: ProjectCopy, limits: ProjectLimits): Promise<ProjectCopy> {
   const preflight = await inspectCopyFiles(project, limits, false);
   const auxPaths = managedAuxiliarySet(project);
-  const copyDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-copy-'));
-  const gitDirectory = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-baseline-'));
+  const { copyDirectory, gitDirectory } = makeTemporaryProjectDirectories();
   const fork: ProjectCopy = {
     ...project,
     executionPolicy: undefined,
@@ -1798,7 +1812,7 @@ export async function forkProjectCopy(project: ProjectCopy, limits: ProjectLimit
     blockedFiles: preflight.blocked,
   };
   try {
-    const tempBaselineDir = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-worktree-'));
+    const tempBaselineDir = makeOwnedTempDirectory(path.join(os.tmpdir(), 'black-gravity-worktree-'));
     try {
       const budget = { remainingBytes: limits.maxCopyBytes };
       for (const relative of preflight.eligible) {
@@ -1874,6 +1888,7 @@ export async function forkProjectCopy(project: ProjectCopy, limits: ProjectLimit
         throw new BridgeError('UNSAFE_PROJECT_PATH', 'Private baseline worktree was replaced or escaped temporary storage');
       }
       await rm(absolute, { recursive: true, force: true });
+      removeTempDirectoryOwner(absolute);
     }
   } catch (error) {
     await discardProjectCopy(fork);

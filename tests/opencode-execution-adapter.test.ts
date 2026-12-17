@@ -35,7 +35,7 @@ import { BridgeError } from '../src/types.js';
 import { taskTokenUsage } from '../src/usage.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
 import { assertReadFixtureOutcome, createReadFixture } from './read-fixture.js';
-import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -55,7 +55,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
   const repoDir = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   mkdirSync(repoDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
@@ -129,11 +129,14 @@ writeFileSync(target, 'plugin-executed', 'utf8');
 }
 
 test('a) read fixture executes read-only via TaskManager, aggregates usage, and isolates argv/stdin/cwd', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
   const fixture = createReadFixture(ws.repoDir);
-  const rec = path.join(ws.root, 'record-read.json');
+  const telemetry = path.join(ws.root, 'read-telemetry');
+  const rec = path.join(telemetry, 'record-read.json');
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
+    ...readOnlyOpenCodeFixture(ws.root, hostDetection, { telemetry }),
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'read'],
   });
@@ -230,6 +233,7 @@ test('b) openCodeEnvironment strips inherited OPENCODE_* variables on Linux and 
 });
 
 test('c) config neutralization skips project opencode.json and .opencode plugins while un-neutralized control executes them', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
   const markerDir = path.join(ws.root, 'outside-markers');
   const markerFile = path.join(markerDir, 'plugin-ran.txt');
@@ -237,6 +241,7 @@ test('c) config neutralization skips project opencode.json and .opencode plugins
 
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
+    ...readOnlyOpenCodeFixture(ws.root, hostDetection),
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'config-probe'],
   });
@@ -276,7 +281,9 @@ test('c) config neutralization skips project opencode.json and .opencode plugins
 });
 
 test('d) tool denials, auto-rejected asks, and non-read tools become EXECUTION_INCOMPLETE', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const cases = [
     { scenario: 'write-denied', tool: 'edit' },
@@ -287,6 +294,7 @@ test('d) tool denials, auto-rejected asks, and non-read tools become EXECUTION_I
 
   for (const item of cases) {
     const adapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--scenario', item.scenario],
     });
@@ -320,10 +328,13 @@ test('d) tool denials, auto-rejected asks, and non-read tools become EXECUTION_I
 });
 
 test('e) stream errors, missing step_finish, protocol garbage, and missing binary produce typed failures', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const errorAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'error'],
   });
@@ -342,6 +353,7 @@ test('e) stream errors, missing step_finish, protocol garbage, and missing binar
 
   for (const scenario of ['no-finish', 'garbage'] as const) {
     const adapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--scenario', scenario],
     });
@@ -359,6 +371,7 @@ test('e) stream errors, missing step_finish, protocol garbage, and missing binar
   }
 
   const missingAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: path.join(ws.root, 'missing-opencode-binary'),
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, missingAdapter));
@@ -484,8 +497,12 @@ test('f2) resume inside the PID namespace checks session list before run', async
   assert.equal(existsSync(rec), false);
 });
 
-test('g) listModels and version parse CLI output and propagate failures', async () => {
+test('g) listModels and version parse CLI output and propagate failures', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
+  const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE],
   });
@@ -497,6 +514,7 @@ test('g) listModels and version parse CLI output and propagate failures', async 
   assert.equal(await adapter.version(), '2.4.3');
 
   const failingAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'models-fail'],
   });
@@ -592,12 +610,15 @@ test('i) executable resolution rejects non-absolute paths and executables inside
 });
 
 test('j) child environment secrets are redacted across errors, completed responses, and utility failures', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const secret = 'zq-test-opaque-key-0123456789';
   const baseOptions = {
+    ...contained,
     executable: process.execPath,
     allowedEnvVars: ['MOCK_PROVIDER_API_KEY'],
-    env: { ...process.env, MOCK_PROVIDER_API_KEY: secret },
+    env: { ...contained.env, MOCK_PROVIDER_API_KEY: secret },
   };
 
   const leakAdapter = new OpenCodeExecutionAdapter({
@@ -668,14 +689,18 @@ test('k) sanitizeChildPath drops relative, missing, duplicate, and untrusted-dir
   }
 
   const fixture = createReadFixture(ws.repoDir);
-  const rec = path.join(ws.root, 'record-path.json');
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
+  const telemetry = path.join(ws.root, 'path-telemetry');
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection, { telemetry });
+  const rec = path.join(telemetry, 'record-path.json');
   const nodeDir = path.dirname(process.execPath);
   const inputPath = ['.', 'relbin', repoBin, nodeDir].join(path.delimiter);
   const expectedPath = sanitizeChildPath(inputPath, ws.repoDir);
   const baseEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH'),
+    Object.entries(contained.env).filter(([key]) => key.toUpperCase() !== 'PATH'),
   );
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'read'],
     env: { ...baseEnv, PATH: inputPath },
@@ -704,13 +729,16 @@ test('k) sanitizeChildPath drops relative, missing, duplicate, and untrusted-dir
 });
 
 test('l) tool_use metadata in raw is redacted for child environment secrets', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const secret = 'zq-test-opaque-key-0123456789';
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'leak-tool'],
     allowedEnvVars: ['MOCK_PROVIDER_API_KEY'],
-    env: { ...process.env, MOCK_PROVIDER_API_KEY: secret },
+    env: { ...contained.env, MOCK_PROVIDER_API_KEY: secret },
   });
   const result = await adapter.execute({
     taskId: 't-leak-tool',
@@ -723,13 +751,16 @@ test('l) tool_use metadata in raw is redacted for child environment secrets', as
 });
 
 test('m) JSON-escaped child environment secrets are redacted in completed responses', async t => {
+  if (!requireOpenCodeBwrap(t, hostDetection)) return;
   const ws = createWorkspace(t);
+  const contained = readOnlyOpenCodeFixture(ws.root, hostDetection);
   const secret = 'zq-test-opaque-key-0123456789';
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'leak-escaped'],
     allowedEnvVars: ['MOCK_PROVIDER_API_KEY'],
-    env: { ...process.env, MOCK_PROVIDER_API_KEY: secret },
+    env: { ...contained.env, MOCK_PROVIDER_API_KEY: secret },
   });
   const result = await adapter.execute({
     taskId: 't-leak-escaped',

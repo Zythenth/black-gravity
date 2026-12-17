@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { WINDOWS_LPAC_GIT_FLAG, WINDOWS_LPAC_GIT_REPORTERS, withoutWindowsLpacGitFlag } from './require-windows-lpac-git.mjs';
+import { currentTaskOwner, taskOwnerExitProven } from '../dist/src/process-tree.js';
+import { hasLinuxMountAlias } from '../dist/src/temporary-directories.js';
 
 // Bridge copies that tests never discard stay in the temp directory, so each run works in one of its own and removes it whole.
 // The prefix is short because it lengthens every path the tests create.
@@ -11,13 +13,10 @@ const OWNER_FILE = '.owner-pid';
 const ABANDONED_AFTER_MS = 60 * 60 * 1000;
 const REMOVE_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 200 };
 
-function processIsAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code !== 'ESRCH';
-  }
+function legacyOwnerEnded(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
 }
 
 function remove(directory) {
@@ -38,22 +37,42 @@ function removeAbandonedRuns(root) {
   for (const name of readdirSync(root)) {
     if (!name.startsWith(PREFIX)) continue;
     const directory = path.join(root, name);
-    let pid;
-    let modified;
+    const marker = path.join(directory, OWNER_FILE);
     try {
-      pid = Number(readFileSync(path.join(directory, OWNER_FILE), 'utf8'));
-      modified = statSync(directory).mtimeMs;
+      const info = lstatSync(directory, { bigint: true });
+      const file = lstatSync(marker, { bigint: true });
+      if (!info.isDirectory() || !file.isFile() || file.nlink !== 1n || file.size > 1024n ||
+          (process.getuid && (info.uid !== BigInt(process.getuid()) || file.uid !== info.uid))) continue;
+      const owner = JSON.parse(readFileSync(marker, 'utf8'));
+      const legacy = typeof owner === 'number';
+      if (!legacy && (!owner || owner.version !== 1 || owner.dev !== String(info.dev) || owner.ino !== String(info.ino) ||
+          owner.birthtimeNs !== String(info.birthtimeNs))) continue;
+      if (!legacy && process.platform === 'linux' &&
+          ((info.mode & 0o777n) !== 0o700n || (file.mode & 0o777n) !== 0o600n ||
+           typeof owner.ownerStart !== 'string' ||
+           (owner.ownerPidNamespace !== undefined && !/^pid:\[\d+\]$/.test(owner.ownerPidNamespace)))) continue;
+      const modified = legacy ? Number(info.mtimeMs) : Math.max(Number(info.mtimeMs), Number(file.mtimeMs));
+      if (Date.now() - modified <= ABANDONED_AFTER_MS || !(legacy ? legacyOwnerEnded(owner) : taskOwnerExitProven(owner)) ||
+          (process.platform === 'linux' && hasLinuxMountAlias([directory], false))) continue;
+      const current = lstatSync(directory, { bigint: true });
+      if (current.dev !== info.dev || current.ino !== info.ino || current.ctimeNs !== info.ctimeNs) continue;
+      const currentMarker = lstatSync(marker, { bigint: true });
+      if (currentMarker.dev !== file.dev || currentMarker.ino !== file.ino || currentMarker.ctimeNs !== file.ctimeNs) continue;
+      remove(directory);
     } catch {
       continue;
     }
-    if (Number.isSafeInteger(pid) && pid > 0 && !processIsAlive(pid) && Date.now() - modified > ABANDONED_AFTER_MS) remove(directory);
   }
 }
 
 const root = os.tmpdir();
 removeAbandonedRuns(root);
 const directory = mkdtempSync(path.join(root, PREFIX));
-writeFileSync(path.join(directory, OWNER_FILE), String(process.pid));
+const { dev, ino, birthtimeNs } = lstatSync(directory, { bigint: true });
+const { ownerPid, ownerStart, ownerPidNamespace } = currentTaskOwner(directory);
+writeFileSync(path.join(directory, OWNER_FILE), JSON.stringify({
+  version: 1, dev: String(dev), ino: String(ino), birthtimeNs: String(birthtimeNs), ownerPid, ownerStart, ownerPidNamespace,
+}), { mode: 0o600, flag: 'wx' });
 
 const selection = process.argv.slice(2);
 const options = ['--test', '--test-concurrency=1'];

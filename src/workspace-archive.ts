@@ -424,11 +424,11 @@ export async function archiveTaskCheckpoint(params: {
   return manifest;
 }
 
-export async function loadVerifiedTaskArchive(
+export async function loadTaskArchiveManifest(
   stateDirectory: string,
   taskId: string,
-  options?: { expectedManifestSha256?: string; verifyAllBlobs?: boolean },
-): Promise<VerifiedTaskArchive> {
+  expectedManifestSha256?: string,
+): Promise<{ manifest: TaskArchiveManifest; archiveDirectory: string }> {
   const canonicalState = await realpath(stateDirectory);
   const archiveDir = archiveDirectoryFor(canonicalState, taskId);
   await assertNoLinkAncestryAsync(archiveDir, canonicalState);
@@ -463,10 +463,18 @@ export async function loadVerifiedTaskArchive(
   if (computeManifestDigest(payload) !== manifestSha256) {
     throw new BridgeError('CHECKPOINT_INVALID', 'Archived checkpoint manifest digest mismatch');
   }
-  if (options?.expectedManifestSha256 && options.expectedManifestSha256 !== manifestSha256) {
+  if (expectedManifestSha256 && expectedManifestSha256 !== manifestSha256) {
     throw new BridgeError('CHECKPOINT_INVALID', 'Archived checkpoint manifest does not match task record digest');
   }
+  return { manifest, archiveDirectory: archiveDir };
+}
 
+export async function loadVerifiedTaskArchive(
+  stateDirectory: string,
+  taskId: string,
+  options?: { expectedManifestSha256?: string; verifyAllBlobs?: boolean },
+): Promise<VerifiedTaskArchive> {
+  const { manifest, archiveDirectory: archiveDir } = await loadTaskArchiveManifest(stateDirectory, taskId, options?.expectedManifestSha256);
   const patchPath = path.join(archiveDir, ARCHIVE_PATCH_FILE_NAME);
   await assertNoLinkAncestryAsync(patchPath, archiveDir);
   let patchBuf: Buffer;

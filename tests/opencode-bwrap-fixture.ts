@@ -6,6 +6,8 @@ import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { detectBubblewrap, type BubblewrapDetection } from '../src/linux-executor.js';
+import type { ExecutionRequest } from '../src/execution-contract.js';
+import type { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
 import { openCodeSandboxBase, removeOpenCodeWriteOverlay } from '../src/opencode-write-sandbox.js';
 import { StateStore } from '../src/state-store.js';
 
@@ -91,4 +93,81 @@ esac
 exec ${quote(detection.path!)} "$@"
 `, { mode: 0o700 });
   return { bwrapPath, telemetry, env: { ...process.env, XDG_DATA_HOME: data } };
+}
+
+export function requireOpenCodeBwrap(t: TestContext, detection = detectBubblewrap()): detection is BubblewrapDetection & { path: string } {
+  if (detection.available && detection.path) return true;
+  if (process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1') assert.fail(detection.reason);
+  t.skip('Requires Linux Bubblewrap');
+  return false;
+}
+
+export function readOnlyOpenCodeFixture(
+  root: string,
+  detection: BubblewrapDetection & { path: string },
+  options: { script?: string; readonlyFiles?: readonly string[]; telemetry?: string; namespaceStatus?: 'missing' | 'invalid' } = {},
+) {
+  const rootPath = realpathSync(root);
+  const bwrapPath = path.join(rootPath, `read-only-bwrap${options.namespaceStatus ? `-${options.namespaceStatus}-status` : ''}`);
+  const data = path.join(rootPath, 'read-only-fixture-data');
+  mkdirSync(path.join(data, 'opencode'), { mode: 0o700, recursive: true });
+  const readonlyFiles = [
+    options.script ?? path.join(fixtures, 'mock-opencode.mjs'),
+    path.join(fixtures, 'opencode-config-fixture.mjs'),
+    ...(options.readonlyFiles ?? []),
+  ];
+  const flags = readonlyFiles.flatMap(file => ['--ro-bind', file, file]);
+  if (options.telemetry) {
+    mkdirSync(options.telemetry, { recursive: true, mode: 0o700 });
+    flags.push('--bind', options.telemetry, options.telemetry);
+  }
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const statusOverride = options.namespaceStatus === 'invalid' ? 'printf "invalid status\\n" >&3; ' : '';
+  writeFileSync(bwrapPath, `#!/bin/sh
+${options.namespaceStatus ? `if [ "$1" = --json-status-fd ]; then ${statusOverride}shift 2; fi\n` : ''}case " $* " in
+  *" --share-net "*) exec ${[detection.path, ...flags].map(quote).join(' ')} "$@" ;;
+esac
+exec ${quote(detection.path)} "$@"
+`, { mode: 0o700 });
+  return { bwrapPath, env: { ...process.env, XDG_DATA_HOME: data } };
+}
+
+export async function assertReadOnlyOpenCodeRefused(adapter: OpenCodeExecutionAdapter, request: ExecutionRequest) {
+  const started: unknown[] = [];
+  await assert.rejects(adapter.execute(request, {
+    onProcessStarted: pid => started.push(pid),
+    onProcessLaunch: launch => started.push(launch),
+  }), { code: 'OPENCODE_READ_ONLY_UNCONTAINED' });
+  assert.deepEqual(started, []);
+}
+
+// Exercise the host process-tree/IPC accounting with real Bubblewrap still
+// enclosing the selected CLI command. Ordinary sandbox launches are unchanged.
+export function trackContainedFixtureAsProcessTree(
+  t: TestContext, adapter: OpenCodeExecutionAdapter, select: (command: string, gateUtility?: boolean) => boolean,
+) {
+  const subject = adapter as unknown as {
+    runContainedCommand(options: { commandArgs: readonly string[]; bwrapPath?: string; gateUtility?: boolean }): Promise<unknown>;
+    wrapWithContainment(
+      bwrapPath: string | undefined, cwd: string, executable: string, args: readonly string[],
+      sandbox?: readonly string[], writableCopy?: boolean, statusFd?: number,
+    ): { command: string; args: string[]; containment: string };
+  };
+  const run = subject.runContainedCommand.bind(subject);
+  const wrap = subject.wrapWithContainment.bind(subject);
+  t.mock.method(subject, 'runContainedCommand', (options: Parameters<typeof run>[0]) => {
+    if (!select(options.commandArgs[0]!, options.gateUtility)) return run(options);
+    const bwrap = options.bwrapPath;
+    assert.ok(bwrap, 'Process tracking fixture must launch under real Bubblewrap');
+    const wrapping = t.mock.method(subject, 'wrapWithContainment', (...[candidate, ...args]: Parameters<typeof wrap>) => {
+      assert.equal(candidate, undefined);
+      return { ...wrap(bwrap, ...args), containment: 'process-tree' };
+    });
+    try {
+      // The command is constructed synchronously before the first await.
+      return run({ ...options, bwrapPath: undefined });
+    } finally {
+      wrapping.mock.restore();
+    }
+  });
 }

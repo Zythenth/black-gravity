@@ -514,7 +514,7 @@ export function createMcpServer(adapter: CliAdapter, tasks: TaskManager, options
 
   if (toolEnabled(tasks.toolProfile, 'black_gravity_cleanup')) server.registerTool('black_gravity_cleanup', {
     outputSchema: outputSchemas.black_gravity_cleanup,
-    description: 'Remove finished copies older than COPY_RETENTION_HOURS. Active copies are preserved.',
+    description: 'Remove expired copies, enforce retained storage limits, and report unreferenced archives, receipts and private OpenCode data removed.',
     inputSchema: {},
   }, safe(() => tasks.cleanup()));
 

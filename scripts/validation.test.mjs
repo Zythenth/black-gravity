@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -139,6 +139,31 @@ function shardFixture(cwd, timings) {
   for (const script of ['test-shard.mjs', 'generate-test-weights.mjs', 'require-windows-lpac-git.mjs', 'run-tests.mjs']) {
     copyFileSync(new URL(`./${script}`, import.meta.url), path.join(scripts, script));
   }
+
+  const realDistSrc = fileURLToPath(new URL('../dist/src', import.meta.url));
+  if (!statSync(realDistSrc, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Expected built dist/src directory at ${realDistSrc}`);
+  }
+  const source = readFileSync(path.join(scripts, 'run-tests.mjs'), 'utf8');
+  const imports = [...source.matchAll(/^[ \t]*import\b\s*(?:[^'";()]+?\bfrom\s*)?(['"])(\.\.\/dist\/src\/[^'"\r\n]*)\1/gm)];
+  if (!imports.length) {
+    throw new Error('Expected run-tests.mjs to statically import at least one module from ../dist/src/');
+  }
+  for (const [, , specifier] of imports) {
+    const moduleFile = fileURLToPath(new URL(specifier, import.meta.url));
+    if (!statSync(moduleFile, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Expected run-tests.mjs import ${specifier} to be a regular file at ${moduleFile}`);
+    }
+  }
+
+  const dist = path.join(cwd, 'dist');
+  const link = path.join(dist, 'src');
+  mkdirSync(dist, { recursive: true });
+  symlinkSync(realDistSrc, link, process.platform === 'win32' ? 'junction' : 'dir');
+  if (realpathSync(link) !== realpathSync(realDistSrc)) {
+    throw new Error(`Expected shard fixture link ${link} to resolve to ${realDistSrc}`);
+  }
+
   writeFileSync(path.join(scripts, 'test-timings.json'), JSON.stringify(timings));
   return path.join(scripts, 'test-shard.mjs');
 }

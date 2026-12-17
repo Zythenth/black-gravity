@@ -108,6 +108,7 @@ export interface Config extends ProjectLimits {
   eventBufferSize: number;
   maxPromptChars: number;
   copyRetentionHours: number;
+  maxRetainedTaskBytes: number;
   stateDirectory: string;
   stateDirectoryInvalid?: boolean;
   memoryMaxEntries: number;
@@ -762,6 +763,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     eventBufferSize: positiveInteger(env.EVENT_BUFFER_SIZE, 2000, 100000),
     maxPromptChars: positiveInteger(env.MAX_PROMPT_CHARS, 50000, 1000000),
     copyRetentionHours: positiveInteger(env.COPY_RETENTION_HOURS, 168, 87600),
+    maxRetainedTaskBytes: positiveInteger(env.MAX_RETAINED_TASK_BYTES, 2 * 1024 ** 3, 1024 ** 4),
     stateDirectory: stateDir.stateDirectory,
     ...(stateDir.stateDirectoryInvalid ? { stateDirectoryInvalid: true } : {}),
     memoryMaxEntries,

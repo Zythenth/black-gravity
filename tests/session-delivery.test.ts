@@ -19,7 +19,7 @@ import { TaskManager } from '../src/task-manager.js';
 import type { RunOptions, TaskRecord } from '../src/types.js';
 import type { AcceptanceCriterion } from '../src/verification.js';
 import { waitForTask } from './wait-for-task.js';
-import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay, supportsOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { assertReadOnlyOpenCodeRefused, discardFixtureOverlays, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay, supportsOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 
 const cliFixture = fileURLToPath(new URL('../../tests/session-delivery-cli.mjs', import.meta.url));
 const shipped = fileURLToPath(new URL('../../plugin/anti-ai-craft/', import.meta.url));
@@ -44,8 +44,10 @@ function loadEvidence(record: Pick<TaskRecord, 'craftLoad'>): (NonNullable<TaskR
   return record.craftLoad;
 }
 
-async function setup(t: TestContext, { overrideReference, overrideResource, bubblewrap, agyFlags = [], customRole }: {
+async function setup(t: TestContext, { overrideReference, overrideResource, bubblewrap, agyFlags = [], customRole, changeCopy, readOnly }: {
   overrideReference?: string; overrideResource?: string; bubblewrap?: BubblewrapDetection; agyFlags?: string[]; customRole?: RoleDefinition;
+  changeCopy?: BubblewrapDetection & { path: string };
+  readOnly?: (BubblewrapDetection & { path: string }) | false;
 } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'bg-session-delivery-')));
   const state = path.join(root, 'state');
@@ -57,8 +59,11 @@ async function setup(t: TestContext, { overrideReference, overrideResource, bubb
   });
   const source = path.join(root, 'source');
   const writeContainment = bubblewrap ?? detectBubblewrap();
-  const contained = supportsOpenCodeOverlay(writeContainment) ? openCodeBwrapFixture(root, writeContainment) : undefined;
-  const log = path.join(contained?.telemetry ?? root, 'turns.jsonl');
+  const telemetry = path.join(root, 'opencode-observations');
+  const readContainment = changeCopy ?? readOnly;
+  const contained = readContainment ? readOnlyOpenCodeFixture(root, readContainment, { script: cliFixture, telemetry })
+    : readOnly !== false && supportsOpenCodeOverlay(writeContainment) ? openCodeBwrapFixture(root, writeContainment) : undefined;
+  const log = path.join(contained ? telemetry : root, 'turns.jsonl');
   await mkdir(source);
   execFileSync('git', ['init', '--quiet'], { cwd: source });
   await writeFile(path.join(source, 'source.txt'), 'fixture source\n');
@@ -88,9 +93,17 @@ async function setup(t: TestContext, { overrideReference, overrideResource, bubb
     ...(override ? { BRIDGE_ANTI_AI_CRAFT_DIRECTORY: override } : {}),
     ...(customRole ? { BRIDGE_CUSTOM_ROLES: JSON.stringify([customRole]) } : {}),
   });
+  if (readContainment) await mkdir(state, { recursive: true, mode: 0o700 });
   const agy = new CliAdapter(config, [cliFixture, 'agy', log, ...agyFlags]);
   const opencode = new OpenCodeExecutionAdapter({ executable: process.execPath, prefixArgs: [cliFixture, 'opencode', log],
-    containment: contained ? 'auto' : 'none', bwrapPath: contained?.bwrapPath, env: contained?.env });
+    containment: contained || readOnly === false ? 'auto' : 'none', bwrapPath: contained?.bwrapPath, env: contained?.env });
+  if (changeCopy) {
+    const execute = opencode.execute.bind(opencode);
+    t.mock.method(opencode, 'execute', async (...args: Parameters<OpenCodeExecutionAdapter['execute']>) => {
+      await writeFile(path.join(args[0].workingDirectory, 'source.txt'), 'unexpected edit\n');
+      return execute(...args);
+    });
+  }
   const manager = tasks = new TaskManager(agy, config, undefined, {
     executors: [{ provider: 'opencode', adapter: opencode }], linuxBwrapDetection: bubblewrap,
     agyProjectsDirectory: path.join(root, 'agy-projects'),
@@ -101,6 +114,20 @@ async function setup(t: TestContext, { overrideReference, overrideResource, bubb
     .map(line => JSON.parse(line) as Turn | { launch: true });
   const turns = async () => (await logEntries()).filter((item): item is Turn => 'prompt' in item);
   return { source, state, log, tasks: manager, opencode, submit, turns };
+}
+
+async function reviewSetup(t: TestContext, options?: Parameters<typeof setup>[1]) {
+  if (process.platform !== 'linux') return setup(t, { ...options, readOnly: false });
+  const detection = detectBubblewrap();
+  if (requireOpenCodeBwrap(t, detection)) return setup(t, { ...options, readOnly: detection });
+}
+
+function assertDeliveryRefused(f: Awaited<ReturnType<typeof setup>>, record: TaskRecord) {
+  assert.equal(record.status, 'failed');
+  assert.equal(record.error?.code, 'OPENCODE_READ_ONLY_UNCONTAINED');
+  assert.equal(record.report, undefined);
+  assert.equal(loadEvidence(record)?.delivery, undefined);
+  assert.ok(!f.tasks.readEvents(record.taskId).events.some(event => event.type === 'process.started'));
 }
 
 async function assertDeliveredInputs(turn: Turn, role: Role, expectedCriteria = criteria, roleName: string = role) {
@@ -136,9 +163,16 @@ for (const provider of ['agy', 'opencode'] as const) {
   for (const role of ['implementer', 'reviewer'] as const) {
     test(`${provider} ${role} receives the contract on stdin and can read pinned inputs`, async t => {
       if (provider === 'opencode' && role === 'implementer' && !requireOpenCodeOverlay(t)) return;
-      const f = await setup(t);
+      const openCodeReview = provider === 'opencode' && role === 'reviewer';
+      const f = openCodeReview ? await reviewSetup(t) : await setup(t);
+      if (!f) return;
       const extra = provider === 'agy' ? { allowedTools: ['view_file' as const] } : {};
       const done = await f.submit(provider, role, 'Inspect this task independently.', extra);
+      if (openCodeReview && process.platform !== 'linux') {
+        assertDeliveryRefused(f, done);
+        await assert.rejects(readFile(f.log), { code: 'ENOENT' });
+        return;
+      }
       const [turn] = await f.turns();
       assert.ok(turn);
       await assertDeliveredInputs(turn, role);
@@ -200,8 +234,14 @@ test('OpenCode delivers configured reviewer instructions before the report contr
     name: 'citation-reviewer', baseRole: 'reviewer' as const,
     instruction: 'Focus on whether the fixture finding quotes the complete source line.',
   };
-  const f = await setup(t, { customRole });
+  const f = await reviewSetup(t, { customRole });
+  if (!f) return;
   const done = await f.submit('opencode', customRole.name, 'Review the selected file.');
+  if (process.platform !== 'linux') {
+    assertDeliveryRefused(f, done);
+    await assert.rejects(readFile(f.log), { code: 'ENOENT' });
+    return;
+  }
   const [turn] = await f.turns();
   assert.ok(turn);
   await assertDeliveredInputs(turn, 'reviewer', criteria, customRole.name);
@@ -257,10 +297,17 @@ test('OpenCode refuses a mandatory reference denied by its fixed read rules', as
 
 test('OpenCode staged-reference read matching follows platform case rules', async t => {
   const reference = 'references/.ENV.private/notes.txt';
-  const f = await setup(t, { overrideReference: reference, overrideResource: reference });
+  const f = await reviewSetup(t, { overrideReference: reference, overrideResource: reference });
+  if (!f) return;
   const done = await f.submit('opencode', 'reviewer', 'Read the custom reference.');
   if (process.platform === 'win32') {
     assert.equal(done.error?.code, 'CRAFT_REQUIRED');
+    await assertReadOnlyOpenCodeRefused(f.opencode, {
+      taskId: randomUUID(), prompt: 'Read a valid reference', workingDirectory: f.source, mode: 'read-only', role: 'reviewer',
+    });
+    await assert.rejects(readFile(f.log), { code: 'ENOENT' });
+  } else if (process.platform !== 'linux') {
+    assertDeliveryRefused(f, done);
     await assert.rejects(readFile(f.log), { code: 'ENOENT' });
   } else {
     assert.equal(done.status, 'completed', JSON.stringify(done.error));
@@ -300,8 +347,17 @@ test('OpenCode reviewer refuses malformed, ungrounded or write-bearing reviews',
     ['EDIT_ATTEMPT', 'EXECUTION_INCOMPLETE'], ['COPY_CHANGED', 'READ_ONLY_VIOLATION'],
   ] as const) {
     await t.test(prompt, async sub => {
-      const f = await setup(sub);
+      const detection = prompt === 'COPY_CHANGED' ? detectBubblewrap() : undefined;
+      if (detection && !requireOpenCodeBwrap(sub, detection)) return;
+      const f = prompt === 'COPY_CHANGED' ? await setup(sub, { changeCopy: detection }) : await reviewSetup(sub);
+      if (!f) return;
       const done = await f.submit('opencode', 'reviewer', prompt);
+      if (process.platform !== 'linux') {
+        assertDeliveryRefused(f, done);
+        await assert.rejects(readFile(f.log), { code: 'ENOENT' });
+        return;
+      }
+      assert.ok(done.pid);
       assert.equal(done.status, 'failed');
       assert.equal(done.error?.code, code, JSON.stringify(done.error));
       assert.equal(done.report, undefined);
@@ -315,8 +371,14 @@ test('init listing, successful model claims and cross-session steps cannot manuf
     ['agy', 'INIT_ONLY', 'failed'], ['opencode', 'NO_SESSION', 'completed'], ['opencode', 'OTHER_SESSION', 'completed'],
   ] as const) {
     await t.test(prompt, async sub => {
-      const f = await setup(sub);
+      const f = provider === 'opencode' ? await reviewSetup(sub) : await setup(sub);
+      if (!f) return;
       const done = await f.submit(provider, 'implementer', prompt, { mode: 'read-only' });
+      if (provider === 'opencode' && process.platform !== 'linux') {
+        assertDeliveryRefused(f, done);
+        await assert.rejects(readFile(f.log), { code: 'ENOENT' });
+        return;
+      }
       assert.equal(done.status, status, JSON.stringify(done.error));
       assert.equal(loadEvidence(done)?.prepared?.length, 2);
       assert.deepEqual(done.craftLoad?.delivered, []);
@@ -349,7 +411,8 @@ test('legacy state keeps preparation and listing without treating either as deli
 });
 
 test('handoff uses the target role and criteria in a separate OpenCode reviewer session', async t => {
-  const f = await setup(t);
+  const f = await reviewSetup(t);
+  if (!f) return;
   const start = await f.submit('agy', 'implementer', 'Original implementation request.');
   assert.equal(start.status, 'completed', JSON.stringify(start.error));
   const context = await f.tasks.context(start.taskId);
@@ -357,6 +420,11 @@ test('handoff uses the target role and criteria in a separate OpenCode reviewer 
   const review = await f.submit('opencode', 'reviewer', 'Review the checkpoint.', {
     contextTaskId: start.taskId, expectedContextSha256: context.treeSha256, acceptanceCriteria: reviewCriteria,
   });
+  if (process.platform !== 'linux') {
+    assertDeliveryRefused(f, review);
+    assert.equal((await f.turns()).length, 1);
+    return;
+  }
   assert.equal(review.status, 'completed', JSON.stringify(review.error));
   assertDelivery(review, 'opencode');
   const [, turn] = await f.turns();
@@ -366,7 +434,8 @@ test('handoff uses the target role and criteria in a separate OpenCode reviewer 
 });
 
 test('agy to OpenCode handoff keeps inherited private memory out of reviewer stdin', async t => {
-  const f = await setup(t);
+  const f = await reviewSetup(t);
+  if (!f) return;
   const sentinel = 'SYNTHETIC_AGY_ONLY_MEMORY_FIXTURE';
   const { memory } = await f.tasks.writeMemory(f.source, 'reviewer', sentinel, null);
   const source = await f.submit('agy', 'implementer', 'Original implementation request.', {
@@ -379,6 +448,11 @@ test('agy to OpenCode handoff keeps inherited private memory out of reviewer std
   const review = await f.submit('opencode', 'reviewer', prompt, {
     contextTaskId: source.taskId, expectedContextSha256: context.treeSha256, acceptanceCriteria: reviewCriteria,
   });
+  if (process.platform !== 'linux') {
+    assertDeliveryRefused(f, review);
+    assert.equal((await f.turns()).length, 1);
+    return;
+  }
   const [agy, opencode] = await f.turns();
   assert.ok(agy && opencode);
   assert.ok(agy.prompt.includes(sentinel) && agy.prompt.includes('<bridge-memory-data>'));

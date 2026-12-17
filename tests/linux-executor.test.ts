@@ -727,6 +727,27 @@ test('executeLinuxTest refuses childProcesses=false and unavailable detection wi
   });
 });
 
+test('regression: executeLinuxTest leaves no scratch directory or marker when home inspection throws', { skip: process.platform !== 'linux' }, async t => {
+  const temp = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-scratch-test-')));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const copy = await mkdtemp(path.join(temp, 'black-gravity-copy-'));
+  t.mock.method(os, 'tmpdir', () => temp);
+  const failure = new Error('Could not inspect home directory');
+  t.mock.method(os, 'homedir', () => { throw failure; });
+
+  await assert.rejects(executeLinuxTest(
+    { executable: process.execPath, args: [] },
+    copy,
+    {
+      timeoutSeconds: 10,
+      stateDirectory: path.join(temp, 'state'),
+      detection: { available: true, path: process.execPath },
+      sandbox: { readPaths: [], writePaths: [], network: true, childProcesses: true, maxOutputChars: 4000 },
+    },
+  ), failure);
+  assert.deepEqual(await readdir(temp), [path.basename(copy)]);
+});
+
 test('TaskManager startTests refuses before queuing when linux-bwrap detection is unavailable and starts nothing', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'black-gravity-linux-refusal-')));
   const source = path.join(root, 'source');

@@ -6,13 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
-import { detectBubblewrap } from '../src/linux-executor.js';
+import { detectBubblewrap, type BubblewrapDetection } from '../src/linux-executor.js';
 import { OPEN_CODE_DATABASE } from '../src/opencode-write-sandbox.js';
-import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 
 const cli = fileURLToPath(new URL('../../tests/private-opencode-fixture.mjs', import.meta.url));
 
-function fixture(t: TestContext, scenario = 'clean', contained = false) {
+function fixture(t: TestContext, scenario = 'clean', contained: boolean | (BubblewrapDetection & { path: string }) = false) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'bg-private-opencode-'));
   t.after(() => {
     discardFixtureOverlays(path.join(root, 'state'));
@@ -21,8 +21,10 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
   const workingDirectory = path.join(root, 'work');
   const config = path.join(root, 'config', 'opencode');
   const data = path.join(root, 'data', 'opencode');
-  const bwrap = contained ? openCodeBwrapFixture(root, detectBubblewrap()) : undefined;
-  const trace = path.join(bwrap?.telemetry ?? root, 'trace');
+  const telemetry = path.join(root, 'opencode-observations');
+  const bwrap = contained === true ? openCodeBwrapFixture(root, detectBubblewrap())
+    : contained ? readOnlyOpenCodeFixture(root, contained, { script: cli, telemetry }) : undefined;
+  const trace = path.join(bwrap ? telemetry : root, 'trace');
   const extensions = ['dummy', 'black-gravity'];
   const markers = extensions.map(name => path.join(root, name + '.started'));
   for (const directory of [workingDirectory, config, data, ...['state', 'cache', 'tmp'].map(dir => path.join(root, dir))]) {
@@ -44,6 +46,7 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
         CREATE TABLE credential (id, integration_id, label, value);
         INSERT INTO credential VALUES ('fixture', 'fixture-provider', 'Fixture connection', '{"key":"synthetic-key"}');
       `);
+      if (contained !== true) db.exec("CREATE TABLE session_v2 (id TEXT); INSERT INTO session_v2 VALUES ('foreign-fixture-session');");
     } finally {
       db.close();
     }
@@ -75,7 +78,9 @@ function fixture(t: TestContext, scenario = 'clean', contained = false) {
 }
 
 test('delegated run and model discovery ignore fictitious global MCP and retain the native data directory', async t => {
-  const f = fixture(t);
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  const f = fixture(t, 'clean', detection);
   assert.deepEqual(await f.executor.listModels(), [{ id: 'fixture/model' }]);
   assert.equal((await f.run()).status, 'completed');
   f.assertIsolated();
@@ -91,7 +96,9 @@ for (const [scenario, reason] of [
   ['config-unknown', /Unexpected OpenCode configuration response/],
 ] as const) {
   test(`${scenario} is refused before models or task launch without revealing the config`, async t => {
-    const f = fixture(t, scenario);
+    const detection = detectBubblewrap();
+    if (!requireOpenCodeBwrap(t, detection)) return;
+    const f = fixture(t, scenario, detection);
     for (const invoke of [() => f.executor.listModels(), () => f.run()]) {
       await assert.rejects(invoke, (error: unknown) => {
         const diagnostic = error as { code: string; message: string };

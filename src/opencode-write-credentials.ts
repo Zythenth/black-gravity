@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { OPEN_CODE_DATABASE, OPEN_CODE_ORIGINAL_DATA, OPEN_CODE_RUNTIME, OPEN_CODE_SQLITE_MASK, openCodeWriteRuntimeError } from './opencode-write-sandbox.js';
+import { OPEN_CODE_DATABASE, OPEN_CODE_ORIGINAL_DATA, OPEN_CODE_RUNTIME, openCodeWriteRuntimeError } from './opencode-write-sandbox.js';
 import { redactDiagnostic } from './subprocess.js';
 
 const exec = promisify(execFile);
@@ -30,7 +30,7 @@ export const openCodeCredentialCheckSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('unavailable'), message: z.literal(comparisonUnavailable) }).strict(),
   z.object({ status: z.literal('changed'), message: z.literal(credentialsChanged),
     accounts: count, controlAccounts: count, providerCredentials: count,
-    // Counts-only snapshots produced by the first overlay candidate still load.
+    // Older counts-only snapshots still load.
     affectedAccounts: z.array(affectedAccount).max(maxAffectedAccounts).optional(),
     unidentified: count.optional(),
     identificationNotice: z.enum([hiddenAccounts, legacyAccounts, hiddenAndLegacyAccounts]).optional(),
@@ -43,25 +43,18 @@ const failedCheck: OpenCodeCredentialCheck = {
   message: comparisonUnavailable,
 };
 
-// This trusted command has no project mount, network, inherited environment or
-// OpenCode extensions. Only counts and bounded original public fields are selected.
+// In Bubblewrap the helper has no project mount, network or inherited environment.
 const dataCommand = String.raw`
-import { createHash } from 'node:crypto';
-import {
-  closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, unlinkSync, writeSync,
-} from 'node:fs';
-import { dirname, join } from 'node:path';
-import sqlite from 'node:sqlite';
+import { closeSync, lstatSync, openSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-const { backup, DatabaseSync } = sqlite;
 const [operation, original, local] = process.argv.slice(1);
 const suffixes = ['', '-wal', '-shm', '-journal'];
 const changing = new Error();
-const journal = new Error();
 const invalid = new Error();
-const uid = BigInt(process.getuid());
-const buffer = Buffer.alloc(64 * 1024);
+const uid = process.getuid && BigInt(process.getuid());
 process.umask(0o077);
 
 function stat(file) {
@@ -69,7 +62,7 @@ function stat(file) {
 }
 
 function safeFile(info) {
-  if (!info.isFile() || info.nlink !== 1n || info.uid !== uid || (info.mode & 0o022n) !== 0n) throw invalid;
+  if (!info.isFile() || info.nlink !== 1n || (uid !== undefined && (info.uid !== uid || (info.mode & 0o022n) !== 0n))) throw invalid;
   return info;
 }
 
@@ -82,17 +75,18 @@ function files(database) {
 
 function directory(path) {
   const info = stat(path);
-  if (!info?.isDirectory() || info.uid !== uid || (info.mode & 0o022n) !== 0n) throw invalid;
+  if (!info?.isDirectory() || (uid !== undefined && (info.uid !== uid || (info.mode & 0o022n) !== 0n))) throw invalid;
   return info;
 }
 
 function originalState() {
+  if (!process.env.BG_OPENCODE_SOURCE_IDENTITY) return [];
   const info = directory(dirname(original));
   if (info.dev + ':' + info.ino !== process.env.BG_OPENCODE_SOURCE_IDENTITY) throw invalid;
-  if (stat(original + '-journal')) throw journal;
   const entries = files(original);
-  if (entries[3]) throw journal;
-  return { info, entries };
+  const [main, wal, shm, journal] = entries;
+  if (journal || Boolean(wal) !== Boolean(shm) || (!main && wal)) throw changing;
+  return entries;
 }
 
 function sameFile(left, right) {
@@ -104,185 +98,80 @@ function sameBytes(left, right) {
     left?.mtimeNs === right?.mtimeNs && left?.ctimeNs === right?.ctimeNs;
 }
 
-function requireQuiet(before) {
-  const after = originalState();
-  if (after.entries.slice(1).some(Boolean) || !sameBytes(before.entries[0], after.entries[0]) ||
-      before.info.mtimeNs !== after.info.mtimeNs || before.info.ctimeNs !== after.info.ctimeNs) throw changing;
-}
-
-const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-const createFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
-
-function digest(fd, size, copyTo) {
-  const hash = createHash('sha256');
-  let position = 0;
-  while (position < size) {
-    const length = readSync(fd, buffer, 0, Math.min(buffer.length, size - position), position);
-    if (length === 0) break;
-    hash.update(buffer.subarray(0, length));
-    if (copyTo !== undefined) {
-      let written = 0;
-      while (written < length) {
-        const count = writeSync(copyTo, buffer, written, length - written, null);
-        if (count === 0) throw invalid;
-        written += count;
-      }
-    }
-    position += length;
-  }
-  return position === size ? hash.digest('hex') : undefined;
-}
-
-function copyQuiet(before, target) {
-  let input;
-  let copied = false;
-  try {
-    try { input = openSync(original, readFlags); }
-    catch (error) {
-      if (error.code === 'ENOENT') throw changing;
-      throw error;
-    }
-    const main = before.entries[0];
-    if (!sameBytes(main, safeFile(fstatSync(input, { bigint: true })))) throw changing;
-    const size = Number(main.size);
-    if (!Number.isSafeInteger(size)) throw invalid;
-    const expected = digest(input, size);
-    requireQuiet(before);
-    if (expected === undefined) throw invalid;
-    const output = openSync(target, createFlags, 0o600);
-    copied = true;
-    let transferred;
-    try { transferred = digest(input, size, output); }
-    finally { closeSync(output); }
-    requireQuiet(before);
-    if (transferred !== expected || digest(input, size) !== expected) throw changing;
-    requireQuiet(before);
-    const check = openSync(target, readFlags);
-    try {
-      if (safeFile(fstatSync(check, { bigint: true })).size !== main.size ||
-          digest(check, size) !== expected) throw invalid;
-    } finally { closeSync(check); }
-  } catch (error) {
-    if ((error === changing || error === journal) && copied) unlinkSync(target);
-    throw error;
-  } finally {
-    if (input !== undefined) closeSync(input);
-  }
-}
-
 function sqliteReadSettings(db) {
   db.exec('PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=250');
 }
 
-async function backupOriginal(target, afterChange = false) {
-  const { entries } = originalState();
-  const [main, wal, shm] = entries;
-  if (!main || Boolean(wal) !== Boolean(shm)) throw changing;
-  let source;
-  try {
-    try {
-      source = new DatabaseSync(original, { readOnly: true });
-      sqliteReadSettings(source);
-      // BEGIN alone is deferred. Reading sqlite_schema fixes the pager/WAL snapshot.
-      source.exec('BEGIN');
-      source.prepare('SELECT count(*) FROM sqlite_schema').get();
-    } catch (error) {
-      const code = error.errcode & 255;
-      if (afterChange || [5, 6, 8, 14].includes(code)) throw changing; // BUSY, LOCKED, READONLY, CANTOPEN
-      throw error;
-    }
-    const pinned = originalState().entries;
-    if (entries.some((file, i) => !sameFile(file, pinned[i])) ||
-        (wal && source.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal')) throw changing;
-    closeSync(openSync(target, createFlags, 0o600));
-    try {
-      await backup(source, target);
-    } catch (error) {
-      if (afterChange) throw changing;
-      throw error;
-    }
-    // The active read transaction protects the snapshot. Size and timestamps
-    // can change normally as a distinct process commits to its WAL.
-    if (!sameFile(main, originalState().entries[0])) throw changing;
-  } finally {
-    source?.close();
-  }
+function attach(db, name, file, immutable) {
+  const uri = pathToFileURL(file).href + '?mode=ro' + (immutable ? '&immutable=1' : '');
+  db.prepare('ATTACH DATABASE ? AS ' + name).run(uri);
 }
 
-function verifyDatabase(filename, selfContained) {
-  const entries = files(filename);
-  if (!entries[0] || (selfContained && entries.slice(1).some(Boolean))) throw invalid;
-  // Only a verified standalone private file may use immutable. A WAL-mode
-  // header in a checkpointed copy does not then require creating sidecars.
-  const db = !entries.slice(1).some(entry => entry && entry.size !== 0n)
-    ? new DatabaseSync(pathToFileURL(filename).href + '?immutable=1', { readOnly: true })
-    : new DatabaseSync(filename, { readOnly: true });
+function verifyOriginal(before) {
+  const after = originalState();
+  // A closed WAL-mode database cannot create shared memory on a read-only mount.
+  // Immutable reads are accepted only if the file stayed quiet without sidecars.
+  if (before[1] ? before.some((entry, i) => !sameFile(entry, after[i])) :
+      after.slice(1).some(Boolean) || !sameBytes(before[0], after[0])) throw changing;
+}
+
+function verifyDatabase(db, name) {
+  const rows = db.prepare('PRAGMA ' + name + '.integrity_check(1)').all();
+  if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw invalid;
+}
+
+const quoted = name => '"' + name.replaceAll('"', '""') + '"';
+const seedTables = new Set(['account', 'account_state', 'control_account', 'credential', 'migration']);
+const schemaStatements = {
+  table: /^CREATE TABLE\s/i,
+  index: /^CREATE (?:UNIQUE )?INDEX\s/i,
+  view: /^CREATE VIEW\s/i,
+  trigger: /^CREATE TRIGGER\s/i,
+};
+
+function prepare() {
+  const initial = originalState();
+  if (files(local).some(Boolean)) throw invalid;
+  closeSync(openSync(local, 'wx', 0o600));
+  const current = originalState();
+  // A writer can create the WAL pair before we attach. If the main file
+  // stayed unchanged, use SQLite's live WAL snapshot instead of an immutable read.
+  const before = !initial[1] && current[1] && sameBytes(initial[0], current[0]) ? current : initial;
+  const db = new DatabaseSync(local, { enableForeignKeyConstraints: false });
   try {
     sqliteReadSettings(db);
-    const result = db.prepare('PRAGMA integrity_check').iterate();
-    if (result.next().value?.integrity_check !== 'ok' || !result.next().done) throw invalid;
+    if (before[0]) attach(db, 'original', original, !before[1]);
+    db.exec('BEGIN');
+    if (before[0]) {
+      const schema = db.prepare("SELECT type, name, sql FROM original.sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY rowid").all();
+      if (schema.some(row => !Object.hasOwn(schemaStatements, row.type) || !schemaStatements[row.type].test(row.sql))) throw invalid;
+      for (const row of schema) if (row.type === 'table') db.prepare(row.sql).run();
+      for (const { type, name } of schema) {
+        if (type !== 'table' || !seedTables.has(name)) continue;
+        const table = quoted(name);
+        const columns = db.prepare('PRAGMA main.table_xinfo(' + table + ')').all()
+          .filter(column => column.hidden === 0).map(column => quoted(column.name)).join(', ');
+        db.exec('INSERT INTO main.' + table + ' (' + columns + ') SELECT ' + columns + ' FROM original.' + table);
+      }
+      // Install triggers only after seeding, so copied rows cannot populate other tables.
+      for (const row of schema) if (row.type !== 'table') db.prepare(row.sql).run();
+      for (const pragma of ['user_version', 'application_id']) {
+        const value = db.prepare('PRAGMA original.' + pragma).get()[pragma];
+        db.exec('PRAGMA main.' + pragma + '=' + value);
+      }
+    }
+    verifyDatabase(db, 'main');
+    verifyOriginal(before);
+    db.exec('COMMIT');
   } finally {
     db.close();
   }
 }
 
-async function captureOriginal(target) {
+function compare(db) {
   const before = originalState();
-  if (before.entries.slice(1).some(Boolean)) {
-    await backupOriginal(target);
-  } else {
-    try {
-      if (!before.entries[0]) {
-        requireQuiet(before);
-        return false;
-      }
-      copyQuiet(before, target);
-    } catch (error) {
-      // Never retry or copy a raw database with SQLite sidecars. A journal
-      // detected above or on entry to backupOriginal stops preparation.
-      if (error !== changing) throw error;
-      await backupOriginal(target, true);
-    }
-  }
-  verifyDatabase(target, true);
-  return true;
-}
-
-async function prepare() {
-  const mask = '${OPEN_CODE_SQLITE_MASK}';
-  const needsMask = stat(mask);
-  if (operation === 'prepare') {
-    directory(dirname(local));
-    if (files(local).some(Boolean)) throw invalid;
-    if (!await captureOriginal(local)) {
-      closeSync(openSync(local, createFlags, 0o600));
-      const empty = new DatabaseSync(local);
-      try { empty.exec('PRAGMA user_version=0'); }
-      finally { empty.close(); }
-      verifyDatabase(local, true);
-    }
-  } else if (!needsMask) {
-    directory(dirname(local));
-    verifyDatabase(local, false);
-  }
-  if (needsMask) {
-    // Unlink seed files through OverlayFS, which can create kernel whiteouts
-    // without granting the helper device creation privileges.
-    for (const suffix of suffixes) unlinkSync(join(mask, 'opencode.db' + suffix));
-  }
-}
-
-async function compare() {
-  directory(dirname(local));
-  const taskFiles = files(local);
-  if (!taskFiles[0]) throw invalid;
-  const snapshot = join(mkdtempSync('${OPEN_CODE_RUNTIME}/comparison-'), 'opencode.db');
-  const hasOriginal = await captureOriginal(snapshot);
-  const db = new DatabaseSync(':memory:');
-  sqliteReadSettings(db);
-  const attach = (name, file, options) => db.prepare('ATTACH DATABASE ? AS ' + name).run(pathToFileURL(file).href + '?' + options);
-  if (hasOriginal) attach('original', snapshot, 'mode=ro&immutable=1');
-  attach('task', local, taskFiles.slice(1).some(entry => entry && entry.size !== 0n) ? 'mode=ro' : 'mode=ro&immutable=1');
+  const hasOriginal = !!before[0];
+  if (hasOriginal) attach(db, 'original', original, !before[1]);
   db.exec('PRAGMA query_only=ON; BEGIN');
   const tables = [
     ['account', ['id'], ['access_token', 'refresh_token', 'token_expiry']],
@@ -329,26 +218,41 @@ async function compare() {
     }
     return total;
   });
-  db.close();
+  verifyOriginal(before);
   return JSON.stringify({ counts, affected });
 }
 
 try {
-  if (operation === 'compare') {
-    console.log(await compare());
-  } else {
-    await prepare();
+  directory(dirname(local));
+  if (operation === 'prepare') {
+    prepare();
     console.log('ready');
+  } else {
+    const taskFiles = files(local);
+    if (!taskFiles[0] || taskFiles[3]) throw invalid;
+    const db = new DatabaseSync(':memory:');
+    try {
+      sqliteReadSettings(db);
+      attach(db, 'task', local, !taskFiles.slice(1).some(entry => entry && entry.size !== 0n));
+      if (operation === 'compare') console.log(compare(db));
+      else {
+        verifyDatabase(db, 'task');
+        console.log('ready');
+      }
+    } finally {
+      db.close();
+    }
   }
 } catch (error) {
-  console.log(error === changing || error === journal ? 'changing' : 'unverified');
+  console.log(error === changing || [5, 6, 8, 14].includes(error.errcode & 255) ? 'changing' : 'unverified');
 }
 `;
 
 export function openCodeWriteDataError(kind: 'mount' | 'changing' | 'unverified') {
   switch (kind) {
     case 'mount':
-      return openCodeWriteRuntimeError('Bubblewrap could not mount the private overlay or read-only source for OpenCode SQLite.');
+      return openCodeWriteRuntimeError('Bubblewrap could not mount the private data directory or read-only source for OpenCode SQLite, or set up the contained working directory.',
+        'Check Linux Bubblewrap support and permissions on the working directory and private storage.');
     case 'changing':
       return openCodeWriteRuntimeError('The original OpenCode SQLite database is changing or has a rollback journal.',
         'Wait for OpenCode to finish writing or close it normally before retrying.');
@@ -364,18 +268,16 @@ async function inspectData(
   let stdout;
   let stderr;
   try {
+    const node = ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', dataCommand,
+      operation, `${OPEN_CODE_ORIGINAL_DATA}/opencode.db`, OPEN_CODE_DATABASE];
     ({ stdout, stderr } = await exec(bwrap, [
-      ...args,
-      '--ro-bind', realpathSync(process.execPath), helperPath,
-      '--remount-ro', '/',
-      '--chdir', OPEN_CODE_RUNTIME, '--',
-      '/bin/sh', '-c', 'printf "sqlite-helper\\n"; exec "$@"', 'sqlite-helper',
-      helperPath, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', dataCommand,
-      operation, `${OPEN_CODE_ORIGINAL_DATA}/opencode.db`, OPEN_CODE_DATABASE,
+      ...args, '--ro-bind', realpathSync(process.execPath), helperPath, '--remount-ro', '/',
+      '--chdir', OPEN_CODE_RUNTIME, '--', '/bin/sh', '-c', 'printf "sqlite-helper\\n"; exec "$@"', 'sqlite-helper',
+      helperPath, ...node,
     ], {
       cwd: '/',
       env: { HOME: `${OPEN_CODE_RUNTIME}/home`, TMPDIR: OPEN_CODE_RUNTIME, LANG: 'C' },
-      timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 16_384,
+      timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 16_384, windowsHide: true,
     }));
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stdout?: string };

@@ -13,11 +13,11 @@ import type { ExecutionRequest } from '../src/execution-contract.js';
 import { discardProjectCopy, readProcessCleanupMarkerSync } from '../src/isolation.js';
 import { detectBubblewrap } from '../src/linux-executor.js';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
-import { listProcessIdentities } from '../src/process-tree.js';
+import { descendantIdentities, listProcessIdentities } from '../src/process-tree.js';
 import { StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
-import { discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { assertReadOnlyOpenCodeRefused, discardFixtureOverlays, fixtureWriteRuntime, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay, trackContainedFixtureAsProcessTree } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const script = fileURLToPath(new URL('../../tests/opencode-effort-fixture.mjs', import.meta.url));
@@ -37,14 +37,16 @@ function fixture(t: TestContext, scenario: string, bwrapPath?: string, write = f
     ? readFileSync(journal, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
   const writeFixture = write ? openCodeBwrapFixture(root, { available: true, path: bwrapPath! }, telemetry) : undefined;
+  const readFixture = bwrapPath && !write
+    ? readOnlyOpenCodeFixture(root, { available: true, path: bwrapPath }, { script, telemetry }) : undefined;
   const started: number[] = [];
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
     prefixArgs: [script, journal, scenario],
-    containment: bwrapPath ? 'auto' : 'none',
-    bwrapPath: writeFixture?.bwrapPath ?? bwrapPath,
+    containment: bwrapPath || process.platform !== 'linux' ? 'auto' : 'none',
+    bwrapPath: writeFixture?.bwrapPath ?? readFixture?.bwrapPath,
     env: {
-      ...(writeFixture?.env ?? process.env),
+      ...(writeFixture?.env ?? readFixture?.env ?? process.env),
       HTTP_PROXY: 'http://127.0.0.1:1',
       OPENCODE_PASSWORD: 'must-not-be-inherited',
     },
@@ -64,6 +66,21 @@ function fixture(t: TestContext, scenario: string, bwrapPath?: string, write = f
   return { adapter, request, launches, onProcessStarted, started, workingDirectory, stateDirectory, nativeData };
 }
 
+async function containedEffortFixture(t: TestContext, scenario: string, { listDelayMs = 0, gated = false } = {}) {
+  if (process.platform !== 'linux') {
+    const f = fixture(t, scenario);
+    await assertReadOnlyOpenCodeRefused(f.adapter, f.request);
+    assert.deepEqual(f.launches(), []);
+    return;
+  }
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  const f = fixture(t, scenario, detection.path, false, listDelayMs);
+  writeFileSync(path.join(f.workingDirectory, 'tracked.txt'), 'fixture\n');
+  if (gated) trackContainedFixtureAsProcessTree(t, f.adapter, (_command, gateUtility) => gateUtility === true);
+  return f;
+}
+
 function assertPrivateCatalog(launches: Launch[], workingDirectory: string, queryCount: number) {
   const [serve] = launches.filter(launch => launch.argv[0] === 'serve');
   assert.ok(serve);
@@ -77,11 +94,11 @@ function assertPrivateCatalog(launches: Launch[], workingDirectory: string, quer
     assert.equal(client.argv[3], `location[directory]=${workingDirectory}`);
   }
   assert.ok(launches.every(launch => launch.passwordPresent === ['serve', 'api'].includes(launch.argv[0]!)));
-  if (process.platform !== 'win32') assert.throws(() => process.kill(serve.pid, 0), { code: 'ESRCH' });
 }
 
 test('polls empty and partial catalogs on one private listener and attests only exported assistant metadata', async t => {
-  const f = fixture(t, 'partial');
+  const f = await containedEffortFixture(t, 'partial');
+  if (!f) return;
   const result = await f.adapter.execute(f.request, { onProcessStarted: f.onProcessStarted });
   assert.equal(result.status, 'completed');
   assert.equal(result.processCleanup?.verified, true);
@@ -89,14 +106,17 @@ test('polls empty and partial catalogs on one private listener and attests only 
   assert.equal((result.raw as EffortReceipt).effectiveEffort, effort);
   const calls = f.launches();
   assertPrivateCatalog(calls, f.workingDirectory, 3);
+  assert.ok(f.started[0]);
+  assert.throws(() => process.kill(f.started[0]!, 0), { code: 'ESRCH' });
   const run = calls.find(call => call.argv[0] === 'run')!;
   assert.deepEqual(run.argv.slice(run.argv.indexOf('--model')), ['--model', `${model}#${effort}`]);
   assert.equal(run.cwd, f.workingDirectory);
   assert.deepEqual(calls.at(-1)?.argv, ['session', 'export', 'ses_effortFixture', '--standalone', '--sanitize']);
 });
 
-test('fast catalog and export utilities verify cleanup after slow process enumeration without Bubblewrap', async t => {
-  const f = fixture(t, 'confirmed', undefined, false, 950);
+test('fast catalog and export utilities verify cleanup after slow process enumeration with contained commands', async t => {
+  const f = await containedEffortFixture(t, 'confirmed', { listDelayMs: 950, gated: true });
+  if (!f) return;
   const reports = new Map<number, boolean>();
   const result = await f.adapter.execute(f.request, {
     onProcessStarted: f.onProcessStarted,
@@ -132,14 +152,17 @@ for (const [scenario, code] of [
   ['bad-listener', 'OPENCODE_EFFORT_CATALOG_UNAVAILABLE'],
 ] as const) {
   test(`refuses ${scenario} without launching run`, async t => {
-    const f = fixture(t, scenario);
+    const f = await containedEffortFixture(t, scenario);
+    if (!f) return;
     const result = await f.adapter.execute(f.request, { onProcessStarted: f.onProcessStarted });
     assert.ok(result.status === 'failed');
     assert.equal(result.error.code, code);
     assert.doesNotMatch(result.error.message, /fixture-only trailing output/);
     assert.equal(result.processCleanup?.verified, true);
-    assert.ok(f.launches().every(call => call.argv[0] !== 'run'));
-    if (scenario === 'bad-listener') assert.ok(f.launches().every(call => call.argv[0] !== 'api'));
+    const commands = f.launches().map(call => call.argv[0]);
+    assert.ok(commands.includes('serve'));
+    assert.equal(commands.includes('api'), scenario !== 'bad-listener');
+    assert.ok(!commands.includes('run'));
   });
 }
 
@@ -155,7 +178,8 @@ for (const [scenario, verification] of [
   ['run-warning', 'unavailable'],
 ] as const) {
   test(`does not attest effort on ${scenario}`, async t => {
-    const f = fixture(t, scenario);
+    const f = await containedEffortFixture(t, scenario);
+    if (!f) return;
     const result = await f.adapter.execute(f.request, { onProcessStarted: f.onProcessStarted });
     assert.ok(result.status === 'failed');
     assert.equal(result.processCleanup?.verified, true);
@@ -167,17 +191,20 @@ for (const [scenario, verification] of [
     assert.equal(result.error.code, verification === 'mismatch'
       ? 'OPENCODE_EFFORT_MISMATCH' : 'OPENCODE_EFFORT_VERIFICATION_UNAVAILABLE');
     const exported = f.launches().find(call => call.argv[1] === 'export');
+    assert.ok(f.launches().some(call => call.argv[0] === 'run'));
     if (scenario === 'run-warning') {
       assert.equal(exported, undefined);
     } else {
       assert.ok(exported);
-      if (process.platform !== 'win32') assert.throws(() => process.kill(exported.pid, 0), { code: 'ESRCH' });
+      assert.ok(f.started.at(-1));
+      assert.throws(() => process.kill(f.started.at(-1)!, 0), { code: 'ESRCH' });
     }
   });
 }
 
 test('cancellation during catalog lookup reaps the client and server without starting run', async t => {
-  const f = fixture(t, 'confirmed');
+  const f = await containedEffortFixture(t, 'confirmed', { gated: true });
+  if (!f) return;
   const controller = new AbortController();
   const pids: number[] = [];
   const result = await f.adapter.execute(f.request, {
@@ -199,31 +226,44 @@ test('cancellation during catalog lookup reaps the client and server without sta
 });
 
 test('cancellation after the gated client starts reaps the foreground CLI and launcher', async t => {
-  const f = fixture(t, 'blocked-client');
+  const f = await containedEffortFixture(t, 'blocked-client', { gated: true });
+  if (!f) return;
   const controller = new AbortController();
   let client: Launch | undefined;
+  let descendants: number[] = [];
+  let capture: Promise<void> | undefined;
+  let captureError: unknown;
   const watch = setInterval(() => {
+    if (capture) return;
     client = f.launches().find(call => call.argv[0] === 'api');
-    if (client) controller.abort();
+    const launcher = f.started[1];
+    if (!client || launcher === undefined) return;
+    capture = listProcessIdentities().then(list => {
+      descendants = descendantIdentities(list, launcher).map(proc => proc.pid);
+    }).catch(error => { captureError = error; }).finally(() => controller.abort());
   }, 25);
   try {
     const result = await f.adapter.execute(f.request, {
       signal: controller.signal,
       onProcessStarted: f.onProcessStarted,
     });
+    await capture;
+    assert.equal(captureError, undefined);
     assert.ok(client);
     assert.equal(result.status, 'cancelled');
     assert.equal(result.processCleanup?.verified, true);
     assert.ok(f.launches().every(call => call.argv[0] !== 'run'));
     const live = await listProcessIdentities();
-    assert.ok(!live.some(proc => proc.pid === client?.pid || f.started.includes(proc.pid)));
+    assert.ok(descendants.length > 0);
+    assert.ok(!live.some(proc => descendants.includes(proc.pid) || f.started.includes(proc.pid)));
   } finally {
     clearInterval(watch);
   }
 });
 
 test('a stop-send EPIPE leaves IPC open for the gated client reaping acknowledgement', async t => {
-  const f = fixture(t, 'blocked-client');
+  const f = await containedEffortFixture(t, 'blocked-client', { gated: true });
+  if (!f) return;
   const controller = new AbortController();
   const spawn = childProcess.spawn;
   let errorBeforeAcknowledgement = false;
@@ -239,14 +279,12 @@ test('a stop-send EPIPE leaves IPC open for the gated client reaping acknowledge
       if (message.reaped === true) acknowledged = true;
     });
     const send = child.send.bind(child);
-    t.mock.method(child, 'send', (
-      message: Parameters<typeof child.send>[0],
-      callback: (error: Error | null) => void,
-    ) => {
-      if (message !== 'stop') return send(message, callback);
+    t.mock.method(child, 'send', (...args: Parameters<typeof child.send>) => {
+      const callback = args.at(-1) as ((error: Error | null) => void) | undefined;
+      if (args[0] !== 'stop' || typeof callback !== 'function') return send(...args);
       // Keep the real stop/reap exchange, but report a write error before
       // Node can deliver the launcher's acknowledgement.
-      const sent = send(message, () => {});
+      const sent = send(...args.map(value => value === callback ? () => {} : value) as Parameters<typeof child.send>);
       queueMicrotask(() => {
         errorBeforeAcknowledgement = child.connected && !acknowledged;
         callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
@@ -271,7 +309,8 @@ test('a stop-send EPIPE leaves IPC open for the gated client reaping acknowledge
 });
 
 test('a launcher killed before identity capture cannot start the catalog client or attest cleanup', async t => {
-  const f = fixture(t, 'confirmed', undefined, false, 950);
+  const f = await containedEffortFixture(t, 'confirmed', { listDelayMs: 950, gated: true });
+  if (!f) return;
   const result = await f.adapter.execute(f.request, {
     onProcessStarted: pid => {
       f.onProcessStarted(pid);
@@ -281,11 +320,13 @@ test('a launcher killed before identity capture cannot start the catalog client 
   assert.ok(result.status === 'failed');
   assert.equal(result.error.code, 'OPENCODE_EFFORT_CLEANUP_FAILED');
   assert.equal(result.processCleanup?.verified, false);
+  assert.equal(f.started.length, 2);
   assert.ok(f.launches().every(call => !['api', 'run'].includes(call.argv[0]!)));
 });
 
 test('server cleanup cannot mask unverified catalog client cleanup', async t => {
-  const f = fixture(t, 'unverified-client');
+  const f = await containedEffortFixture(t, 'unverified-client', { gated: true });
+  if (!f) return;
   const reports = new Map<number, boolean>();
   const result = await f.adapter.execute(f.request, {
     onProcessStarted: f.onProcessStarted,
@@ -303,7 +344,7 @@ test('server cleanup cannot mask unverified catalog client cleanup', async t => 
 for (const hostAborts of [false, true]) {
   test(`effort session-list deadline with host ${hostAborts ? 'timeout' : 'still active'}`, async t => {
     const detection = detectBubblewrap();
-    if (!detection.available || !detection.path) return t.skip('OpenCode resume requires a Bubblewrap PID namespace');
+    if (!requireOpenCodeBwrap(t, detection)) return;
     const f = fixture(t, 'confirmed', detection.path);
     const host = new AbortController();
     const sessionListDeadline = new AbortController();
@@ -328,7 +369,8 @@ for (const hostAborts of [false, true]) {
 }
 
 test('a no-effort turn still uses the base model and needs neither catalog nor session export', async t => {
-  const f = fixture(t, 'partial');
+  const f = await containedEffortFixture(t, 'partial');
+  if (!f) return;
   const result = await f.adapter.execute({ ...f.request, effort: undefined });
   assert.equal(result.status, 'completed');
   assert.equal((result.raw as EffortReceipt).effectiveEffort, undefined);
@@ -398,7 +440,16 @@ function taskManagerFixture(f: ReturnType<typeof fixture>) {
 }
 
 test('TaskManager discards positive effort evidence when the read-only copy fails final verification', async t => {
-  const f = fixture(t, 'modify-copy');
+  const f = await containedEffortFixture(t, 'confirmed');
+  if (!f) return;
+  const execute = f.adapter.execute.bind(f.adapter);
+  t.mock.method(f.adapter, 'execute', async (...args: Parameters<typeof execute>) => {
+    const result = await execute(...args);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.effectiveEffort, effort);
+    writeFileSync(path.join(args[0].workingDirectory, 'README.md'), 'modified by the host fixture\n');
+    return result;
+  });
   const { manager, state, options, cleanup } = taskManagerFixture(f);
   try {
     const queued = await manager.run({ ...options, model, effort });
@@ -424,9 +475,13 @@ test('TaskManager discards positive effort evidence when the read-only copy fail
 
 test('TaskManager persists confirmed effort and resumes with the original requested effort', async t => {
   const detection = detectBubblewrap();
-  if (!detection.available || !detection.path) return t.skip('OpenCode resume requires a Bubblewrap PID namespace');
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const f = fixture(t, 'confirmed', detection.path);
   const { manager, state, options, cleanup } = taskManagerFixture(f);
+  writeFileSync(path.join(f.workingDirectory, 'tracked.txt'), 'fixture\n');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: f.workingDirectory });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+    'commit', '-m', 'Catalog probe fixture'], { cwd: f.workingDirectory });
   try {
     const queued = await manager.run({ ...options, model, effort });
     const first = await waitForTask(manager, queued.taskId);

@@ -24,11 +24,13 @@ import {
   upsertProcessCleanupMarkerEntrySync,
 } from '../src/isolation.js';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
+import { detectBubblewrap } from '../src/linux-executor.js';
 import { BOOT_UNAVAILABLE_START, listProcessIdentities, PROCESS_LISTING_TIMEOUT_MS, readBootId, reconcileLaunchIdentity, recordedProcessStart, type ProcessIdentity } from '../src/process-tree.js';
 import { StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import { BridgeError, type TaskRecord } from '../src/types.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
+import { assertReadOnlyOpenCodeRefused, readOnlyOpenCodeFixture, requireOpenCodeBwrap } from './opencode-bwrap-fixture.js';
 import { createReadFixture } from './read-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
@@ -195,38 +197,6 @@ test('C1) containment declarations on Agy, OpenCode, undefined, and omitted adap
   const cli = new CliAdapter(ws.config, [MOCK_AGY]);
   assert.equal(new AgyExecutionAdapter(cli, ws.config).processContainment, 'tracked');
 
-  const ocAdapter = new OpenCodeExecutionAdapter({
-    executable: process.execPath,
-    prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
-    containment: 'none',
-  });
-  assert.equal(ocAdapter.processContainment, 'none');
-
-  const fixture = createReadFixture(ws.repoDir);
-  let startedLaunch: ProcessLaunch | undefined;
-  let callbackCleanup: TaskRecord['processCleanup'] | undefined;
-  const result = await ocAdapter.execute(
-    {
-      taskId: randomUUID(),
-      prompt: fixture.prompt,
-      workingDirectory: ws.repoDir,
-      role: 'reviewer',
-      mode: 'read-only',
-    },
-    {
-      onProcessLaunch(launch) {
-        startedLaunch = launch;
-      },
-      onProcessCleanup(cleanup) {
-        callbackCleanup = cleanup;
-      },
-    },
-  );
-  assert.equal(result.status, 'completed');
-  assert.equal(startedLaunch?.containment, 'none');
-  assert.equal(callbackCleanup?.containment, 'none');
-  assert.equal(result.processCleanup?.containment, 'none');
-
   assert.equal(declaredProcessContainment(undefined), 'none');
   const adapterWithoutField: ExecutionAdapter = {
     identity: { id: 'no-containment', provider: 'no-containment', version: '1' },
@@ -236,6 +206,38 @@ test('C1) containment declarations on Agy, OpenCode, undefined, and omitted adap
     },
   };
   assert.equal(declaredProcessContainment(adapterWithoutField), 'none');
+
+  const detection = detectBubblewrap();
+  if (process.platform === 'linux' && !requireOpenCodeBwrap(t, detection)) return;
+  const contained = detection.path ? readOnlyOpenCodeFixture(ws.root, { ...detection, path: detection.path }) : undefined;
+  const spawnLog = path.join(ws.root, 'refused.jsonl');
+  const ocAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
+    executable: process.execPath,
+    prefixArgs: [MOCK_OPENCODE, ...(contained ? [] : ['--spawn-log', spawnLog]), '--scenario', 'read'],
+    containment: 'auto',
+  });
+  const request = {
+    taskId: randomUUID(), prompt: createReadFixture(ws.repoDir).prompt,
+    workingDirectory: ws.repoDir, role: 'reviewer', mode: 'read-only',
+  } satisfies ExecutionRequest;
+  if (!contained) {
+    assert.equal(ocAdapter.processContainment, 'none');
+    await assertReadOnlyOpenCodeRefused(ocAdapter, request);
+    assert.ok(!existsSync(spawnLog));
+    return;
+  }
+  assert.equal(ocAdapter.processContainment, 'none');
+  let startedLaunch: ProcessLaunch | undefined;
+  let callbackCleanup: TaskRecord['processCleanup'] | undefined;
+  const result = await ocAdapter.execute(request, {
+    onProcessLaunch(launch) { startedLaunch = launch; },
+    onProcessCleanup(cleanup) { callbackCleanup = cleanup; },
+  });
+  assert.equal(result.status, 'completed');
+  assert.equal(startedLaunch?.containment, 'contained');
+  assert.equal(callbackCleanup?.containment, 'contained');
+  assert.equal(result.processCleanup?.containment, 'contained');
 });
 
 test('C2) mixed copy cleanup and preview obey containment level instead of executor name', async t => {

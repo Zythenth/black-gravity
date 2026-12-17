@@ -5,6 +5,7 @@ import { computeProjectId, memorySummarySchema } from './project-memory.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { craftLoadSchema, legacyCraftLoadSchema } from './craft.js';
 import { stagedExecutionPolicySchema } from './execution-policy.js';
@@ -21,7 +22,7 @@ import { parseSandboxPolicySnapshot, sandboxPolicyDigest, sandboxPolicySchema, t
 import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.js';
 import { validateStateDirectory, type ConfigurationIssue } from './config.js';
 import { readMigrationMarker, samePath } from './state-migration.js';
-import { copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
+import { assertNoLinkAncestrySync, copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
 import { BOOT_UNAVAILABLE_START, currentTaskOwner, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
 
@@ -31,6 +32,7 @@ const uuid = /^[a-f0-9-]{36}$/;
 const canonicalUuidSchema = z.string().uuid();
 const SANITIZED_CACHE_VERSION = 1;
 const maxSandboxPolicyFileBytes = 2 * 20 * 1000 * 6 + 4096;
+const maxDiscardEvidenceBytes = 75_000_000;
 const modelSelectionSchema = z.object({ version: z.literal(1), model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).nullable() }).strict();
 const providerModelSelectionSchema = z.object({ version: z.literal(1), model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/).nullable() }).strict();
 const PROVIDER_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
@@ -554,6 +556,67 @@ export class StateStore {
     const temporary = target + '.' + randomUUID() + '.tmp';
     try {
       writeFileSync(temporary, this.formatSnapshot(task, preserveRedacted), { flag: 'wx', mode: 0o600, flush: true });
+      replaceStateFile(temporary, target);
+    } finally { rmSync(temporary, { force: true }); }
+  }
+
+  readTaskEvents(taskId: string): { events: BridgeEvent[]; cursor: number; redacted?: true } | undefined {
+    const file = this.file(taskId);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 70_000_000) {
+      throw new BridgeError('INVALID_STATE', 'Unsafe task snapshot for event preservation');
+    }
+    const { events, cursor, redacted } = snapshotSchema.pick({ events: true, cursor: true, redacted: true }).parse(JSON.parse(readFileSync(file, 'utf8')));
+    if (events.some(event => event.taskId !== taskId || event.sequence > cursor)) {
+      throw new BridgeError('INVALID_STATE', 'Invalid persisted event sequence');
+    }
+    return { events: events.map(expandEvent), cursor, redacted };
+  }
+
+  saveDiscardEvidence(record: TaskRecord, reason: 'cap' | 'time' | 'size',
+    persisted: { events: BridgeEvent[]; cursor: number } | undefined, previewSha256?: string,
+    receipt: TaskRecord['agentPolicyReceipt'] | { sha256: string; bytes: number } = record.agentPolicyReceipt): void {
+    const { taskId, status, createdAt, startedAt, completedAt, integratedAt, discardedAt, model, effort, mode, role, exitCode } = record;
+    const target = path.join(this.directory, 'discard-evidence', path.basename(this.file(taskId)) + '.gz');
+    const parent = path.dirname(target);
+    assertNoLinkAncestrySync(target, this.directory);
+    mkdirSync(parent, { mode: 0o700, recursive: true });
+    const directory = lstatSync(parent);
+    if (!directory.isDirectory() || (process.getuid && (directory.uid !== process.getuid() || (directory.mode & 0o077) !== 0))) {
+      throw new BridgeError('INVALID_STATE', 'Discard evidence directory is not private');
+    }
+    const previous = lstatSync(target, { throwIfNoEntry: false });
+    if (previous && (!previous.isFile() || previous.nlink !== 1 || previous.size > maxDiscardEvidenceBytes ||
+        (process.getuid && (previous.uid !== process.getuid() || (previous.mode & 0o077) !== 0)))) {
+      throw new BridgeError('INVALID_STATE', 'Previous discard evidence is unsafe');
+    }
+    if (previous && (!previewSha256 || !receipt)) {
+      const metadata = z.object({
+        version: z.literal(1),
+        record: z.object({ taskId: z.literal(taskId) }),
+        previewSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        receipt: z.union([
+          snapshotSchema.shape.record.shape.agentPolicyReceipt.unwrap(),
+          z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().nonnegative() }).strict(),
+        ]).optional(),
+      }).parse(JSON.parse(gunzipSync(readFileSync(target), { maxOutputLength: maxDiscardEvidenceBytes }).toString('utf8')));
+      previewSha256 ??= metadata.previewSha256;
+      receipt ??= metadata.receipt;
+    }
+    const evidence = {
+      version: 1, reason, recordedAt: new Date().toISOString(),
+      record: { taskId, status, createdAt, startedAt, completedAt, integratedAt, discardedAt, model, effort, mode, role, exitCode, errorCode: record.error?.code },
+      events: persisted?.events.map(compactEvent) ?? [], cursor: persisted?.cursor ?? 0,
+      receipt, previewSha256,
+    };
+    const payload = JSON.stringify(evidence);
+    if (Buffer.byteLength(payload) > maxDiscardEvidenceBytes) throw new BridgeError('INVALID_STATE', 'Discard evidence is oversized');
+    const content = gzipSync(payload);
+    if (content.length > maxDiscardEvidenceBytes) throw new BridgeError('INVALID_STATE', 'Discard evidence is oversized');
+    const temporary = target + '.' + randomUUID() + '.tmp';
+    try {
+      writeFileSync(temporary, content, { flag: 'wx', mode: 0o600, flush: true });
       replaceStateFile(temporary, target);
     } finally { rmSync(temporary, { force: true }); }
   }

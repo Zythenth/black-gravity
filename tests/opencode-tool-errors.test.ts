@@ -16,7 +16,7 @@ import { StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import type { AcceptanceCriterion } from '../src/verification.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
-import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -45,7 +45,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
   const repoDir = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   mkdirSync(repoDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
@@ -100,9 +100,11 @@ function createToolErrorsTasks(
   entries: readonly MockToolErrorEntry[],
   write = false,
 ): TaskManager {
-  const containment = write ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
-  const entriesFile = path.join(containment?.telemetry ?? ws.root, `${name}.json`);
+  const detection = detectBubblewrap();
+  const writeFixture = write ? openCodeBwrapFixture(ws.root, detection) : undefined;
+  const entriesFile = path.join(writeFixture?.telemetry ?? ws.root, `${name}.json`);
   writeFileSync(entriesFile, JSON.stringify(entries), 'utf8');
+  const containment = writeFixture ?? readOnlyOpenCodeFixture(ws.root, { ...detection, path: detection.path! }, { readonlyFiles: [entriesFile] });
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath,
@@ -113,6 +115,7 @@ function createToolErrorsTasks(
 }
 
 test('T1) read-only task classifies grep and read missing-path errors, emits task.tool-errors, persists, and exposes toolErrors in compactTask', async t => {
+  if (!requireOpenCodeBwrap(t)) return;
   const ws = createWorkspace(t);
   const tasks = createToolErrorsTasks(ws, 't1', [
     {
@@ -170,6 +173,7 @@ test('T1) read-only task classifies grep and read missing-path errors, emits tas
 });
 
 test('T2) read-only task classifies missing-folder read, binary read, and glob missing-path errors', async t => {
+  if (!requireOpenCodeBwrap(t)) return;
   const ws = createWorkspace(t);
   const tasks = createToolErrorsTasks(ws, 't2', [
     {
@@ -367,6 +371,7 @@ test('T4) permission denials, outside paths, write-tool errors, disallowed tools
     await t.test(item.name, async st => {
       const write = item.mode === 'write';
       if (write && !requireOpenCodeOverlay(st)) return;
+      if (!write && !requireOpenCodeBwrap(st)) return;
       const tasks = createToolErrorsTasks(ws, `t4-${item.name}`, item.entries, write);
       const queued = await tasks.run({
         prompt: `Run ${item.name}`,
@@ -391,6 +396,7 @@ test('T4) permission denials, outside paths, write-tool errors, disallowed tools
 });
 
 test('T5) 60 distinct classified grep errors complete with total 60 and 50 items', async t => {
+  if (!requireOpenCodeBwrap(t)) return;
   const ws = createWorkspace(t);
   const entries: MockToolErrorEntry[] = Array.from({ length: 60 }, (_, idx) => ({
     tool: 'grep',
@@ -555,6 +561,7 @@ test('T6) classifyOpenCodeReadToolError unit edge cases', t => {
 });
 
 test('T7) duplicate callID is counted once and later unclassified event for the same callID still fails', async t => {
+  if (!requireOpenCodeBwrap(t)) return;
   const ws = createWorkspace(t);
 
   const dupTasks = createToolErrorsTasks(ws, 't7-dup', [

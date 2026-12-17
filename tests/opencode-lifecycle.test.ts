@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CliAdapter, type Model } from '../src/cli-adapter.js';
@@ -30,7 +30,7 @@ import { TaskManager } from '../src/task-manager.js';
 import { BridgeError, type TaskRecord } from '../src/types.js';
 import { taskTokenUsage } from '../src/usage.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
-import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { assertReadOnlyOpenCodeRefused, discardFixtureOverlays, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay, trackContainedFixtureAsProcessTree } from './opencode-bwrap-fixture.js';
 import { createReadFixture } from './read-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
@@ -53,7 +53,7 @@ function createWorkspace(t: { after(fn: () => Promise<void> | void): void }) {
   const repoDir = path.join(root, 'repo');
   const stateDir = path.join(root, 'state');
   mkdirSync(repoDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
@@ -126,6 +126,41 @@ function assertProcessGone(pid: number): void {
   assert.throws(() => process.kill(pid, 0), (err: NodeJS.ErrnoException) => err.code === 'ESRCH');
 }
 
+async function assertLifecycleRefused(ws: ReturnType<typeof createWorkspace>, containment: 'auto' | 'none' = 'auto') {
+  const log = path.join(ws.root, 'refused-launches.jsonl');
+  const adapter = new OpenCodeExecutionAdapter({
+    executable: process.execPath, prefixArgs: [MOCK_OPENCODE, '--spawn-log', log, '--scenario', 'hang'],
+    containment,
+  });
+  await assertReadOnlyOpenCodeRefused(adapter, {
+    taskId: 'refused', prompt: 'Inspect the copy', role: 'implementer', mode: 'read-only', workingDirectory: ws.repoDir,
+  });
+  assert.deepEqual(readSpawnLog(log), []);
+}
+
+async function lifecycleReadFixture(t: TestContext) {
+  if (process.platform !== 'linux') {
+    await assertLifecycleRefused(createWorkspace(t));
+    return;
+  }
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  const ws = createWorkspace(t);
+  const telemetry = path.join(ws.root, 'read-telemetry');
+  return { ws, detection, telemetry, contained: readOnlyOpenCodeFixture(ws.root, detection, { telemetry }) };
+}
+
+async function waitForLaunch(tasks: TaskManager, taskId: string, started: () => boolean, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const record = tasks.status(taskId);
+    if (record.status === 'running' && record.pid !== undefined && started()) return record.pid;
+    assert.ok((record.status === 'queued' || record.status === 'starting' || record.status === 'running') && Date.now() < deadline,
+      `Expected an OpenCode launch: ${JSON.stringify({ status: record.status, error: record.error })}`);
+    await delay(25);
+  }
+}
+
 function canUseLinuxBwrap(): boolean {
   const detection = detectBubblewrap();
   if (!detection.available && process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1') {
@@ -172,6 +207,8 @@ function startWaitCli(stateDir: string, taskId: string, extra: readonly string[]
       windowsHide: true,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 35_000,
+      killSignal: 'SIGKILL',
     },
   );
   let stdout = '';
@@ -200,13 +237,9 @@ async function runWaitCli(stateDir: string, taskId: string, extra: readonly stri
 }
 
 test('L1) cancel kills the whole process tree including detached grandchildren', async t => {
-  if (process.platform === 'win32') {
-    requireOpenCodeOverlay(t);
-    return;
-  }
-
-  for (const mode of ['none', 'auto'] as const) {
+  for (const mode of process.platform === 'win32' ? ['none'] as const : ['none', 'auto'] as const) {
     await t.test(`containment: ${mode}`, async st => {
+      if (mode === 'none') return assertLifecycleRefused(createWorkspace(st), mode);
       if (mode === 'auto' && !requireOpenCodeOverlay(st)) return;
       const ws = createWorkspace(st);
       const contained = mode === 'auto' ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
@@ -262,13 +295,9 @@ test('L1) cancel kills the whole process tree including detached grandchildren',
 });
 
 test('L2) timeout kills the whole process tree and persists cleanup', async t => {
-  if (process.platform === 'win32') {
-    requireOpenCodeOverlay(t);
-    return;
-  }
-
-  for (const mode of ['none', 'auto'] as const) {
+  for (const mode of process.platform === 'win32' ? ['none'] as const : ['none', 'auto'] as const) {
     await t.test(`containment: ${mode}`, async st => {
+      if (mode === 'none') return assertLifecycleRefused(createWorkspace(st), mode);
       if (mode === 'auto' && !requireOpenCodeOverlay(st)) return;
       const ws = createWorkspace(st);
       const contained = mode === 'auto' ? openCodeBwrapFixture(ws.root, detectBubblewrap()) : undefined;
@@ -322,7 +351,11 @@ test('L2) timeout kills the whole process tree and persists cleanup', async t =>
 });
 
 test('L3) provider failures never repeat and retry loops stop at the retry limit', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const ws = createWorkspace(t);
+  const telemetry = path.join(ws.root, 'retry-telemetry');
+  const contained = readOnlyOpenCodeFixture(ws.root, detection, { telemetry });
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const cases = [
     { scenario: 'auth-error', code: 'OPENCODE_AUTH_REQUIRED' },
@@ -334,8 +367,9 @@ test('L3) provider failures never repeat and retry loops stop at the retry limit
   ] as const;
 
   for (const item of cases) {
-    const spawnLog = path.join(ws.root, `spawn-${item.scenario}.jsonl`);
+    const spawnLog = path.join(telemetry, `spawn-${item.scenario}.jsonl`);
     const adapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--spawn-log', spawnLog, '--scenario', item.scenario],
     });
@@ -369,6 +403,7 @@ test('L3) provider failures never repeat and retry loops stop at the retry limit
   }
 
   const genericErrAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'error'],
   });
@@ -484,16 +519,23 @@ test('L4) unknown effects, unverified cleanup, and restart recovery block unsafe
     }
   });
 
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const fixture = createReadFixture(ws.repoDir);
-  const throwListAdapter = new OpenCodeExecutionAdapter({
+  const unverifiedAdapter = new OpenCodeExecutionAdapter({
+    ...readOnlyOpenCodeFixture(ws.root, detection),
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
-    containment: 'none',
-    listProcesses: async () => {
-      throw new Error('process listing failed');
-    },
   });
-  const unverifiedTasks = ws.track(new TaskManager(cli, ws.config, throwListAdapter));
+  // Exercise the manager's unverified-cleanup path after a successful contained command.
+  const execute = unverifiedAdapter.execute.bind(unverifiedAdapter);
+  t.mock.method(unverifiedAdapter, 'execute', async (request: ExecutionRequest, context?: ExecutionContext) => {
+    const result = await execute(request, {
+      ...context,
+      onProcessCleanup: (cleanup, pid) => context?.onProcessCleanup?.({ ...cleanup, verified: false }, pid),
+    });
+    return result.processCleanup ? { ...result, processCleanup: { ...result.processCleanup, verified: false } } : result;
+  });
+  const unverifiedTasks = ws.track(new TaskManager(cli, ws.config, unverifiedAdapter));
   const readQueued = await unverifiedTasks.run({
     prompt: fixture.prompt,
     workingDirectory: ws.repoDir,
@@ -620,14 +662,18 @@ function createUnverifiedResumeAdapter(sessionId: string, pid: number): Executio
 }
 
 test('L5) resume without a PID namespace is refused before any process and leaves the copy unmarked', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const ws = createWorkspace(t);
   const fixture = createReadFixture(ws.repoDir);
-  const spawnLog = path.join(ws.root, 'resume-none-spawn.jsonl');
+  const telemetry = path.join(ws.root, 'resume-telemetry');
+  const contained = readOnlyOpenCodeFixture(ws.root, detection, { telemetry });
+  const spawnLog = path.join(telemetry, 'resume-none-spawn.jsonl');
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--spawn-log', spawnLog, '--scenario', 'read'],
-    containment: 'none',
   });
   const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
   const runCompletedReadTask = async (manager: TaskManager) => {
@@ -648,6 +694,7 @@ test('L5) resume without a PID namespace is refused before any process and leave
   const spawnLogBeforeResume = readSpawnLog(spawnLog);
   assert.deepEqual(spawnLogBeforeResume.map(entry => entry.argv[0]), ['--version', 'debug', 'run']);
 
+  t.mock.method(adapter as unknown as { resolveBwrapPath(): string | undefined }, 'resolveBwrapPath', () => undefined);
   const resumedQueued = await tasks.resume(
     { workingDirectory: ws.repoDir, prompt: fixture.prompt },
     first.taskId,
@@ -668,6 +715,7 @@ test('L5) resume without a PID namespace is refused before any process and leave
   // L5e: version 2 persisted snapshot refused before any spawn
   await tasks.shutdown();
   const v2SeedAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
   });
@@ -694,15 +742,19 @@ test('L5) resume without a PID namespace is refused before any process and leave
   assert.equal(existsSync(v2SpawnLog), false);
 });
 
-test('L6) wait command parity with agy for terminal and running OpenCode tasks', async t => {
-  const ws = createWorkspace(t);
+test('L6) wait command parity with agy for terminal and running OpenCode tasks', { timeout: 120_000 }, async t => {
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained, telemetry } = setup;
   const fixture = createReadFixture(ws.repoDir);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const runScenario = async (scenario: string, extraRun?: { timeoutSeconds?: number; cancelWhenRunning?: boolean }) => {
+    const log = path.join(telemetry, `${scenario}-${extraRun?.timeoutSeconds ?? 'default'}.jsonl`);
     const adapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
-      prefixArgs: [MOCK_OPENCODE, '--scenario', scenario],
+      prefixArgs: [MOCK_OPENCODE, '--spawn-log', log, '--scenario', scenario],
     });
     const tasks = ws.track(new TaskManager(cli, ws.config, adapter));
     const queued = await tasks.run({
@@ -713,12 +765,11 @@ test('L6) wait command parity with agy for terminal and running OpenCode tasks',
       ...(extraRun?.timeoutSeconds ? { timeoutSeconds: extraRun.timeoutSeconds } : {}),
     });
     if (extraRun?.cancelWhenRunning) {
-      while (tasks.status(queued.taskId).pid === undefined) {
-        await delay(25);
-      }
+      await waitForLaunch(tasks, queued.taskId, () => readSpawnLog(log).some(entry => entry.argv[0] === 'run'));
       await tasks.cancel(queued.taskId);
     }
     const done = await waitForTask(tasks, queued.taskId);
+    assert.ok(readSpawnLog(log).some(entry => entry.argv[0] === 'run'), JSON.stringify(done.error));
     await tasks.shutdown();
     return done;
   };
@@ -726,7 +777,7 @@ test('L6) wait command parity with agy for terminal and running OpenCode tasks',
   const completed = await runScenario('read');
   const failed = await runScenario('auth-error');
   const cancelled = await runScenario('hang', { cancelWhenRunning: true });
-  const timedOut = await runScenario('hang', { timeoutSeconds: 2 });
+  const timedOut = await runScenario('hang', { timeoutSeconds: 6 });
 
   const table = [
     { record: completed, outcome: 'completed', exitCode: 0, reason: null },
@@ -750,6 +801,7 @@ test('L6) wait command parity with agy for terminal and running OpenCode tasks',
   }
 
   const slowAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'slow-complete'],
   });
@@ -761,6 +813,7 @@ test('L6) wait command parity with agy for terminal and running OpenCode tasks',
     model: 'opencode-go/mock-flash',
   });
   const waitHandle = startWaitCli(ws.stateDir, slowQueued.taskId, ['--timeout', '30']);
+  t.after(() => { waitHandle.child.kill(); });
   const waitOutcome = await waitHandle.done;
   assert.equal(waitOutcome.stderr, '');
   assert.equal(waitOutcome.code, 0);
@@ -769,6 +822,7 @@ test('L6) wait command parity with agy for terminal and running OpenCode tasks',
   assert.equal(waitJson.outcome, 'completed');
   const slowDone = await waitForTask(slowTasks, slowQueued.taskId);
   assert.equal(slowDone.status, 'completed');
+  assert.ok(slowDone.pid);
 });
 
 test('L7) opt-in real OpenCode lifecycle checks with a local scripted model', {
@@ -1316,19 +1370,17 @@ test('L8) reconcileTrackedProcesses checks identity, expands reparented descenda
 });
 
 test('L9) containment stops and reconciles when onProcessStarted throws and confirms cleanup by the spontaneous end of bwrap when namespace capture fails', async t => {
-  if (!canUseLinuxBwrap()) {
-    t.skip('Linux bubblewrap PID namespace unavailable');
-    return;
-  }
-
-  const ws = createWorkspace(t);
-  const rec = path.join(ws.root, 'hook-throw.json');
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained, detection, telemetry } = setup;
+  const rec = path.join(telemetry, 'hook-throw.json');
   const grandchildFile = `${rec}.grandchild-pid`;
   const hookError = new Error('onProcessStarted boom');
   let startedPid: number | undefined;
   let observedCleanup: TaskRecord['processCleanup'] | undefined;
 
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--scenario', 'hang'],
     containment: 'auto',
@@ -1364,18 +1416,15 @@ test('L9) containment stops and reconciles when onProcessStarted throws and conf
   assert.ok(countPidNamespaceMembers(readlinkSync('/proc/self/ns/pid')) >= 1);
 
   const fixture = createReadFixture(ws.repoDir);
-  for (const [label, failingList] of [
-    ['throw', async (): Promise<ProcessIdentity[]> => { throw new Error('namespace capture failed'); }],
-    ['empty', async (): Promise<ProcessIdentity[]> => []],
-  ] as const) {
+  for (const namespaceStatus of ['missing', 'invalid'] as const) {
     const failCaptureAdapter = new OpenCodeExecutionAdapter({
+      ...readOnlyOpenCodeFixture(ws.root, detection, { namespaceStatus }),
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
       containment: 'auto',
-      listProcesses: failingList,
     });
     const res = await failCaptureAdapter.execute({
-      taskId: `l9-capture-${label}`,
+      taskId: `l9-capture-${namespaceStatus}-status`,
       prompt: fixture.prompt,
       workingDirectory: ws.repoDir,
       role: 'implementer',
@@ -1389,10 +1438,13 @@ test('L9) containment stops and reconciles when onProcessStarted throws and conf
 });
 
 test('L10) classified error events stop immediately and count observed retries independently', async t => {
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained } = setup;
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const defaultAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'auth-then-retries'],
   });
@@ -1418,9 +1470,9 @@ test('L10) classified error events stop immediately and count observed retries i
   // Delayed stop listing on fallback path ensures retries arriving after a classified error are still counted.
   let listCalls = 0;
   const delayedAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'auth-then-retries'],
-    containment: 'none',
     listProcesses: async () => {
       listCalls += 1;
       if (listCalls === 2) {
@@ -1429,6 +1481,7 @@ test('L10) classified error events stop immediately and count observed retries i
       return await listProcessIdentities();
     },
   });
+  trackContainedFixtureAsProcessTree(t, delayedAdapter, command => command === 'run');
   const delayedTasks = ws.track(new TaskManager(cli, ws.config, delayedAdapter));
   const delayedQueued = await delayedTasks.run({
     prompt: 'Trigger auth-then-retries with observed retries',
@@ -1449,11 +1502,14 @@ test('L10) classified error events stop immediately and count observed retries i
 });
 
 test('L11) preview refuses earlier OpenCode task when a later task on the same copy has unverified cleanup', async t => {
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained } = setup;
   const fixture = createReadFixture(ws.repoDir);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const okAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
   });
@@ -1525,11 +1581,14 @@ test('L12) OpenCode adapter refuses bwrapPath inside the working directory befor
 });
 
 test('L13) retention eviction and cleanup never drop a task or copy with unverified cleanup', async t => {
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained } = setup;
   const fixture = createReadFixture(ws.repoDir);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const okAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
   });
@@ -1951,17 +2010,15 @@ test('L17) QUEUE_FULL caused by unconfirmed cleanup names the task and says disc
 });
 
 test('L18) cancel during resume session list stops the tracked tree and records cleanup', async t => {
-  if (!canUseLinuxBwrap()) {
-    t.skip('Linux bubblewrap PID namespace unavailable');
-    return;
-  }
-
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, telemetry, contained } = setup;
   const fixture = createReadFixture(ws.repoDir);
-  const sessionsFile = path.join(ws.root, 'l18-sessions-auto.json');
+  const sessionsFile = path.join(telemetry, 'l18-sessions-auto.json');
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const okAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--sessions', sessionsFile, '--scenario', 'read'],
     containment: 'auto',
@@ -1984,10 +2041,11 @@ test('L18) cancel during resume session list stops the tracked tree and records 
     'utf8',
   );
 
-  const rec = path.join(ws.root, 'l18-resume-auto.json');
+  const rec = path.join(telemetry, 'l18-resume-auto.json');
   const sessionListPidFile = `${rec}.session-list-pid`;
   const sessionListGrandchildFile = `${rec}.session-list-grandchild-pid`;
   const hangAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--sessions', sessionsFile, '--session-list-hang', '--scenario', 'read'],
     containment: 'auto',
@@ -2000,10 +2058,7 @@ test('L18) cancel during resume session list stops the tracked tree and records 
 
   const grandchildInnerPid = await waitForFilePid(sessionListGrandchildFile);
   const sessionListInnerPid = await waitForFilePid(sessionListPidFile);
-  while (tasks2.status(resumedQueued.taskId).pid === undefined) {
-    await delay(25);
-  }
-  const runningPid = tasks2.status(resumedQueued.taskId).pid!;
+  const runningPid = await waitForLaunch(tasks2, resumedQueued.taskId, () => existsSync(sessionListPidFile));
   const sessionListHostPid = await resolveHostPidInNamespace(runningPid, sessionListInnerPid);
   const grandchildHostPid = await resolveHostPidInNamespace(runningPid, grandchildInnerPid);
 
@@ -2026,18 +2081,16 @@ test('L18) cancel during resume session list stops the tracked tree and records 
   assert.ok(preview.sha256);
 });
 
-test('L19) cancelled resume session list with failing process listing stays unverified and blocks reuse', async t => {
-  if (!canUseLinuxBwrap()) {
-    t.skip('Linux bubblewrap PID namespace unavailable');
-    return;
-  }
-
-  const ws = createWorkspace(t);
+test('L19) cancelled resume session list without a namespace identity stays unverified and blocks reuse', async t => {
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, telemetry, contained, detection } = setup;
   const fixture = createReadFixture(ws.repoDir);
-  const sessionsFile = path.join(ws.root, 'l19-sessions.json');
+  const sessionsFile = path.join(telemetry, 'l19-sessions.json');
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const okAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--sessions', sessionsFile, '--scenario', 'read'],
     containment: 'auto',
@@ -2061,7 +2114,7 @@ test('L19) cancelled resume session list with failing process listing stays unve
     'utf8',
   );
 
-  const rec = path.join(ws.root, 'l19-resume.json');
+  const rec = path.join(telemetry, 'l19-resume.json');
   const sessionListPidFile = `${rec}.session-list-pid`;
   const sessionListGrandchildFile = `${rec}.session-list-grandchild-pid`;
   const mockPids = new Set<number>();
@@ -2072,12 +2125,10 @@ test('L19) cancelled resume session list with failing process listing stays unve
   });
 
   const failingAdapter = new OpenCodeExecutionAdapter({
+    ...readOnlyOpenCodeFixture(ws.root, detection, { telemetry, namespaceStatus: 'missing' }),
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--sessions', sessionsFile, '--session-list-hang', '--scenario', 'read'],
     containment: 'auto',
-    listProcesses: async () => {
-      throw new Error('process listing failed');
-    },
   });
   const tasks2 = ws.track(new TaskManager(cli, ws.config, failingAdapter));
   const resumedQueued = await tasks2.resume(
@@ -2087,10 +2138,7 @@ test('L19) cancelled resume session list with failing process listing stays unve
 
   const grandchildInnerPid = await waitForFilePid(sessionListGrandchildFile);
   const sessionListInnerPid = await waitForFilePid(sessionListPidFile);
-  while (tasks2.status(resumedQueued.taskId).pid === undefined) {
-    await delay(25);
-  }
-  const runningPid = tasks2.status(resumedQueued.taskId).pid!;
+  const runningPid = await waitForLaunch(tasks2, resumedQueued.taskId, () => existsSync(sessionListPidFile));
   const sessionListHostPid = await resolveHostPidInNamespace(runningPid, sessionListInnerPid);
   mockPids.add(sessionListHostPid);
   const grandchildHostPid = await resolveHostPidInNamespace(runningPid, grandchildInnerPid);
@@ -2114,18 +2162,17 @@ test('L19) cancelled resume session list with failing process listing stays unve
 });
 
 test('L20) resume inside the PID namespace validates the session directory, detects mismatch and reports per-run usage', async t => {
-  if (!canUseLinuxBwrap()) {
-    t.skip('Linux bubblewrap PID namespace unavailable');
-    return;
-  }
-
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, telemetry, contained } = setup;
   const fixture = createReadFixture(ws.repoDir);
-  const rec = path.join(ws.root, 'resume-rec.json');
-  const spawnLog = path.join(ws.root, 'resume-spawn.jsonl');
-  const sessionsFile = path.join(ws.root, 'sessions.json');
+  const rec = path.join(telemetry, 'resume-rec.json');
+  const spawnLog = path.join(telemetry, 'resume-spawn.jsonl');
+  const sessionsFile = path.join(telemetry, 'sessions.json');
+  writeFileSync(sessionsFile, '[]');
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--record', rec, '--spawn-log', spawnLog, '--sessions', sessionsFile, '--scenario', 'read'],
     containment: 'auto',
@@ -2215,6 +2262,7 @@ test('L20) resume inside the PID namespace validates the session directory, dete
     'utf8',
   );
   const mismatchAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--sessions', sessionsFile, '--scenario', 'resume-mismatch'],
     containment: 'auto',
@@ -2230,11 +2278,14 @@ test('L20) resume inside the PID namespace validates the session directory, dete
 });
 
 test('L21) readPatch, verify and recordTest refuse a copy with unconfirmed cleanup', async t => {
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained } = setup;
   const fixture = createReadFixture(ws.repoDir);
   const cli = new OpenCodeTestCliAdapter(ws.config);
 
   const okAdapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
   });
@@ -2462,10 +2513,13 @@ test('L23) a confirmed agy reconciliation marks the record verified and frees th
 
 test('L24) copy cleanup rereads the marker under the copy lock and never deletes a copy marked by another instance', async t => {
   {
-    const ws = createWorkspace(t);
+    const setup = await lifecycleReadFixture(t);
+    if (!setup) return;
+    const { ws, contained } = setup;
     const fixture = createReadFixture(ws.repoDir);
     const cli = new OpenCodeTestCliAdapter(ws.config);
     const okAdapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
     });
@@ -2515,7 +2569,9 @@ test('L24) copy cleanup rereads the marker under the copy lock and never deletes
 
 test('L25) retention eviction rereads the marker under the copy lock and keeps a marked copy', async t => {
   {
-    const ws = createWorkspace(t);
+    const setup = await lifecycleReadFixture(t);
+    if (!setup) return;
+    const { ws, contained } = setup;
     const fixture = createReadFixture(ws.repoDir);
     const limitedConfig = loadConfig({
       BRIDGE_STATE_DIRECTORY: ws.stateDir,
@@ -2525,6 +2581,7 @@ test('L25) retention eviction rereads the marker under the copy lock and keeps a
     });
     const cli = new OpenCodeTestCliAdapter(limitedConfig);
     const okAdapter = new OpenCodeExecutionAdapter({
+      ...contained,
       executable: process.execPath,
       prefixArgs: [MOCK_OPENCODE, '--scenario', 'read'],
     });
@@ -2724,9 +2781,12 @@ test('L26) incomplete tracked cleanup retains state and blocks reuse until valid
 });
 
 test('L27) retry events after the retry-limit stop are not counted', async t => {
-  const ws = createWorkspace(t);
+  const setup = await lifecycleReadFixture(t);
+  if (!setup) return;
+  const { ws, contained } = setup;
   const cli = new OpenCodeTestCliAdapter(ws.config);
   const adapter = new OpenCodeExecutionAdapter({
+    ...contained,
     executable: process.execPath,
     prefixArgs: [MOCK_OPENCODE, '--scenario', 'retry-burst'],
   });

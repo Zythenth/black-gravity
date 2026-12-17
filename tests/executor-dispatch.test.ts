@@ -25,7 +25,7 @@ import { StateStore } from '../src/state-store.js';
 import { TaskManager, type ExecutorRegistration } from '../src/task-manager.js';
 import { type RunOptions } from '../src/types.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
-import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, readOnlyOpenCodeFixture, requireOpenCodeBwrap, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -171,7 +171,7 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 30_000): Promise<
 
 function mockOpenCodeAdapter(
   options: { scenario: string; recordFile?: string; spawnLog?: string },
-  containment?: ReturnType<typeof openCodeBwrapFixture>,
+  containment?: Pick<ReturnType<typeof openCodeBwrapFixture>, 'bwrapPath' | 'env'>,
 ): OpenCodeExecutionAdapter {
   return new OpenCodeExecutionAdapter({
     executable: process.execPath,
@@ -191,11 +191,13 @@ async function withBridge(
     env?: Record<string, string>;
     executors?: ReadonlyArray<ExecutorRegistration>;
     writeOpenCode?: { scenario: string; recordFile?: string };
+    readOpenCode?: { detection: BubblewrapDetection & { path: string }; scenario?: string; telemetry?: boolean };
     extraRepos?: number;
     linuxBwrapDetection?: BubblewrapDetection;
   },
   body: (ctx: {
     root: string;
+    telemetry: string;
     repoDir: string;
     extraRepos: string[];
     stateDir: string;
@@ -215,7 +217,7 @@ async function withBridge(
     await initGitRepo(dir);
     extraRepos.push(dir);
   }
-  await mkdir(stateDir, { recursive: true });
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
 
   const config = loadConfig({
     BRIDGE_STATE_DIRECTORY: stateDir,
@@ -224,10 +226,13 @@ async function withBridge(
   });
   const adapter = new MockAgyCliAdapter(config);
   const write = opts.writeOpenCode;
+  const read = opts.readOpenCode;
+  const telemetry = path.join(root, 'opencode-telemetry');
+  const readFixture = read && readOnlyOpenCodeFixture(root, read.detection, { telemetry: read.telemetry ? telemetry : undefined });
   const executors = opts.executors ?? [
     { provider: 'opencode', adapter: write
       ? mockOpenCodeAdapter(write, openCodeBwrapFixture(root, detectBubblewrap(), write.recordFile && path.dirname(write.recordFile)))
-      : mockOpenCodeAdapter({ scenario: 'read' }) },
+      : mockOpenCodeAdapter({ scenario: read?.scenario ?? 'read' }, readFixture) },
   ];
   const tasks = new TaskManager(adapter, config, undefined, {
     executors,
@@ -239,7 +244,7 @@ async function withBridge(
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
   try {
-    await body({ root, repoDir, extraRepos, stateDir, config, adapter, tasks, client });
+    await body({ root, telemetry, repoDir, extraRepos, stateDir, config, adapter, tasks, client });
   } finally {
     await client.close();
     await server.close();
@@ -367,8 +372,10 @@ test('M2) dispatch provider opencode write -> wait -> preview -> verify -> integ
   });
 });
 
-test('M3) model of one executor is refused on the other naming the executor and creates no task', async () => {
-  await withBridge({}, async ({ repoDir, tasks, client }) => {
+test('M3) model of one executor is refused on the other naming the executor and creates no task', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  await withBridge({ readOpenCode: { detection } }, async ({ repoDir, tasks, client }) => {
     const agyOnOpenCode = await client.callTool({
       name: 'black_gravity_dispatch',
       arguments: {
@@ -482,12 +489,16 @@ test('M4) unavailable executor shows in health and refuses dispatch before any t
   }
 });
 
-test('M5) saved model preference is isolated per provider and used when model is omitted', async () => {
+test('M5) saved model preference is isolated per provider and used when model is omitted', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const root = await mkdtemp(path.join(os.tmpdir(), 'black-gravity-exec-models-'));
-  const recFile = path.join(root, 'opencode-record.json');
+  const telemetry = path.join(root, 'opencode-telemetry');
+  const recFile = path.join(telemetry, 'opencode-record.json');
   try {
     await withBridge({
-      executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'read', recordFile: recFile }) }],
+      executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'read', recordFile: recFile },
+        readOnlyOpenCodeFixture(root, detection, { telemetry })) }],
     }, async ({ repoDir, stateDir, tasks, client }) => {
       const agyModelFile = path.join(stateDir, 'model-selection.json');
       const agyBytes = Buffer.from(JSON.stringify({ version: 1, model: 'mock-pro' }), 'utf8');
@@ -723,7 +734,7 @@ test('M9) handoff opencode -> agy carries copy files and taskPrompt handoff with
   });
 });
 
-test('M10) second task in the same project waits for agy+agy, agy+opencode, and opencode+opencode', async () => {
+test('M10) second task in the same project waits for agy+agy, agy+opencode, and opencode+opencode', async t => {
   // 1) agy + agy same project
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '2' },
@@ -750,12 +761,14 @@ test('M10) second task in the same project waits for agy+agy, agy+opencode, and 
   });
 
   // 2) agy + opencode same project
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '2' },
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'hold-write' }) }],
-  }, async ({ root, repoDir, adapter, tasks, client }) => {
-    const started2 = path.join(root, 'oc-started-2');
-    const hold2 = path.join(root, 'oc-hold-2');
+    readOpenCode: { detection, scenario: 'hold-write', telemetry: true },
+  }, async ({ telemetry, repoDir, adapter, tasks, client }) => {
+    const started2 = path.join(telemetry, 'oc-started-2');
+    const hold2 = path.join(telemetry, 'oc-hold-2');
     const t1 = successOutputSchemas.black_gravity_dispatch.parse((await client.callTool({
       name: 'black_gravity_dispatch',
       arguments: { provider: 'agy', prompt: 'HOLD_AGY 1', workingDirectory: repoDir, mode: 'read-only' },
@@ -785,12 +798,12 @@ test('M10) second task in the same project waits for agy+agy, agy+opencode, and 
   // 3) opencode + opencode same project
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '2' },
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'hold-write' }) }],
-  }, async ({ root, repoDir, tasks, client }) => {
-    const started1 = path.join(root, 'oc-s1');
-    const hold1 = path.join(root, 'oc-h1');
-    const started2 = path.join(root, 'oc-s2');
-    const hold2 = path.join(root, 'oc-h2');
+    readOpenCode: { detection, scenario: 'hold-write', telemetry: true },
+  }, async ({ telemetry, repoDir, tasks, client }) => {
+    const started1 = path.join(telemetry, 'oc-s1');
+    const hold1 = path.join(telemetry, 'oc-h1');
+    const started2 = path.join(telemetry, 'oc-s2');
+    const hold2 = path.join(telemetry, 'oc-h2');
 
     const t1 = successOutputSchemas.black_gravity_dispatch.parse((await client.callTool({
       name: 'black_gravity_dispatch',
@@ -851,18 +864,20 @@ test('M11) second agy task in another project waits while first agy runs', async
   });
 });
 
-test('M12) two opencode tasks in different projects run concurrently when limit is 2 and serialize when limit is 1', async () => {
+test('M12) two opencode tasks in different projects run concurrently when limit is 2 and serialize when limit is 1', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   // Parallel when MAX_CONCURRENT_OPENCODE_TASKS=2
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '2' },
     extraRepos: 1,
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'hold-write' }) }],
-  }, async ({ root, repoDir, extraRepos, tasks, client }) => {
+    readOpenCode: { detection, scenario: 'hold-write', telemetry: true },
+  }, async ({ telemetry, repoDir, extraRepos, tasks, client }) => {
     const repo2 = extraRepos[0]!;
-    const s1 = path.join(root, 'p2-s1');
-    const h1 = path.join(root, 'p2-h1');
-    const s2 = path.join(root, 'p2-s2');
-    const h2 = path.join(root, 'p2-h2');
+    const s1 = path.join(telemetry, 'p2-s1');
+    const h1 = path.join(telemetry, 'p2-h1');
+    const s2 = path.join(telemetry, 'p2-s2');
+    const h2 = path.join(telemetry, 'p2-h2');
 
     const t1 = successOutputSchemas.black_gravity_dispatch.parse((await client.callTool({
       name: 'black_gravity_dispatch',
@@ -887,13 +902,13 @@ test('M12) two opencode tasks in different projects run concurrently when limit 
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '1' },
     extraRepos: 1,
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'hold-write' }) }],
-  }, async ({ root, repoDir, extraRepos, tasks, client }) => {
+    readOpenCode: { detection, scenario: 'hold-write', telemetry: true },
+  }, async ({ telemetry, repoDir, extraRepos, tasks, client }) => {
     const repo2 = extraRepos[0]!;
-    const s1 = path.join(root, 'p1-s1');
-    const h1 = path.join(root, 'p1-h1');
-    const s2 = path.join(root, 'p1-s2');
-    const h2 = path.join(root, 'p1-h2');
+    const s1 = path.join(telemetry, 'p1-s1');
+    const h1 = path.join(telemetry, 'p1-h1');
+    const s2 = path.join(telemetry, 'p1-s2');
+    const h2 = path.join(telemetry, 'p1-h2');
 
     const t1 = successOutputSchemas.black_gravity_dispatch.parse((await client.callTool({
       name: 'black_gravity_dispatch',
@@ -1088,8 +1103,10 @@ test('M17) black_gravity_health and black_gravity_capabilities check opencode av
   }
 });
 
-test('M18) black_gravity_run with a completed opencode sessionId is refused with INVALID_SESSION and creates no task', async () => {
-  await withBridge({}, async ({ repoDir, adapter, tasks, client }) => {
+test('M18) black_gravity_run with a completed opencode sessionId is refused with INVALID_SESSION and creates no task', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  await withBridge({ readOpenCode: { detection } }, async ({ repoDir, adapter, tasks, client }) => {
     const ocRes = await client.callTool({
       name: 'black_gravity_dispatch',
       arguments: {
@@ -1294,19 +1311,21 @@ test('M21) cancelling a held queued task removes it without starting and lets th
   });
 });
 
-test('M22) a running task that fails frees its project and executor slot so a held task queued behind it starts and completes', async () => {
+test('M22) a running task that fails frees its project and executor slot so a held task queued behind it starts and completes', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
   await withBridge({
     env: { MAX_CONCURRENT_TASKS: '2', MAX_CONCURRENT_OPENCODE_TASKS: '1' },
     extraRepos: 1,
-    executors: [{ provider: 'opencode', adapter: mockOpenCodeAdapter({ scenario: 'hold-auth-error' }) }],
-  }, async ({ root, repoDir, extraRepos, tasks }) => {
+    readOpenCode: { detection, scenario: 'hold-auth-error', telemetry: true },
+  }, async ({ telemetry, repoDir, extraRepos, tasks }) => {
     const repo2 = extraRepos[0]!;
-    const s1 = path.join(root, 'm22-s1');
-    const h1 = path.join(root, 'm22-h1');
-    const s2 = path.join(root, 'm22-s2');
-    const h2 = path.join(root, 'm22-h2');
-    const s3 = path.join(root, 'm22-s3');
-    const h3 = path.join(root, 'm22-h3');
+    const s1 = path.join(telemetry, 'm22-s1');
+    const h1 = path.join(telemetry, 'm22-h1');
+    const s2 = path.join(telemetry, 'm22-s2');
+    const h2 = path.join(telemetry, 'm22-h2');
+    const s3 = path.join(telemetry, 'm22-s3');
+    const h3 = path.join(telemetry, 'm22-h3');
 
     const t1 = await tasks.run({
       provider: 'opencode',

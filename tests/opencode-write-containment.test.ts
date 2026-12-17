@@ -10,23 +10,28 @@ import { loadConfig } from '../src/config.js';
 import { detectBubblewrap } from '../src/linux-executor.js';
 import { compactTask } from '../src/messages.js';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
-import { requireOpenCodeWriteContainment } from '../src/opencode-write-sandbox.js';
+import { OPEN_CODE_NATIVE_DATA, OPEN_CODE_ORIGINAL_DATA, OPEN_CODE_RUNTIME, requireOpenCodeWriteContainment } from '../src/opencode-write-sandbox.js';
 import { copyLockName, StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
-import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeBwrap } from './opencode-bwrap-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const cliFixture = `
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
-const [scenario, source, registered, db, ...argv] = process.argv.slice(1);
+const [scenario, source, registered, db, stateMarker, ...argv] = process.argv.slice(1);
 const config = path.join(process.env.XDG_CONFIG_HOME, 'opencode');
 const localDb = path.join(process.env.XDG_DATA_HOME, 'opencode', 'opencode.db');
+const witness = path.join(process.env.XDG_STATE_HOME, 'cli-witness');
+appendFileSync(witness, argv[0] + '\\n');
+assert.equal(existsSync(db), false);
+assert.equal(existsSync(${JSON.stringify(OPEN_CODE_ORIGINAL_DATA)}), false);
+assert.equal(existsSync(stateMarker), false);
 switch (argv[0]) {
   case '--version':
     console.log('opencode v2.4.3');
@@ -38,10 +43,18 @@ switch (argv[0]) {
       { type: 'document', info: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) },
     ]));
     break;
+  case 'models':
+    assert.equal(scenario, 'catalog-failure');
+    appendFileSync(witness, 'catalog-exit-2\\n');
+    console.error('bwrap: fictional OpenCode catalog failure after the CLI started');
+    process.exitCode = 2;
+    break;
   case 'session':
     if (scenario === 'runtime-blocked') process.exitCode = 1;
     else {
       const privateDb = new DatabaseSync(localDb, {readOnly: true});
+      assert.equal(privateDb.prepare("SELECT id FROM fixture_session WHERE id = 'ses_foreign'").get(), undefined,
+        'the private session list must not expose the native session');
       console.log(JSON.stringify(privateDb.prepare('SELECT id, directory FROM fixture_session').all()));
       privateDb.close();
     }
@@ -131,23 +144,29 @@ test('OpenCode write with a model is refused before admission without Bubblewrap
 
 test('B4) OpenCode write checks the contained model catalog before admitting the task', async t => {
   const detection = detectBubblewrap();
-  if (!requireOpenCodeOverlay(t, detection)) return;
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const root = mkdtempSync(path.join(os.tmpdir(), 'bg-model-catalog-'));
   const source = path.join(root, 'source');
   const state = path.join(root, 'state');
+  const registered = path.join(root, 'registered');
   mkdirSync(source);
   execFileSync('git', ['init', '--quiet', source]);
   writeFileSync(path.join(source, 'tracked.txt'), 'fixture\n');
   execFileSync('git', ['-C', source, 'add', 'tracked.txt']);
   execFileSync('git', ['-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '-qm', 'fixture']);
+  execFileSync('git', ['-C', source, 'worktree', 'add', '--detach', registered]);
+  const worktrees = () => execFileSync('git', ['-C', source, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
+  const originalWorktrees = worktrees();
   const { env, bwrapPath, telemetry } = openCodeBwrapFixture(root, detection);
   const db = path.join(env.XDG_DATA_HOME, 'opencode', 'opencode.db');
   const native = new DatabaseSync(db);
   native.exec(`CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT, access_token TEXT, refresh_token TEXT, token_expiry INTEGER);
     CREATE TABLE control_account (email TEXT, url TEXT, access_token TEXT, refresh_token TEXT, token_expiry INTEGER);
     CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT);
-    INSERT INTO credential VALUES ('fixture', 'fixture', 'Fixture', '{"type":"key","key":"fictitious-only"}');`);
+    INSERT INTO credential VALUES ('fixture', 'fixture', 'Fixture', '{"type":"key","key":"fictitious-only"}');
+    CREATE TABLE session_v2 (id TEXT);
+    INSERT INTO session_v2 VALUES ('foreign-fixture-session');`);
   native.close();
   const original = readFileSync(db);
   const log = path.join(telemetry, 'catalog.jsonl');
@@ -155,10 +174,11 @@ test('B4) OpenCode write checks the contained model catalog before admitting the
   writeFileSync(behavior, 'list');
   const script = `
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
-const [log, behavior, source, state, original, command, ...args] = process.argv.slice(1);
+const [log, behavior, source, state, original, registered, command, ...args] = process.argv.slice(1);
 const cwd = process.cwd();
 const config = path.join(process.env.XDG_CONFIG_HOME, 'opencode');
 const policy = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
@@ -187,9 +207,12 @@ switch (command) {
     assert.throws(() => writeFileSync('unexpected.txt', ''), { code: 'EROFS' });
     const mount = readFileSync('/proc/self/mountinfo', 'utf8').split('\\n')
       .find(line => line.split(' ')[4] === native);
-    assert.match(mount ?? '', / - overlay /);
+    assert.ok(mount);
+    assert.ok(mount.split(' ')[3].endsWith('/storage/opencode-data/model-catalog/data/opencode'));
+    assert.equal(existsSync('/run/black-gravity-opencode/original'), false);
     const db = new DatabaseSync(path.join(native, 'opencode.db'));
     assert.equal(db.prepare('SELECT count(*) AS count FROM credential').get().count, 1);
+    assert.equal(db.prepare('SELECT count(*) AS count FROM session_v2').get().count, 0);
     db.exec('CREATE TABLE catalog_fixture (value INTEGER)');
     db.close();
     switch (readFileSync(behavior, 'utf8')) {
@@ -199,17 +222,37 @@ switch (command) {
     }
     break;
   }
-  case 'session':
-    console.log('[]');
+  case 'session': {
+    if (readFileSync(behavior, 'utf8') === 'runtime-blocked') process.exit(1);
+    const db = new DatabaseSync(path.join(native, 'opencode.db'), { readOnly: true });
+    console.log(JSON.stringify(db.prepare('SELECT id FROM session_v2').all().map(({ id }) => ({ id, directory: cwd }))));
+    db.close();
     break;
-  case 'run':
+  }
+  case 'run': {
     assert.ok(args.includes('--standalone'));
     assert.equal(args[args.indexOf('--model') + 1], 'fixture/available');
     assert.equal(readFileSync('tracked.txt', 'utf8'), 'fixture\\n');
+    assert.throws(() => writeFileSync(original, 'changed'), { code: 'ENOENT' });
+    assert.throws(() => readFileSync(path.resolve('../baseline/HEAD')), { code: 'ENOENT' });
+    assert.throws(() => readFileSync(path.resolve('../workspace.json')), { code: 'ENOENT' });
+    assert.equal(spawnSync('/usr/bin/git', ['--version']).status, 0);
+    const removal = spawnSync('/usr/bin/git', ['-C', source, 'worktree', 'remove', registered], { encoding: 'utf8' });
+    assert.equal(removal.status, 128);
+    assert.match(removal.stderr, /cannot change to.*No such file or directory/);
     for await (const _ of process.stdin) { /* consume prompt */ }
     writeFileSync('written.txt', 'contained\\n');
+    const db = new DatabaseSync(path.join(native, 'opencode.db'));
+    if (args.includes('--session')) assert.ok(db.prepare('SELECT id FROM session_v2 WHERE id = ?').get('ses_catalog'));
+    else db.prepare('INSERT INTO session_v2 VALUES (?)').run('ses_catalog');
+    if (readFileSync(behavior, 'utf8') === 'list') {
+      db.prepare('UPDATE credential SET value = ?').run('{"type":"key","key":"synthetic-renewal"}');
+    }
+    db.close();
+    if (readFileSync(behavior, 'utf8') === 'damage') rmSync('.agents/hooks.json');
     console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_catalog', part: { type: 'step-finish' } }));
     break;
+  }
   default:
     assert.fail('Unexpected CLI command');
 }
@@ -217,7 +260,7 @@ switch (command) {
   const config = loadConfig({ BRIDGE_STATE_DIRECTORY: state });
   const adapter = new OpenCodeExecutionAdapter({
     executable: process.execPath, bwrapPath, env,
-    prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script, '--', log, behavior, source, state, db],
+    prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script, '--', log, behavior, source, state, db, registered],
   });
   const tasks = new TaskManager(new ControlledCliAdapter(config), config, undefined, {
     executors: [{ provider: 'opencode', adapter }],
@@ -235,7 +278,7 @@ switch (command) {
   const assertNotAdmitted = (expectedCommands: string[]) => {
     assert.deepEqual(commands().map(entry => entry.command), expectedCommands);
     const cwd = commands()[0]!.cwd;
-    assert.equal(existsSync(path.dirname(cwd)), false, 'the neutral cwd and temporary overlay were removed');
+    assert.equal(existsSync(path.dirname(cwd)), false, 'the neutral cwd and private catalog data were removed');
     assert.deepEqual(tasks.list(), []);
     assert.deepEqual(new StateStore(state).load(), []);
     for (const name of ['workspaces', 'opencode-data', 'anti-ai-craft']) {
@@ -268,6 +311,69 @@ switch (command) {
   assert.equal(readFileSync(path.join(done.copyDirectory!, 'written.txt'), 'utf8'), 'contained\n');
   assert.deepEqual(commands().map(entry => entry.command), ['--version', 'debug', 'models', '--version', 'debug', 'session', 'run']);
   assert.equal(existsSync(path.dirname(commands()[2]!.cwd)), false);
+  assert.equal(done.openCodeCredentialCheck?.status, 'changed');
+  assert.deepEqual(new StateStore(state).load().find(entry => entry.record.taskId === done.taskId)?.record.openCodeCredentialCheck,
+    done.openCodeCredentialCheck);
+  assert.deepEqual(compactTask(done).openCodeCredentialCheck, done.openCodeCredentialCheck);
+  assert.doesNotMatch((await tasks.preview(done.taskId)).patch ?? '', /synthetic-renewal|opencode\.db|opencode-data/);
+
+  const makeManager = () => new TaskManager(new ControlledCliAdapter(config), config, undefined, {
+    executors: [{ provider: 'opencode', adapter }],
+  });
+  const peer = makeManager();
+  try {
+    const resume = () => peer.resume({ provider: 'opencode', workingDirectory: source, mode: 'write', prompt: 'Continue the fixture' }, done.taskId);
+    await assert.rejects(resume, { code: 'TASK_OWNED_BY_OTHER_SERVER' });
+    await assert.rejects(peer.discard(done.taskId), { code: 'TASK_OWNED_BY_OTHER_SERVER' });
+    await tasks.shutdown();
+    const resumed = await waitForTask(peer, (await resume()).taskId);
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed.error));
+    assert.equal(resumed.sessionId, done.sessionId);
+    assert.deepEqual(resumed.openCodeCredentialCheck, done.openCodeCredentialCheck);
+    assert.deepEqual((await peer.cleanup(Date.now() + 365 * 24 * 3600_000)).discardedTaskIds.sort(),
+      [done.taskId, resumed.taskId].sort());
+    assert.deepEqual(readdirSync(path.join(state, 'opencode-data')), []);
+
+    writeFileSync(behavior, 'runtime-blocked');
+    writeFileSync(log, '');
+    const blocked = await waitForTask(peer, (await peer.run({
+      provider: 'opencode', workingDirectory: source, mode: 'write', prompt: 'Refuse before run', model: 'fixture/available',
+    })).taskId);
+    assert.equal(blocked.error?.code, 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE');
+    assert.deepEqual(blocked.openCodeCredentialCheck, { status: 'unchanged' });
+    assert.equal(commands().at(-1)?.command, 'session');
+    assert.ok(!commands().some(entry => entry.command === 'run'));
+    await peer.discard(blocked.taskId);
+
+    writeFileSync(behavior, 'damage');
+    const damaged = await waitForTask(peer, (await peer.run({
+      provider: 'opencode', workingDirectory: source, mode: 'write', prompt: 'Damage the copy', model: 'fixture/available',
+    })).taskId);
+    assert.equal(damaged.error?.code, 'OPENCODE_COPY_DAMAGED');
+    assert.equal(readFileSync(path.join(damaged.copyDirectory!, 'written.txt'), 'utf8'), 'contained\n');
+    const project = new StateStore(state).load().find(entry => entry.record.taskId === damaged.taskId)?.project;
+    assert.ok(project);
+    const baseline = execFileSync('git', ['--git-dir', project.gitDirectory, 'ls-tree', 'HEAD'], { encoding: 'utf8' });
+    assert.ok(baseline.includes(execFileSync('git', ['-C', source, 'rev-parse', 'HEAD:tracked.txt'], { encoding: 'utf8' }).trim()));
+    await peer.shutdown();
+    const restarted = makeManager();
+    try {
+      await assert.rejects(restarted.preview(damaged.taskId), { code: 'OPENCODE_COPY_DAMAGED' });
+      await assert.rejects(restarted.integrate(damaged.taskId, '0'.repeat(64), async () => true), { code: 'OPENCODE_COPY_DAMAGED' });
+      assert.deepEqual((await restarted.cleanup()).discardedTaskIds, []);
+      await assert.rejects(restarted.run({
+        provider: 'opencode', workingDirectory: source, mode: 'write', prompt: 'Do not reuse a damaged copy',
+      }), { code: 'OPENCODE_COPY_DAMAGED' });
+    } finally {
+      await restarted.shutdown();
+    }
+  } finally {
+    await peer.shutdown();
+  }
+  assert.equal(worktrees(), originalWorktrees);
+  assert.equal(readFileSync(path.join(source, 'tracked.txt'), 'utf8'), 'fixture\n');
+  assert.equal(readFileSync(path.join(registered, 'tracked.txt'), 'utf8'), 'fixture\n');
+  assert.equal(readFileSync(path.join(state, 'fixture-private'), 'utf8'), 'private fixture');
   assert.deepEqual(readFileSync(db), original);
 });
 
@@ -275,7 +381,7 @@ test('OpenCode model catalog reports cleanup failures without losing the catalog
   skip: process.platform !== 'linux',
 }, async t => {
   const detection = detectBubblewrap();
-  if (!requireOpenCodeOverlay(t, detection)) return;
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'bg-catalog-cleanup-')));
   const source = path.join(root, 'source');
   const state = path.join(root, 'state');
@@ -348,7 +454,7 @@ test('OpenCode model catalog reports cleanup failures without losing the catalog
         await assert.rejects(validate, (error: unknown) => {
           assert.ok(error instanceof Error);
           assert.equal((error as NodeJS.ErrnoException).code, 'OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED');
-          assert.match(error.message, cleanup === 'overlay' ? /overlay.*preserved/ : /neutral.*root/);
+          assert.match(error.message, cleanup === 'overlay' ? /private OpenCode model catalog data.*preserved/ : /neutral.*root/);
           assert.doesNotMatch(error.message, /fictional|bg-catalog-cleanup/);
           assert.equal(error.message.includes('OPENCODE_PROCESS_FAILED'), failed);
           return true;
@@ -365,16 +471,21 @@ test('OpenCode model catalog reports cleanup failures without losing the catalog
 
 test('Linux OpenCode write keeps the original Git worktree and state outside the mount; managed loss stays quarantined', async t => {
   const detection = detectBubblewrap();
-  if (!requireOpenCodeOverlay(t, detection)) return;
-  const root = mkdtempSync(path.join(os.tmpdir(), 'bg-write-bwrap-'));
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'bg-write-bwrap-')));
   const [source, registered, state, home, data, tmp] = ['source', 'registered', 'state', 'home', 'data', 'tmp']
     .map(name => path.join(root, name)) as [string, string, string, string, string, string];
-  for (const dir of [source, state, home, data, tmp]) mkdirSync(dir);
-  t.after(() => {
-    discardFixtureOverlays(state);
-    rmSync(root, { recursive: true, force: true });
+  for (const dir of [source, state, home, data, tmp]) mkdirSync(dir, { mode: 0o700 });
+  const managers: TaskManager[] = [];
+  t.after(async () => {
+    try {
+      for (const tasks of managers) await tasks.shutdown();
+    } finally {
+      discardFixtureOverlays(state);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
-  mkdirSync(path.join(data, 'opencode'));
+  mkdirSync(path.join(data, 'opencode'), { mode: 0o700 });
   const db = path.join(data, 'opencode', 'opencode.db');
   const nativeDB = new DatabaseSync(db);
   nativeDB.exec(`
@@ -382,22 +493,53 @@ test('Linux OpenCode write keeps the original Git worktree and state outside the
     CREATE TABLE control_account (email TEXT, url TEXT, access_token TEXT, refresh_token TEXT, token_expiry INTEGER);
     CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT);
     CREATE TABLE fixture_session (id TEXT PRIMARY KEY, directory TEXT);
+    INSERT INTO fixture_session VALUES ('ses_foreign', '/fixture/native-session');
     INSERT INTO credential VALUES ('fixture-entry-id', 'openai', 'Fixture original',
       '{"type":"key","key":"fictional-original-credential-value"}');
   `);
   nativeDB.close();
   const originalDB = readFileSync(db);
-  const overlayUnsupported = path.join(root, 'bwrap-no-overlay');
-  const commands = path.join(root, 'cli-started');
-  writeFileSync(overlayUnsupported, `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = "--overlay" ]; then exit 1; fi
+  const observed = path.join(root, 'observed');
+  mkdirSync(observed, { mode: 0o700 });
+  const witness = path.join(observed, 'cli-witness');
+  const dispatches = path.join(root, 'cli-dispatches');
+  const rejectedCwds = path.join(root, 'rejected-cwds');
+  writeFileSync(witness, 'untouched\n');
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const bwrapFixture = (rejectWorkingDirectory: boolean) => {
+    const wrapper = path.join(root, rejectWorkingDirectory ? 'bwrap-missing-cwd' : 'bwrap-observed');
+    // Leave the helper and configuration view operational. The data view must
+    // reject a missing working directory even if SQLite preparation succeeded.
+    writeFileSync(wrapper, `#!/bin/bash
+args=("$@")
+launch=0
+data_view=0
+for ((i=0; i<\${#args[@]}; i++)); do
+  case "\${args[i]}" in
+    --share-net) launch=1 ;;
+    ${quote(OPEN_CODE_NATIVE_DATA)}) data_view=1 ;;
+    --remount-ro) remount=$i ;;
+    --chdir)
+      if [ ${rejectWorkingDirectory ? 1 : 0} = 1 ] && [ "$launch" = 1 ] && [ "$data_view" = 1 ]; then
+        printf 'rejected\\n' >> ${quote(rejectedCwds)}
+        args[i+1]=${quote(path.join(root, 'missing'))}
+      fi
+      ;;
+    --) payload=\${args[i+1]}; break ;;
+  esac
 done
-case " $* " in
-  *" /run/black-gravity-opencode "*) printf started >> "${commands}" ;;
-esac
-exec "${detection.path}" "$@"
+if [ "$launch" = 1 ]; then
+  if [ "$payload" = ${quote(realpathSync(process.execPath))} ]; then
+    printf 'dispatch\\n' >> ${quote(dispatches)}
+  fi
+  exec ${quote(detection.path)} "\${args[@]:0:remount}" --bind ${quote(observed)} ${quote(`${OPEN_CODE_RUNTIME}/state`)} "\${args[@]:remount}"
+fi
+exec ${quote(detection.path)} "\${args[@]}"
 `, { mode: 0o700 });
+    return wrapper;
+  };
+  const missingCwd = bwrapFixture(true);
+  const observedBwrap = bwrapFixture(false);
   const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git('init', '-q');
   writeFileSync(path.join(source, 'README.md'), 'original\n');
@@ -412,13 +554,13 @@ exec "${detection.path}" "$@"
   const env = { HOME: home, XDG_DATA_HOME: data, XDG_CONFIG_HOME: path.join(root, 'config'),
     XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'xdg-state'),
     XDG_RUNTIME_DIR: path.join(root, 'runtime'), TMPDIR: tmp };
-  const manager = (scenario: string) => {
+  const manager = (scenario: string, settings = config) => {
     const adapter = new OpenCodeExecutionAdapter({
-      executable: process.execPath, bwrapPath: scenario === 'no-overlay' ? overlayUnsupported : detection.path, env,
-      prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', cliFixture, '--', scenario, source, registered, db],
+      executable: process.execPath, bwrapPath: scenario === 'missing-cwd' ? missingCwd : observedBwrap, env,
+      prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', cliFixture, '--', scenario, source, registered, db, marker],
     });
-    const tasks = new TaskManager(new ControlledCliAdapter(config), config, adapter);
-    t.after(() => tasks.shutdown());
+    const tasks = new TaskManager(new ControlledCliAdapter(settings), settings, adapter);
+    managers.push(tasks);
     return tasks;
   };
   const run = async (tasks: TaskManager) => {
@@ -437,30 +579,64 @@ exec "${detection.path}" "$@"
     assert.deepEqual(readFileSync(db), originalDB);
   };
 
-  const unavailable = manager('no-overlay');
-  await assert.rejects(unavailable.run({ workingDirectory: data, mode: 'write', prompt: 'refuse native overlap' }),
-    { code: 'OPENCODE_WRITE_UNCONTAINED' });
-  await assert.rejects(unavailable.run({ workingDirectory: source, mode: 'write', prompt: 'refuse failed model mount',
-    model: 'fixture/missing' }), { code: 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE', message: /private overlay.*Linux kernel.*agy/ });
-  assert.deepEqual(unavailable.list(), []);
-  assert.equal(existsSync(path.join(state, 'opencode-data')), false);
-  assert.equal(existsSync(commands), false);
-  const noOverlay = await run(unavailable);
-  assert.equal(noOverlay.error?.code, 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE');
-  assert.match(noOverlay.error?.message ?? '', /private overlay.*Linux kernel.*2\.4\.3.*worktrees.*agy/);
-  assert.equal(existsSync(commands), false);
-  assert.equal(existsSync(path.join(noOverlay.copyDirectory!, 'written.txt')), false);
-  await unavailable.discard(noOverlay.taskId);
-  assert.deepEqual(readdirSync(path.join(state, 'opencode-data')), []);
-  await unavailable.shutdown();
+  await t.test('sandbox preparation refuses before OpenCode starts', async () => {
+    const unavailable = manager('missing-cwd');
+    await assert.rejects(unavailable.run({ workingDirectory: data, mode: 'write', prompt: 'refuse native overlap' }),
+      { code: 'OPENCODE_WRITE_UNCONTAINED', message: /The project overlaps the native OpenCode data directory/ });
+    assert.equal(existsSync(rejectedCwds), false);
+    const sandboxFailure = {
+      code: 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE',
+      message: /Bubblewrap could not mount .* or set up the contained working directory\./,
+    };
+    const assertNoLaunch = () => {
+      assert.deepEqual([existsSync(dispatches), readFileSync(witness, 'utf8'), readdirSync(observed)],
+        [false, 'untouched\n', ['cli-witness']], 'preparation must not dispatch OpenCode or touch private XDG state');
+    };
+    await assert.rejects(unavailable.run({ workingDirectory: source, mode: 'write', prompt: 'refuse failed catalog sandbox',
+      model: 'fixture/missing' }), sandboxFailure);
+    assert.equal(readFileSync(rejectedCwds, 'utf8'), 'rejected\n');
+    assert.deepEqual(unavailable.list(), []);
+    assert.equal(existsSync(path.join(state, 'opencode-data')), false);
+    assertNoLaunch();
+
+    const refused = await run(unavailable);
+    assert.equal(refused.status, 'failed');
+    assert.equal(refused.error?.code, sandboxFailure.code);
+    assert.match(refused.error?.message ?? '', sandboxFailure.message);
+    assert.equal(refused.pid, undefined);
+    assert.equal(refused.processCleanup, undefined);
+    assert.ok(!unavailable.readEvents(refused.taskId).events.some(event => event.type === 'process.started'));
+    assert.equal(readFileSync(rejectedCwds, 'utf8'), 'rejected\nrejected\n');
+    assertNoLaunch();
+    assert.equal(existsSync(path.join(refused.copyDirectory!, 'written.txt')), false);
+    assert.deepEqual(readdirSync(path.join(state, 'opencode-data')), []);
+    await unavailable.discard(refused.taskId);
+    await unavailable.shutdown();
+  });
+
+  await t.test('launched OpenCode catalog failure stays a process error', async () => {
+    const failing = manager('catalog-failure');
+    const taskIdsBefore = new Set(failing.list().map(task => task.taskId));
+    await assert.rejects(failing.run({ workingDirectory: source, mode: 'write', prompt: 'read the model catalog',
+      model: 'fixture/missing' }), {
+      code: 'OPENCODE_PROCESS_FAILED',
+      message: 'OpenCode could not read the contained model catalog. Check the CLI and provider availability.',
+    });
+    assert.deepEqual(new Set(failing.list().map(task => task.taskId)), taskIdsBefore, 'catalog failure must not create a task');
+    assert.equal(readFileSync(dispatches, 'utf8'), 'dispatch\ndispatch\ndispatch\n');
+    assert.equal(readFileSync(witness, 'utf8'), 'untouched\n--version\ndebug\nmodels\ncatalog-exit-2\n');
+    await failing.shutdown();
+  });
 
   const blocked = manager('runtime-blocked');
+  const beforeBlocked = readFileSync(witness, 'utf8');
   const refused = await run(blocked);
   assert.equal(refused.error?.code, 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE', JSON.stringify(refused.error));
+  assert.equal(readFileSync(witness, 'utf8').slice(beforeBlocked.length), '--version\ndebug\nsession\n');
   assert.equal(existsSync(path.join(refused.copyDirectory!, 'written.txt')), false);
   assert.deepEqual(refused.openCodeCredentialCheck, { status: 'unchanged' });
   const refusedKey = keyOf(refused.taskId);
-  assert.ok(existsSync(path.join(state, 'opencode-data', refusedKey, 'upper', 'opencode.db')));
+  assert.ok(existsSync(path.join(state, 'opencode-data', refusedKey, 'data', 'opencode', 'opencode.db')));
   await blocked.discard(refused.taskId);
   assert.equal(existsSync(path.join(state, 'opencode-data', refusedKey)), false);
   await blocked.shutdown();
@@ -499,10 +675,13 @@ exec "${detection.path}" "$@"
   assert.equal(existsSync(goodLayer), false);
   await other.shutdown();
 
-  const broken = manager('damage');
+  // Keep the year-ahead cleanup inside the configured diagnosis window.
+  const quarantineConfig = { ...config, copyRetentionHours: 366 * 24 };
+  const broken = manager('damage', quarantineConfig);
   const failed = await run(broken);
   assert.equal(failed.error?.code, 'OPENCODE_COPY_DAMAGED', JSON.stringify(failed.error));
   const project = new StateStore(state).load().find(item => item.record.taskId === failed.taskId)!.project!;
+  assert.ok(existsSync(`${project.gitDirectory}.opencode-write-damaged`), 'managed loss must leave a durable quarantine marker');
   const snapshotBase = () => execFileSync('git', ['--git-dir', project.gitDirectory, 'ls-tree', 'HEAD'], { encoding: 'utf8' });
   assert.match(snapshotBase(), /README\.md/);
   const baselineBefore = snapshotBase();
@@ -513,7 +692,7 @@ exec "${detection.path}" "$@"
   await assert.rejects(broken.integrate(failed.taskId, preview.sha256), { code: 'OPENCODE_COPY_DAMAGED' });
   await broken.shutdown();
 
-  const restarted = manager('normal');
+  const restarted = manager('normal', quarantineConfig);
   await assert.rejects(restarted.preview(failed.taskId), { code: 'OPENCODE_COPY_DAMAGED' });
   await assert.rejects(restarted.integrate(failed.taskId, preview.sha256), { code: 'OPENCODE_COPY_DAMAGED' });
   assert.deepEqual(await restarted.cleanup(Date.now() + 365 * 86_400_000), { discardedTaskIds: [] });

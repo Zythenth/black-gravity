@@ -1,5 +1,5 @@
 import { accessSync, constants, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs';
-import { access, chmod, lstat, mkdtemp, readdir, readlink, realpath, rm } from 'node:fs/promises';
+import { access, chmod, lstat, readdir, readlink, realpath, rm } from 'node:fs/promises';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -9,6 +9,7 @@ import { defaultStateDirectory } from './config.js';
 import { testCommandSchema, type TestCommand } from './native-tests.js';
 import type { SandboxSelection } from './sandbox-policy.js';
 import { registerOwnedProcessGroup } from './subprocess.js';
+import { makeOwnedTempDirectoryWithStat, removeTempDirectoryOwner } from './temporary-directories.js';
 import { BridgeError } from './types.js';
 import { redactExecutionDiagnostic } from './windows-executor.js';
 import { assertNoLinkAncestryAsync, isOwnedWorkspacePath } from './workspace-paths.js';
@@ -862,9 +863,6 @@ export async function executeLinuxTest(
     return preSpawnFailure(`Unix socket filter is not available for architecture ${process.arch}`);
   }
 
-  const scratch = await realpath(await mkdtemp(path.join(temp, 'black-gravity-scratch-')));
-  const scratchStat = await lstat(scratch, { bigint: true });
-
   const rawRuntimeDir = process.env.XDG_RUNTIME_DIR;
   let hostRuntimeDirectory: string | undefined;
   if (rawRuntimeDir && !rawRuntimeDir.includes('\0') && path.posix.isAbsolute(rawRuntimeDir)) {
@@ -982,34 +980,6 @@ export async function executeLinuxTest(
     hostRuntimeDirectory,
   });
 
-  const environment: Record<string, string> = {
-    PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-    HOME: scratch,
-    TMPDIR: scratch,
-    TMP: scratch,
-    TEMP: scratch,
-  };
-  if (typeof process.env.LANG === 'string') environment.LANG = process.env.LANG;
-  if (typeof process.env.LC_ALL === 'string') environment.LC_ALL = process.env.LC_ALL;
-
-  const args = buildBwrapArgs({
-    command,
-    copyDirectory: cwd,
-    scratchDirectory: scratch,
-    sandbox: selection,
-    mode: options.mode,
-    systemRootSymlinks,
-    toolchainPaths,
-    toolchainAliases,
-    protectedDirs,
-    protectedFiles,
-    hostRuntimeDirectory,
-    resolvConfPath,
-    statusFd: 3,
-    ...(seccompFilter ? { seccompFd: 4 } : {}),
-    environment,
-  });
-
   let output = '';
   let truncated = false;
   const maxOutputChars = selection.maxOutputChars;
@@ -1034,7 +1004,36 @@ export async function executeLinuxTest(
 
   let restorePermissions = true;
 
+  const { directory: scratch, stat: scratchStat } = makeOwnedTempDirectoryWithStat(path.join(temp, 'black-gravity-scratch-'));
   try {
+    const environment: Record<string, string> = {
+      PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      HOME: scratch,
+      TMPDIR: scratch,
+      TMP: scratch,
+      TEMP: scratch,
+    };
+    if (typeof process.env.LANG === 'string') environment.LANG = process.env.LANG;
+    if (typeof process.env.LC_ALL === 'string') environment.LC_ALL = process.env.LC_ALL;
+
+    const args = buildBwrapArgs({
+      command,
+      copyDirectory: cwd,
+      scratchDirectory: scratch,
+      sandbox: selection,
+      mode: options.mode,
+      systemRootSymlinks,
+      toolchainPaths,
+      toolchainAliases,
+      protectedDirs,
+      protectedFiles,
+      hostRuntimeDirectory,
+      resolvConfPath,
+      statusFd: 3,
+      ...(seccompFilter ? { seccompFd: 4 } : {}),
+      environment,
+    });
+
     // System roots in LINUX_SYSTEM_ROOTS are trusted, administrator-controlled, and not scanned;
     // copy, scratch, and writePaths are already writable by design.
     const fifoScan = await findFifoInTrees(fifoScanRoots, MAX_FIFO_SCAN_ENTRIES);
@@ -1270,5 +1269,6 @@ export async function executeLinuxTest(
     };
   } finally {
     await removeOwnedScratch(scratch, scratchStat, temp, restorePermissions);
+    removeTempDirectoryOwner(scratch);
   }
 }

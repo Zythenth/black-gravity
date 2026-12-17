@@ -9,7 +9,7 @@ import { ProjectMemoryStore, type MemorySnapshot } from './project-memory.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
 import { validateProjectRoot, listProjectFiles, ManagedCopyMissingError } from './isolation.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -23,7 +23,7 @@ import { appendMessage, deliveryModeSchema, extractAgentMessages, listedTask, re
 import { CliAdapter, handoffContext, taskPrompt, type Model } from './cli-adapter.js';
 import { AgyExecutionAdapter, MAX_DENIED_READS, type AgyExecutionHooks, type AgyExecutionResult } from './agy-execution-adapter.js';
 import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeExecutionResult } from './opencode-execution-adapter.js';
-import { OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { assertOpenCodeDataLayout, legacyOpenCodeDataDirectory, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
 import { currentTaskOwner, launchEndedByReboot, readBootId, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type ProcessCleanupReason, type TaskOwner } from './process-tree.js';
@@ -34,10 +34,10 @@ import { convertCrlfToLf, listCopyFiles, normalizeEditedLineEndings, planLineEnd
 import { assertForbiddenDirectoriesUsable, assertSecretExclusionsUsable, assertAgyPathUsable, assertWindowsNodeCacheDirectoryUsable, assertAntiAiCraftDirectoryUsable, type Config, type ApprovalMode, type ConfigurationIssue, type ConfigurationIssueReason, type TestExecutor } from './config.js';
 import { EventStore } from './event-store.js';
 import { ancestorDirectories, assertManagedCopyPresent, assertTextIsUtf8, checkFenceMarker, createProjectCopy, handoffProjectExecutionPolicyWithProvenMcpConfig, stageProjectExecutionPolicy, verifyManagedCopy, discardProjectCopy, fingerprintProjectCopy, snapshotCopyFiles, snapshotReadOnlyCopy, integrateProjectCopy, previewProjectCopy, readProjectPatch, verifyReadOnlyCopy, editableCopyFiles, validRelative, writeLineEndingConversions, readLineEndingConversions, readLineEndingConversionsMarker, clearLineEndingConversions, readProcessCleanupMarkerSync, upsertProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntriesSync, inspectOpenCodeWriteIdentity, type ChangePreview, type ProcessCleanupMarker, type ProcessCleanupMarkerEntry, type ProjectCopy } from './isolation.js';
-import { assertNoLinkAncestrySync, canonicalWorkspacePaths, invalidateWorkspaceOccupant, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
-import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
+import { assertNoLinkAncestrySync, canonicalWorkspacePaths, invalidateWorkspaceOccupant, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, TASK_ARCHIVES_DIR_NAME, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
+import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadTaskArchiveManifest, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
-import { BridgeError, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
+import { BridgeError, OPENCODE_WRITE_DATA_DIRECTORY, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
 import { validatePrompt, validateRuntimeCacheSeparation, validateWorkingDirectory, validateStateSeparation } from './validation.js';
 import { copyIdentity, copyLockName, processAlive, StateLockContention, StateLockUnverified, StateStore, StateStoreLinkError, stateDirectoryProblem, taskOwnerSchema, type QuarantineReason, type QuarantinedSnapshot } from './state-store.js';
 import { criteriaSchema, verifyCriteria, type AcceptanceCriterion, type ReviewEvidence } from './verification.js';
@@ -58,10 +58,37 @@ import { assertProcessContainerSelection, confirmProcessContainerExit, processCo
 import { detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
 import { portableNodeStatus, type PortableNodeStatus } from './portable-node.js';
 import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
+import { hasLinuxMountAlias, isInside, removeAbandonedTempDirectories } from './temporary-directories.js';
 
 const RESTORE_LIMITS = { maxDepth: 256, maxNodes: 5_000_000 };
 const RESUME_GUIDANCE = 'Pass the taskId of the task to continue, or a sessionId obtained from black_gravity_status';
 const RESUME_REFUSED = `Resume requires a completed, non-integrated task in this project. ${RESUME_GUIDANCE}`;
+const executionReceiptsDirectory = 'execution-receipts';
+const openCodeDataKey = /^(copy-[a-f0-9]{64})(?:-[a-f0-9-]{36})?$/;
+type DiscardReason = 'cap' | 'time' | 'size';
+type OrphanRemoval = { archives: string[]; receipts: string[]; openCodeData: string[]; count: number; bytes: number };
+interface CleanupResult {
+  discardedTaskIds: string[];
+  sizeRetention?: { limitBytes: number; retainedBytes: number; discardedTaskIds: string[] };
+  removedOrphans?: OrphanRemoval;
+  legacyOpenCodeTaskIds?: string[];
+  removedTemporaryDirectories?: string[];
+}
+
+async function retainedBytes(target: string): Promise<number> {
+  const stat = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!stat || stat.isSymbolicLink()) return 0;
+  if (!stat.isDirectory()) return stat.isFile() ? stat.size : 0;
+  let bytes = 0;
+  const entries = await readdir(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT' || (error.code === 'EACCES' && (stat.mode & 0o777) === 0)) return [];
+    throw error;
+  });
+  for (const name of entries) bytes += await retainedBytes(path.join(target, name));
+  return bytes;
+}
 const localTestBackendInfo = {
   'windows-lpac': { label: 'Windows', source: 'windows-executor', failure: 'WINDOWS_EXECUTION_UNVERIFIED' },
   'windows-processcontainer': { label: 'Windows ProcessContainer', source: 'windows-executor', failure: 'TEST_EXECUTION_UNVERIFIED' },
@@ -248,6 +275,7 @@ export class TaskManager {
   private readonly claimingMessages = new Set<string>();
   private readonly busyProjects = new Set<string>();
   private readonly lockedTaskSnapshots = new Set<string>();
+  private readonly preservingTaskEvents = new Set<string>();
   private stateStore?: StateStore;
   private quarantined = new Map<string, QuarantinedSnapshot>();
   private degraded = false;
@@ -684,9 +712,23 @@ export class TaskManager {
       return;
     }
     const snapshot = { record: task.record, options: task.options, project: task.project, ...this.taskOwner, ...this.events.snapshot(taskId) };
-    if (!pending) this.publishTaskSnapshot(task, () => this.state.save(snapshot));
+    if (!pending) this.publishTaskSnapshot(task, () => {
+      if (task.record.discardedAt || this.preservingTaskEvents.has(taskId)) {
+        const persisted = this.persistedTaskEvents(taskId);
+        if (persisted) {
+          snapshot.events = [...persisted.events, ...snapshot.events.filter(event => event.sequence > persisted.cursor)];
+          snapshot.cursor = Math.max(persisted.cursor, snapshot.cursor);
+        }
+      }
+      this.state.save(snapshot);
+    });
     else if (this.canRecoverTask(task)) pending.entries.set(taskId, this.state.serializeSnapshot(snapshot));
     else pending.conflicted = true;
+  }
+
+  private persistedTaskEvents(taskId: string) {
+    const snapshot = this.state.readTaskEvents(taskId);
+    return snapshot && { cursor: snapshot.cursor, events: snapshot.redacted ? snapshot.events : restoredEvents(snapshot.events) };
   }
 
   private projectLock(project: Pick<ProjectCopy, 'copyDirectory'>): string {
@@ -800,19 +842,6 @@ export class TaskManager {
       protectedRoots: [project.sourceDirectory, project.gitDirectory, project.workspaceStateDirectory ?? stateDirectory],
       acquire: () => this.state.acquire(`opencode-data-${key}`),
     };
-  }
-
-  private discardOpenCodeWriteRuntime(tasks: readonly InternalTask[]): void {
-    if (process.platform !== 'linux') return;
-    const owner = tasks.find(task => task.project && task.record.mode === 'write' && task.record.execution?.provider === 'opencode');
-    if (!owner?.project) return;
-    const runtime = this.openCodeWriteRuntime(owner.project);
-    const release = runtime.acquire();
-    try {
-      removeOpenCodeWriteOverlay(runtime.stateDirectory, runtime.key);
-    } finally {
-      release();
-    }
   }
 
   private sameLineage(a: InternalTask, b: InternalTask): boolean {
@@ -1726,6 +1755,10 @@ export class TaskManager {
       let verifiedResumeArchive: VerifiedTaskArchive | undefined;
       if (previous?.project) {
         await this.assertProcessesReconciled(previous.record);
+        if (executor instanceof OpenCodeExecutionAdapter) {
+          const { stateDirectory, key } = this.openCodeWriteRuntime(previous.project);
+          assertOpenCodeDataLayout(stateDirectory, key, Boolean(options.sessionId), previous.record.mode === 'read-only');
+        }
         if (previous.project.workspaceStateDirectory) {
           const occupant = this.isCurrentOccupant(previous);
           if (occupant) {
@@ -1793,7 +1826,7 @@ export class TaskManager {
       if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 86400) {
         throw new BridgeError('INVALID_TIMEOUT', 'timeoutSeconds must be between 1 and 86400');
       }
-      if (!model && mode === 'write' && executor instanceof OpenCodeExecutionAdapter) {
+      if (executor instanceof OpenCodeExecutionAdapter && (!model || mode === 'read-only')) {
         await validateStateSeparation(workingDirectory, this.config.stateDirectory);
         executor.assertWriteSource(workingDirectory);
       }
@@ -1906,7 +1939,7 @@ export class TaskManager {
           transientProjectLock = this.projectLock(previous.project!);
           transientProjectRelease = this.state.acquire(transientProjectLock);
         }
-        // Integration and discard do not hold the registry lock and may have ended during the awaits above.
+        // Integration and discard may have ended during the awaits above.
         this.refresh();
         if (resumeTaskId && !this.tasks.has(resumeTaskId)) this.assertNotQuarantined(resumeTaskId);
         previous = this.tasks.get(previous.record.taskId);
@@ -2919,17 +2952,22 @@ export class TaskManager {
       const copyLockHeld = copyLock !== undefined && copyLock === heldCopyLock;
       if (current.project) this.releaseCleanupAfterReboot(current.project, { lockHeld: copyLockHeld });
       if (this.hasUnverifiedCleanup(current)) continue;
+      let evidenceSaved = false;
       if (taskId !== keepCopyOf && current.project && ![...this.tasks.values()].some(other => other !== current && this.sameLineage(other, current))) {
-        if (await this.discardTask(taskId, true, copyLockHeld) !== true) continue;
+        if (await this.discardTask(taskId, true, copyLockHeld, 'cap') !== true) continue;
+        evidenceSaved = true;
       }
       // Discard reloads the task, and may have published this manager as its owner.
       const retained = this.tasks.get(taskId);
-      if (retained && await this.evictRetainedTask(retained, heldCopyLock, taskId === keepCopyOf ? expectedSha256 : undefined)) return taskId;
+      if (retained && await this.evictRetainedTask(retained, heldCopyLock, taskId === keepCopyOf, evidenceSaved,
+        taskId === keepCopyOf ? expectedSha256 : undefined)) return taskId;
     }
     throw this.retentionLimitError(candidates[0]);
   }
 
-  private async evictRetainedTask(task: InternalTask, heldCopyLock?: string, expectedSha256?: string): Promise<boolean> {
+  private async evictRetainedTask(
+    task: InternalTask, heldCopyLock: string | undefined, keepCheckpoint: boolean, evidenceSaved: boolean, expectedSha256?: string,
+  ): Promise<boolean> {
     const taskId = task.record.taskId;
     let release: (() => void) | undefined;
     try {
@@ -2967,8 +3005,13 @@ export class TaskManager {
         if (!this.checkTaskWritable(task)) return false;
         const current = this.tasks.get(taskId);
         if (!current || !sameTaskOwner(task, current) || !terminal.has(current.record.status) || this.hasPendingInbox(current.record)) return false;
+        if (!evidenceSaved) await this.saveDiscardEvidence(current, 'cap');
         this.state.drop(taskId);
         this.releaseTaskReference(current);
+        if (!keepCheckpoint) {
+          const { tasks, quarantined } = this.state.loadWithQuarantine();
+          if (!quarantined.length) await this.removeDiscardedCheckpoint(current, this.retentionReferences([...tasks, ...this.tasks.values()]));
+        }
       } finally { releaseTask(); }
     } finally {
       release?.();
@@ -3005,18 +3048,113 @@ export class TaskManager {
     try { return await operation(); } finally { release(); }
   }
 
-  private async removeDiscardedCheckpoint(task: InternalTask): Promise<void> {
-    await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
-    if (task.project?.executionPolicy?.receiptPath) {
-      rmSync(task.project.executionPolicy.receiptPath, { force: true });
-      await removeMcpConfigWitness(
-        task.project.executionStateDirectory ?? this.config.stateDirectory,
-        task.project.executionPolicy.executionId,
-      );
+  private retentionReferences(tasks: Iterable<Pick<InternalTask, 'record' | 'options' | 'project'>>, excluded = new Set<string>()) {
+    const archives = new Set<string>();
+    const receipts = new Set<string>();
+    const openCode = new Set<string>();
+    for (const { record, options, project } of tasks) {
+      if (excluded.has(record.taskId) || record.discardedAt) continue;
+      archives.add(record.taskId);
+      receipts.add(copyIdentity(path.join(this.config.stateDirectory, executionReceiptsDirectory, `${record.taskId}.jsonl`)));
+      const checkpoint = options.parentCheckpointTaskId ?? (options.nativeTest && options.parentArchiveSha256 ? options.parentTaskId : undefined);
+      if (checkpoint && z.string().uuid().safeParse(checkpoint).success) archives.add(checkpoint);
+      if (!terminal.has(record.status)) {
+        for (const id of [options.resumeFromTaskId, options.contextTaskId, options.parentTaskId]) {
+          if (z.string().uuid().safeParse(id).success && id) archives.add(id);
+        }
+      }
+      if (project?.executionPolicy) receipts.add(copyIdentity(project.executionPolicy.receiptPath));
+      if (project) openCode.add(this.openCodeWriteRuntime(project).key);
+    }
+    return { archives, receipts, openCode };
+  }
+
+  private async removeDiscardedCheckpoint(task: InternalTask, references: ReturnType<TaskManager['retentionReferences']>): Promise<void> {
+    if (!references.archives.has(task.record.taskId)) {
+      const archive = archiveDirectoryFor(this.config.stateDirectory, task.record.taskId);
+      if (process.platform !== 'linux' || !hasLinuxMountAlias([archive], false)) {
+        await removeTaskArchive(this.config.stateDirectory, task.record.taskId);
+      }
+    }
+    const staged = task.project?.executionPolicy;
+    if (staged && !references.receipts.has(copyIdentity(staged.receiptPath))) {
+      const state = task.project?.executionStateDirectory ?? this.config.stateDirectory;
+      if (process.platform === 'linux' && hasLinuxMountAlias([staged.receiptPath], false)) return;
+      if (lstatSync(staged.receiptPath, { throwIfNoEntry: false })) await discardExecutionPolicy(staged, state);
+      else await removeMcpConfigWitness(state, staged.executionId);
+    }
+    const receipt = path.join(this.config.stateDirectory, executionReceiptsDirectory, `${task.record.taskId}.jsonl`);
+    if (copyIdentity(receipt) !== (staged && copyIdentity(staged.receiptPath)) && !references.receipts.has(copyIdentity(receipt))) {
+      assertNoLinkAncestrySync(path.dirname(receipt), this.config.stateDirectory);
+      const stat = lstatSync(receipt, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.nlink === 1 && (process.platform !== 'linux' || !hasLinuxMountAlias([receipt], false))) rmSync(receipt);
     }
   }
 
-  private async discardTask(taskId: string, automatic: boolean, copyLockHeld = false): Promise<boolean | StateLockUnverified> {
+  private async saveDiscardEvidence(task: InternalTask, reason: DiscardReason): Promise<void> {
+    const pin = task.project?.archiveSha256;
+    const archive = pin ? await loadTaskArchiveManifest(this.config.stateDirectory, task.record.taskId, pin).catch((error: unknown) => {
+      if (!(error instanceof BridgeError) || !error.code.startsWith('CHECKPOINT_')) throw error;
+    }) : undefined;
+    let receipt = task.record.agentPolicyReceipt;
+    if (!receipt && task.project?.executionPolicy) {
+      const summary = await readExecutionPolicyReceipt(task.project.executionPolicy,
+        task.project.executionStateDirectory ?? this.config.stateDirectory, 0, task.record.sessionId)
+        .catch((error: unknown) => {
+          if (!(error instanceof BridgeError) || !['INVALID_RECEIPT', 'RECEIPT_LIMIT_EXCEEDED', 'UNSAFE_PROJECT_PATH'].includes(error.code)) throw error;
+        });
+      if (summary) {
+        const { sha256, decisionCount, deniedCount, deniedReadCount } = summary;
+        receipt = { sha256, decisionCount, deniedCount, deniedReadCount };
+      }
+    }
+    const archivedReceipt = archive?.manifest.receipt;
+    this.state.saveDiscardEvidence(task.record, reason, this.persistedTaskEvents(task.record.taskId),
+      archive?.manifest.preview.sha256 ?? task.record.verification?.sha256,
+      receipt ?? (archivedReceipt && { sha256: archivedReceipt.sha256, bytes: archivedReceipt.bytes }));
+  }
+
+  private async retireLineage(tasks: InternalTask[], target: InternalTask, reason: DiscardReason | undefined, removeCopy?: () => Promise<void>) {
+    const ids = new Set(tasks.map(task => task.record.taskId));
+    const { tasks: stored, quarantined } = this.state.loadWithQuarantine();
+    const references = this.retentionReferences([...stored, ...this.tasks.values()], ids);
+    let runtime = target.project && this.openCodeWriteRuntime(target.project);
+    if (runtime && (quarantined.length || references.openCode.has(runtime.key) ||
+        !lstatSync(path.join(runtime.stateDirectory, OPENCODE_WRITE_DATA_DIRECTORY, runtime.key), { throwIfNoEntry: false }))) {
+      runtime = undefined;
+    }
+    const releaseRuntime = runtime?.acquire();
+    try {
+      for (const task of tasks) {
+        if (reason) await this.saveDiscardEvidence(task, reason);
+        else this.persistedTaskEvents(task.record.taskId);
+      }
+      if (runtime) removeOpenCodeWriteOverlay(runtime.stateDirectory, runtime.key);
+      await removeCopy?.();
+      if (!quarantined.length) {
+        for (const task of tasks) await this.removeDiscardedCheckpoint(task, references);
+      }
+      const lineage = this.lineageKey(target);
+      const discardedAt = new Date().toISOString();
+      for (const id of ids) this.preservingTaskEvents.add(id);
+      try {
+        this.failPendingInbox(lineage, target, 'cancelled', 'COPY_DISCARDED');
+        for (const task of tasks) {
+          task.project = undefined;
+          task.record.discardedAt = discardedAt;
+          this.events.append(task.record.taskId, 'copy.discarded', {});
+        }
+      } finally {
+        for (const id of ids) this.preservingTaskEvents.delete(id);
+      }
+    } finally {
+      releaseRuntime?.();
+    }
+  }
+
+  private async discardTask(
+    taskId: string, automatic: boolean, copyLockHeld = false, reason?: DiscardReason,
+  ): Promise<boolean | StateLockUnverified> {
     this.assertStateDirectoryUsable();
     const expected = automatic ? this.tasks.get(taskId) : undefined;
     if (automatic && (!expected || !this.checkTaskWritable(expected))) return false;
@@ -3044,22 +3182,18 @@ export class TaskManager {
         this.refresh();
         const reloaded = this.tasks.get(taskId);
         if (!reloaded) throw new BridgeError('TASK_NOT_FOUND', `Unknown task: ${taskId}`);
-        const hadPendingInbox = Boolean(reloaded.record.inbox?.length || reloaded.record.dispatching);
-        if (hadPendingInbox) this.writeTaskRecord(reloaded, current => {
+        if (reloaded.record.inbox?.length || reloaded.record.dispatching) this.writeTaskRecord(reloaded, current => {
           this.failPendingInbox(undefined, current, 'cancelled', 'COPY_DISCARDED');
           this.persist(taskId);
         });
         this.recoverInboxClaims(true);
         return true;
-      } finally {
-        release();
-      }
+      } finally { release(); }
     }
     if (!terminal.has(task.record.status)) throw new BridgeError('TASK_NOT_READY', 'Cancel and wait for the task before discarding');
     if (automatic && task.project && this.hasLocalCopyLock(this.projectLock(task.project))) return false;
     if (task.project) {
       const project = task.project;
-      const targetLineage = this.lineageKey(task);
       const lineageTasks = [...this.tasks.values()].filter(related => related.project && this.sameLineage(related, task));
       let entered = false;
       try {
@@ -3070,8 +3204,8 @@ export class TaskManager {
             try {
               await this.verifyRetainedOpenCodeWrite(project);
             } catch (error) {
-              if (error instanceof BridgeError && error.code === OPENCODE_COPY_DAMAGED) return false;
-              throw error;
+              if (!(error instanceof BridgeError) || error.code !== OPENCODE_COPY_DAMAGED) throw error;
+              if (reason !== 'time') return false;
             }
           }
           // Under the copy lock, prove previous processes ended (including tracked) before any deletion or release.
@@ -3094,34 +3228,38 @@ export class TaskManager {
             const hasOtherOnDisk = this.state.loadWithQuarantine().tasks.some(other =>
               !discardedIds.has(other.record.taskId) && !other.record.discardedAt && other.project && this.sameCanonicalCopy(other.project, project));
             const keepCanonicalWorkspace = Boolean(project.workspaceStateDirectory) && (hasOtherInMemory || hasOtherOnDisk);
+            const copyPaths = project.workspaceStateDirectory ? [path.dirname(project.copyDirectory)] : [project.copyDirectory, project.gitDirectory];
+            if (!keepCanonicalWorkspace && process.platform === 'linux' &&
+                hasLinuxMountAlias(copyPaths, false)) {
+              if (automatic) return false;
+              throw new BridgeError('UNSAFE_PROJECT_PATH', 'Refusing to discard a copy containing a filesystem mount');
+            }
 
-            this.discardOpenCodeWriteRuntime(lineageTasks);
-            this.failPendingInbox(targetLineage, task, 'cancelled', 'COPY_DISCARDED');
-            for (const related of lineageTasks) await this.removeDiscardedCheckpoint(related);
-            if (!keepCanonicalWorkspace) {
-              await discardProjectCopy(project);
-              if (project.workspaceStateDirectory && isOwnedWorkspacePath(project.copyDirectory, 'copy', [this.config.stateDirectory])) {
-                rmSync(path.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+            await this.retireLineage(lineageTasks, task, reason, async () => {
+              if (!keepCanonicalWorkspace) {
+                if (project.workspaceStateDirectory) {
+                  assertNoLinkAncestrySync(path.dirname(this.openCodeDamagePath(project)), project.workspaceStateDirectory);
+                }
+                await discardProjectCopy({ ...project, executionPolicy: undefined });
+                rmSync(this.openCodeDamagePath(project), { force: true });
+                if (project.workspaceStateDirectory && isOwnedWorkspacePath(project.copyDirectory, 'copy', [this.config.stateDirectory])) {
+                  rmSync(path.dirname(project.copyDirectory), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+                }
+              } else {
+                const metaFile = path.join(path.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
+                const meta = readWorkspaceMetadata(metaFile);
+                if (meta && meta.currentTaskId && discardedIds.has(meta.currentTaskId)) {
+                  writeWorkspaceMetadata(metaFile, { ...meta, currentTaskId: undefined, currentLineageId: undefined, updatedAt: new Date().toISOString() });
+                }
               }
-            } else {
-              const metaFile = path.join(path.dirname(project.copyDirectory), WORKSPACE_META_FILE_NAME);
-              const meta = readWorkspaceMetadata(metaFile);
-              if (meta && meta.currentTaskId && discardedIds.has(meta.currentTaskId)) {
-                writeWorkspaceMetadata(metaFile, { ...meta, currentTaskId: undefined, currentLineageId: undefined, updatedAt: new Date().toISOString() });
-              }
-            }
-            for (const related of lineageTasks) {
-              related.project = undefined;
-              related.record.discardedAt = new Date().toISOString();
-              this.events.append(related.record.taskId, 'copy.discarded', {});
-            }
+            });
             return true;
           });
         }, { cleanupGuard: false, lockHeld: copyLockHeld });
       } catch (error) {
-        if (automatic && !entered) {
+        if (automatic) {
           if (error instanceof StateLockUnverified) return error;
-          if (error instanceof StateLockContention || (error instanceof BridgeError && error.code === 'TASK_NOT_READY')) return false;
+          if (error instanceof StateLockContention || (!entered && error instanceof BridgeError && error.code === 'TASK_NOT_READY')) return false;
         }
         throw error;
       }
@@ -3129,54 +3267,157 @@ export class TaskManager {
     return this.checkTaskWritable(task, !automatic);
   }
 
-  private expiredCopyLineage(lineageId: string, now: number) {
+  private copyLineageForRetention(lineageId: string, now: number) {
     const tasks = [...this.tasks.values()];
     const related = tasks.filter(task => task.project && !task.record.discardedAt && this.lineageKey(task) === lineageId);
     if (!related.length || related.some(task => !this.canWriteOwner(task) || this.hasQuarantinedCopySibling(task.project!) || !terminal.has(task.record.status))) return;
     const latest = Math.max(...related.map(task => Date.parse(task.record.completedAt || task.record.createdAt)));
-    if (now - latest < this.config.copyRetentionHours * 3600000) return;
     const project = related[0]!.project!;
-    if (this.hasOpenCodeDamage(project)) return;
+    const expired = now - latest >= this.config.copyRetentionHours * 3600000;
+    if (!expired && this.hasOpenCodeDamage(project)) return;
     const hasOwnedActiveSibling = Boolean(project.workspaceStateDirectory) &&
       tasks.some(other => other.owned && !terminal.has(other.record.status) &&
         copyIdentity(other.record.workingDirectory) === copyIdentity(project.sourceDirectory));
-    return { related, project, hasOwnedActiveSibling };
+    return { related, project, hasOwnedActiveSibling, expired, latest };
   }
 
-  async cleanup(now = Date.now()): Promise<{ discardedTaskIds: string[] }> {
+  private async removeOrphanTaskFiles(): Promise<Pick<CleanupResult, 'removedOrphans' | 'legacyOpenCodeTaskIds'>> {
+    const state = this.config.stateDirectory;
+    const { tasks, quarantined } = this.state.loadWithQuarantine();
+    const references = this.retentionReferences([...tasks, ...this.tasks.values()]);
+    const legacyOpenCodeTaskIds: string[] = [];
+    const dataRoot = path.join(state, OPENCODE_WRITE_DATA_DIRECTORY);
+    assertNoLinkAncestrySync(dataRoot, state);
+    for (const { record, project } of tasks) {
+      if (project && !record.discardedAt && legacyOpenCodeDataDirectory(path.join(dataRoot, this.openCodeWriteRuntime(project).key))) {
+        legacyOpenCodeTaskIds.push(record.taskId);
+      }
+    }
+    const result: Pick<CleanupResult, 'removedOrphans' | 'legacyOpenCodeTaskIds'> =
+      legacyOpenCodeTaskIds.length ? { legacyOpenCodeTaskIds } : {};
+    // An unreadable snapshot may reference any of these files.
+    if (quarantined.length) return result;
+
+    const removed: OrphanRemoval = { archives: [], receipts: [], openCodeData: [], count: 0, bytes: 0 };
+    sweep: for (const [directory, kind] of [
+      [TASK_ARCHIVES_DIR_NAME, 'archives'], [executionReceiptsDirectory, 'receipts'], [OPENCODE_WRITE_DATA_DIRECTORY, 'openCodeData'],
+    ] as const) {
+      const parent = path.join(state, directory);
+      assertNoLinkAncestrySync(parent, state);
+      if (!lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) continue;
+      const referenceKind = kind === 'openCodeData' ? 'openCode' : kind;
+      for (const name of readdirSync(parent).sort()) {
+        const target = path.join(parent, name);
+        const receipt = kind === 'receipts';
+        const id = receipt ? name.slice(0, -6) : name;
+        const reference = receipt ? copyIdentity(target) : id;
+        const stat = lstatSync(target, { throwIfNoEntry: false });
+        if (receipt ? !stat?.isFile() || stat.nlink !== 1 : !stat?.isDirectory()) continue;
+        let locks: string[];
+        if (kind === 'openCodeData') {
+          const match = openCodeDataKey.exec(name);
+          if (!match) continue;
+          locks = [match[1]!, `opencode-data-${name}`];
+        } else {
+          if ((receipt && !name.endsWith('.jsonl')) || id !== id.toLowerCase() || !z.string().uuid().safeParse(id).success) continue;
+          locks = [`task-${id}`];
+        }
+        if (references[referenceKind].has(reference)) continue;
+        const releases: Array<() => void> = [];
+        try {
+          for (const lock of locks) releases.push(this.state.acquire(lock));
+          if (process.platform === 'linux' && hasLinuxMountAlias([target], false)) continue;
+          const bytes = await retainedBytes(target);
+          const fresh = this.state.loadWithQuarantine();
+          if (fresh.quarantined.length) break sweep;
+          if (this.retentionReferences([...fresh.tasks, ...this.tasks.values()])[referenceKind].has(reference)) continue;
+          if (kind === 'openCodeData') removeOpenCodeWriteOverlay(state, name);
+          else if (receipt) rmSync(target);
+          else await removeTaskArchive(state, id);
+          removed[kind].push(receipt ? name : id);
+          removed.count++;
+          removed.bytes += bytes;
+        } catch (error) {
+          if (!(error instanceof StateLockContention || error instanceof StateLockUnverified)) throw error;
+        } finally {
+          for (const release of releases.reverse()) release();
+        }
+      }
+    }
+    if (removed.count) result.removedOrphans = removed;
+    return result;
+  }
+
+  private retainedDataPaths(): Set<string> {
+    const state = this.config.stateDirectory;
+    const references = this.retentionReferences(this.tasks.values());
+    const targets = new Set([...references.archives].map(id => archiveDirectoryFor(state, id)));
+    for (const { project } of this.tasks.values()) {
+      if (!project) continue;
+      targets.add(project.copyDirectory);
+      targets.add(project.gitDirectory);
+    }
+    for (const key of references.openCode) targets.add(path.join(state, OPENCODE_WRITE_DATA_DIRECTORY, key));
+    return targets;
+  }
+
+  async cleanup(now = Date.now(), sweepOrphans = true): Promise<CleanupResult> {
     if (this.degraded) return { discardedTaskIds: [] };
     this.refresh();
+    const protectedTempPaths = [this.config.stateDirectory,
+      ...[...this.tasks.values()].flatMap(({ project }) => project ? [project.copyDirectory, project.gitDirectory] : [])];
+    const removedTemporaryDirectories = this.quarantined.size ? [] : removeAbandonedTempDirectories(os.tmpdir(), now, protectedTempPaths);
     const discardedTaskIds: string[] = [];
+    const sizeDiscarded: string[] = [];
     let unverifiedLock: StateLockUnverified | undefined;
     const lineageIds = new Set<string>();
     for (const task of this.tasks.values()) {
       if (task.project && !task.record.discardedAt) lineageIds.add(this.lineageKey(task));
     }
-    for (const lineageId of lineageIds) {
-      let lineage = this.expiredCopyLineage(lineageId, now);
-      if (!lineage) continue;
+    const targets = new Map<string, number>();
+    let bytes = 0;
+    const state = this.config.stateDirectory;
+    const stateRoots = [state, realpathSync.native(state)];
+    for (const target of this.retainedDataPaths()) {
+      const parent = path.dirname(target);
+      if (!lstatSync(parent, { throwIfNoEntry: false })) continue;
+      const stateRoot = stateRoots.find(root => isInside(root, target));
+      if (stateRoot) assertNoLinkAncestrySync(parent, stateRoot);
+      if (process.platform === 'linux' && hasLinuxMountAlias([target], false)) continue;
+      const size = await retainedBytes(target);
+      targets.set(target, size);
+      bytes += size;
+    }
+    const limitBytes = this.config.maxRetainedTaskBytes;
+    const candidates = [...lineageIds].flatMap(id => {
+      const lineage = this.copyLineageForRetention(id, now);
+      return lineage ? [{ id, latest: lineage.latest }] : [];
+    }).sort((left, right) => left.latest - right.latest);
+    for (const { id } of candidates) {
+      const lineage = this.copyLineageForRetention(id, now);
+      if (!lineage || (!lineage.expired && bytes <= limitBytes)) continue;
+      const reason = lineage.expired ? 'time' : 'size';
       this.releaseCleanupAfterReboot(lineage.project);
       if (lineage.related.some(task => this.hasUnverifiedCleanup(task))) continue;
+      let discarded: boolean | StateLockUnverified;
       if (lineage.hasOwnedActiveSibling) {
+        let { related, project } = lineage;
+        if (this.isProjectBusy(project) || this.hasOpenCodeDamage(project)) continue;
         let releaseRegistry: (() => void) | undefined;
-        let busyProject: ProjectCopy | undefined;
+        let busy = false;
         try {
           if (process.platform === 'win32') {
-            // Only retire snapshots here. Serialize against admission of tests that can take MCP custody.
             try {
               releaseRegistry = this.state.acquire('registry');
               this.refresh();
-              lineage = this.expiredCopyLineage(lineageId, now);
-              if (!lineage?.hasOwnedActiveSibling || this.isProjectBusy(lineage.project)) continue;
-              const { project, related } = lineage;
+              const current = this.copyLineageForRetention(id, now);
+              if (!current?.hasOwnedActiveSibling || this.isProjectBusy(current.project) || this.hasOpenCodeDamage(current.project)) continue;
+              ({ related, project } = current);
               if (related.some(task => !this.sameCanonicalCopy(task.project!, project) || this.hasUnverifiedCleanup(task)) ||
                   [...this.tasks.values()].some(task => !terminal.has(task.record.status) &&
                     task.options.nativeTest && 'backend' in task.options.nativeTest &&
                     task.options.nativeTest.backend === 'windows-lpac' &&
                     copyIdentity(task.record.workingDirectory) === copyIdentity(project.sourceDirectory))) continue;
-              // Keep the reloaded snapshot references current across awaits, including concurrent status reads.
-              busyProject = project;
-              this.busyProjects.add(this.projectKey(project));
               await this.assertNoPendingMcpCustody(project.copyDirectory, project.executionStateDirectory);
             } catch (error) {
               if (error instanceof StateLockContention ||
@@ -3184,44 +3425,67 @@ export class TaskManager {
               throw error;
             }
           }
-          const { related, project } = lineage;
-          if (!busyProject) {
-            if (this.isProjectBusy(project)) continue;
-            busyProject = project;
-            this.busyProjects.add(this.projectKey(project));
-          }
-          const discarded = await this.withTaskSnapshots(related, true, async () => {
+          this.busyProjects.add(this.projectKey(project));
+          busy = true;
+          discarded = await this.withTaskSnapshots(related, true, async () => {
             if (related.some(task => !this.checkTaskWritable(task) || task.record.processCleanup?.verified === false)) return false;
-            this.discardOpenCodeWriteRuntime(related);
-            this.failPendingInbox(lineageId, related[0]!, 'cancelled', 'COPY_DISCARDED');
-            for (const task of related) {
-              await this.removeDiscardedCheckpoint(task);
-              task.project = undefined;
-              task.record.discardedAt = new Date().toISOString();
-              this.events.append(task.record.taskId, 'copy.discarded', {});
-            }
+            await this.retireLineage(related, related[0]!, reason);
             return true;
           });
-          if (discarded === true) discardedTaskIds.push(...related.map(task => task.record.taskId));
-          else if (discarded instanceof StateLockUnverified) unverifiedLock ??= discarded;
+        } catch (error) {
+          if (error instanceof StateLockContention) continue;
+          if (!(error instanceof StateLockUnverified)) throw error;
+          discarded = error;
         } finally {
           releaseRegistry?.();
-          if (busyProject) {
-            this.busyProjects.delete(this.projectKey(busyProject));
-            this.scheduleInboxesForCopy(busyProject.copyDirectory);
+          if (busy) {
+            this.busyProjects.delete(this.projectKey(project));
+            this.scheduleInboxesForCopy(project.copyDirectory);
           }
         }
-        continue;
+      } else {
+        const { related } = lineage;
+        if (related.some(task => this.isProjectBusy(task.project!) || this.hasLocalCopyLock(this.projectLock(task.project!)))) continue;
+        try {
+          discarded = await this.discardTask(related[0]!.record.taskId, true, false, reason);
+        } catch (error) {
+          if (error instanceof StateLockContention) continue;
+          if (!(error instanceof StateLockUnverified)) throw error;
+          discarded = error;
+        }
       }
-      const { related } = lineage;
-      if (related.some(task => this.isProjectBusy(task.project!) || this.hasLocalCopyLock(this.projectLock(task.project!)))) continue;
-      const discarded = await this.discardTask(related[0]!.record.taskId, true);
-      if (discarded === true) discardedTaskIds.push(...related.map(task => task.record.taskId));
-      else if (discarded instanceof StateLockUnverified) unverifiedLock ??= discarded;
+      if (discarded === true) {
+        const ids = lineage.related.map(task => task.record.taskId);
+        discardedTaskIds.push(...ids);
+        if (reason === 'size') sizeDiscarded.push(...ids);
+        for (const [target, size] of targets) {
+          if (!lstatSync(target, { throwIfNoEntry: false })) {
+            bytes -= size;
+            targets.delete(target);
+          }
+        }
+      } else if (discarded instanceof StateLockUnverified) {
+        unverifiedLock ??= discarded;
+      }
     }
     // Keep the cleanup diagnostic when an unverifiable lock prevented all progress.
     if (!discardedTaskIds.length && unverifiedLock) throw unverifiedLock;
-    return { discardedTaskIds };
+    let fileCleanup: Pick<CleanupResult, 'removedOrphans' | 'legacyOpenCodeTaskIds'> = {};
+    if (sweepOrphans) {
+      let release: (() => void) | undefined;
+      try {
+        release = this.state.acquire('registry');
+        fileCleanup = await this.removeOrphanTaskFiles();
+      } catch (error) {
+        if (release || !(error instanceof StateLockContention)) throw error;
+      } finally { release?.(); }
+    }
+    return {
+      discardedTaskIds, ...fileCleanup,
+      ...(removedTemporaryDirectories.length ? { removedTemporaryDirectories } : {}),
+      ...(sizeDiscarded.length || bytes > limitBytes
+        ? { sizeRetention: { limitBytes, retainedBytes: bytes, discardedTaskIds: sizeDiscarded } } : {}),
+    };
   }
 
   private async recoverPendingProcessContainers(): Promise<void> {
@@ -3254,12 +3518,17 @@ export class TaskManager {
   // The warning carries only the code, since error messages may contain private paths.
   async maintain(now = Date.now()): Promise<string | undefined> {
     try {
+      let result: CleanupResult;
       try {
         await this.recoverPendingProcessContainers();
       } finally {
-        await this.cleanup(now);
+        result = await this.cleanup(now, false);
       }
       this.maintenanceIssue = undefined;
+      if (result.sizeRetention) {
+        const { discardedTaskIds, retainedBytes, limitBytes } = result.sizeRetention;
+        if (discardedTaskIds.length) return `Size retention discarded ${discardedTaskIds.length} retained tasks; ${retainedBytes} of ${limitBytes} bytes in use.`;
+      }
       return undefined;
     } catch (error) {
       const code = maintenanceErrorCode(error);
@@ -4059,7 +4328,7 @@ export class TaskManager {
         checkPolicyPreparationTermination();
         if (error) throw new BridgeError(error.code, error.message);
       }
-      if (record.mode === 'write' && executor instanceof OpenCodeExecutionAdapter) {
+      if (executor instanceof OpenCodeExecutionAdapter) {
         await validateStateSeparation(record.workingDirectory, this.config.stateDirectory);
         executor.assertWriteSource(record.workingDirectory);
       }
@@ -5550,7 +5819,7 @@ export class TaskManager {
         startStepTimer();
         try {
           result = await this.executePureAdapterBounded(executor, request, task, controller.signal,
-            openCodeWrite ? this.openCodeWriteRuntime(project) : undefined);
+            executor instanceof OpenCodeExecutionAdapter ? this.openCodeWriteRuntime(project) : undefined);
           const credentialCheck = openCodeWrite ? (result as OpenCodeExecutionResult).openCodeCredentialCheck : undefined;
           if (credentialCheck) record.openCodeCredentialCheck = credentialCheck;
         } finally {
@@ -6529,17 +6798,18 @@ export class TaskManager {
     if (task && cleanup?.verified === false) {
       if (this.isPendingProcessContainerCleanup(task)) delete task.options.processContainerSpawnedAt;
       task.record.processCleanup = { ...cleanup, verified: true, checkedAt: new Date().toISOString(), remaining: 0 };
-      if (!reboot) {
-        this.persist(taskId);
-        return;
-      }
       const { events, cursor } = this.events.snapshot(taskId);
+      const preserve = terminal.has(task.record.status) && !this.preservingTaskEvents.has(taskId);
+      if (preserve) this.preservingTaskEvents.add(taskId);
       try {
-        this.events.append(taskId, 'process.cleanup', { verified: true, reason: 'boot-id-changed', ...reboot });
+        if (reboot) this.events.append(taskId, 'process.cleanup', { verified: true, reason: 'boot-id-changed', ...reboot });
+        else this.persist(taskId);
       } catch (error) {
         task.record.processCleanup = cleanup;
-        this.events.restore(taskId, events, cursor);
+        if (reboot) this.events.restore(taskId, events, cursor);
         throw error;
+      } finally {
+        if (preserve) this.preservingTaskEvents.delete(taskId);
       }
     }
   }

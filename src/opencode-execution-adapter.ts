@@ -11,7 +11,7 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -30,7 +30,7 @@ import {
   type ProcessContainment,
 } from './execution-contract.js';
 import { detectBubblewrap, parseBwrapStatus, resolveTrustedBwrap } from './linux-executor.js';
-import { assertUnaliasedOpenCodePaths, openCodeNativeDataDirectory, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { assertUnaliasedOpenCodePaths, canonicalOpenCodeDataPath, openCodeNativeDataDirectory, openCodeReadDiagnostic, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, requireOpenCodeReadContainment, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { compareOpenCodeWriteCredentials, openCodeWriteDataError, prepareOpenCodeWriteData, type OpenCodeCredentialCheck } from './opencode-write-credentials.js';
 import {
   countPidNamespaceMembers,
@@ -45,6 +45,7 @@ import {
 } from './process-tree.js';
 import { effortSchema, type Effort } from './roles.js';
 import { LineParser } from './stream-parser.js';
+import { makeOwnedTempDirectory, removeTempDirectoryOwner } from './temporary-directories.js';
 import {
   decodeJsonEscapes,
   redactDiagnostic,
@@ -85,7 +86,7 @@ const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9]{1,124}$/;
 const VERSION_PATTERN = /^opencode v?(\S+)\s*$/m;
 const VERIFIED_CLI_VERSION = '2.4.3';
 const CONFIG_CHECK_TIMEOUT = 15_000;
-const OVERLAY_PROBE_TIMEOUT = 5000;
+const DATA_MOUNT_PROBE_TIMEOUT = 5000;
 // Inline so the packaged bridge can launch it without a separate runtime file.
 // Only the bridge owns the IPC channel; the CLI receives no control descriptor.
 const EFFORT_UTILITY_LAUNCHER = `
@@ -224,6 +225,9 @@ export function openCodeEnvironment(
   for (const key of Object.keys(env)) {
     if (isWindows ? key.toUpperCase().startsWith('OPENCODE_') : key.startsWith('OPENCODE_')) {
       delete env[key];
+    } else if (isWindows && key !== key.toUpperCase() && /^(?:HOME|USERPROFILE|XDG_DATA_HOME)$/i.test(key)) {
+      env[key.toUpperCase()] = env[key];
+      delete env[key];
     }
   }
   env.OPENCODE_DISABLE_PROJECT_CONFIG = '1';
@@ -299,7 +303,7 @@ function privateConfigDirectory(env: NodeJS.ProcessEnv, cwd?: string): { root: s
   try {
     const temp = realpathSync(os.tmpdir());
     if (cwd && isInsideOrEqualDirectory(temp, realpathSync(cwd))) throw configCheckError('OpenCode configuration storage is inside the task directory');
-    root = mkdtempSync(path.join(temp, 'bg-opencode-config-'));
+    root = makeOwnedTempDirectory(path.join(temp, 'bg-opencode-config-'));
     const directory = path.join(root, 'opencode');
     mkdirSync(directory, { mode: 0o700 });
     writeFileSync(path.join(directory, 'opencode.json'), JSON.stringify(EXTENSION_POLICY), { mode: 0o600, flag: 'wx' });
@@ -310,10 +314,15 @@ function privateConfigDirectory(env: NodeJS.ProcessEnv, cwd?: string): { root: s
     env.XDG_CONFIG_DIRS = root;
     return { root, directory };
   } catch (error) {
-    if (root) rmSync(root, { recursive: true, force: true });
+    if (root) removePrivateConfigDirectory(root);
     if (error instanceof BridgeError) throw error;
     throw configCheckError('Could not create private OpenCode configuration');
   }
+}
+
+function removePrivateConfigDirectory(root: string): void {
+  rmSync(root, { recursive: true, force: true });
+  removeTempDirectoryOwner(root);
 }
 
 function asNonNegativeSafeInt(value: unknown): number | undefined {
@@ -765,19 +774,16 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       return undefined;
     }
     if (this.options.bwrapPath !== undefined) {
-      if (write) {
-        try {
-          statSync(this.options.bwrapPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-          throw error;
-        }
+      try {
+        statSync(this.options.bwrapPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
       }
       const trusted = resolveTrustedBwrap(this.options.bwrapPath, workingDirectory);
       if (!trusted || protectedRoots.some(root => isInsideOrEqualDirectory(trusted, root))) {
         throw new BridgeError('OPENCODE_UNAVAILABLE', 'Bubblewrap path must be outside the task working directory');
       }
-      if (!write) return trusted;
       const detection = detectBubblewrap({ bwrapPath: trusted, untrustedDirectory: workingDirectory });
       return detection.available ? detection.path : undefined;
     }
@@ -790,21 +796,16 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   }
 
   assertWriteSource(workingDirectory: string): void {
-    if (process.platform !== 'linux') return;
-    const data = openCodeNativeDataDirectory(this.options.env ?? process.env);
-    let canonical: string;
-    try {
-      canonical = realpathSync(data);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw openCodeWriteRuntimeError();
-      canonical = data;
-    }
+    const env = openCodeEnvironment([], this.options.env ?? process.env);
+    if (!env.XDG_DATA_HOME && !env.HOME && !env.USERPROFILE) return;
+    const data = openCodeNativeDataDirectory(env);
+    const canonical = canonicalOpenCodeDataPath(data);
     if ([data, canonical].some(directory => isInsideOrEqualDirectory(directory, workingDirectory) ||
         isInsideOrEqualDirectory(workingDirectory, directory))) {
       throw openCodeWritePathError('The project overlaps the native OpenCode data directory.',
         'Keep the project and native data in separate directories.');
     }
-    assertUnaliasedOpenCodePaths([workingDirectory]);
+    if (process.platform === 'linux') assertUnaliasedOpenCodePaths([workingDirectory]);
   }
 
   private wrapWithContainment(
@@ -817,17 +818,17 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     statusFd?: number,
   ): { command: string; args: string[]; containment: 'pid-namespace' | 'process-tree' } {
     if (!bwrapPath) {
+      if (args.at(-1) !== '--version' || writeSandbox) requireOpenCodeReadContainment();
       return { command: executable, args: [...args], containment: 'process-tree' };
     }
+    if (!writeSandbox) throw openCodeWriteRuntimeError();
     return {
       command: bwrapPath,
       args: [
         ...(statusFd !== undefined ? ['--json-status-fd', String(statusFd)] : []),
-        ...(writeSandbox ? [
-          ...writeSandbox,
-          writableCopy ? '--bind' : '--ro-bind', workingDirectory, workingDirectory,
-          '--remount-ro', '/',
-        ] : ['--dev-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--die-with-parent']),
+        ...writeSandbox,
+        writableCopy ? '--bind' : '--ro-bind', workingDirectory, workingDirectory,
+        '--remount-ro', '/',
         '--chdir', workingDirectory,
         '--',
         executable,
@@ -859,7 +860,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   }
 
   private async prepareWriteSandboxData(
-    bwrap: string, sandbox: ReturnType<typeof openCodeWriteSandbox>, signal?: AbortSignal,
+    bwrap: string, sandbox: ReturnType<typeof openCodeWriteSandbox>, cwd: string, writableCopy = false, signal?: AbortSignal,
   ): Promise<void> {
     const checkCancellation = () => {
       if (!signal?.aborted) return;
@@ -869,21 +870,17 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     try {
       checkCancellation();
       await prepareOpenCodeWriteData(bwrap, sandbox.dataArgs, sandbox.fresh);
-      checkCancellation();
-      try { sandbox.verifyPrepared(); }
-      catch { throw openCodeWriteDataError('unverified'); }
-      if (sandbox.fresh) {
+      // Exercise the configuration and execution mounts without starting OpenCode.
+      for (const [sandboxArgs, writable] of [[sandbox.args, writableCopy], [sandbox.configArgs, false]] as const) {
+        checkCancellation();
+        const probe = this.wrapWithContainment(bwrap, cwd, '/bin/true', [], sandboxArgs, writable);
         try {
-          await execFileAsync(bwrap, [...sandbox.overlayArgs, '--remount-ro', '/', '--', '/bin/true'], {
-            cwd: '/', env: {}, timeout: OVERLAY_PROBE_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 4096,
+          await execFileAsync(probe.command, probe.args, {
+            cwd: '/', env: {}, timeout: DATA_MOUNT_PROBE_TIMEOUT, killSignal: 'SIGKILL', maxBuffer: 4096,
           });
         } catch {
           throw openCodeWriteDataError('mount');
         }
-      } else if (sandbox.needsMask) {
-        // Verify the retained database through the new merged mount, with
-        // any legacy upper whiteouts left in place.
-        await prepareOpenCodeWriteData(bwrap, sandbox.comparisonArgs, false);
       }
       checkCancellation();
       if (sandbox.fresh) {
@@ -929,11 +926,21 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     const agent = isWrite ? OPENCODE_WRITE_AGENT : OPENCODE_READ_AGENT;
     const allowedTools = isWrite ? WRITE_TOOLS_SET : READ_TOOLS_SET;
 
-    const runtime = isWrite ? context?.writeRuntime : undefined;
+    const runtime = context?.writeRuntime;
     const detectedBwrap = this.resolveBwrapPath(request.workingDirectory, isWrite, runtime && [runtime.stateDirectory, ...runtime.protectedRoots]);
-    const bwrapPath = isWrite ? requireOpenCodeWriteContainment(process.platform, detectedBwrap) : detectedBwrap;
+    const writeBwrap = isWrite ? requireOpenCodeWriteContainment(process.platform, detectedBwrap) : undefined;
     if (isWrite && !runtime) throw openCodeWriteRuntimeError();
 
+    if (request.session && detectedBwrap === undefined) {
+      return {
+        taskId: request.taskId,
+        status: 'failed',
+        error: {
+          code: OPENCODE_RESUME_REQUIRES_PID_NAMESPACE,
+          message: 'Resuming an OpenCode session requires the Bubblewrap PID namespace (Linux with bwrap available and containment auto); without it the bridge cannot confirm that the session check and the run left no processes. Start a new task instead.',
+        },
+      };
+    }
     const env = openCodeEnvironment(
       this.options.allowedEnvVars ?? [],
       this.options.env ?? process.env,
@@ -944,28 +951,20 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     env.PWD = request.workingDirectory;
     const childSecrets = childEnvironmentSecrets(env);
     const executable = this.resolveExecutable(request.workingDirectory, childSecrets);
-    if (request.session && bwrapPath === undefined) {
-      return {
-        taskId: request.taskId,
-        status: 'failed',
-        error: {
-          code: OPENCODE_RESUME_REQUIRES_PID_NAMESPACE,
-          message: 'Resuming an OpenCode session requires the Bubblewrap PID namespace (Linux with bwrap available and containment auto); without it the bridge cannot confirm that the session check and the run left no processes. Start a new task instead.',
-        },
-      };
-    }
+    const bwrapPath = writeBwrap ?? requireOpenCodeReadContainment(detectedBwrap);
 
     const config = privateConfigDirectory(env, request.workingDirectory);
     let release: (() => void) | undefined;
     try {
-      let sandbox: ReturnType<typeof openCodeWriteSandbox> | undefined;
-      if (runtime) {
-        release = runtime.acquire();
-        sandbox = openCodeWriteSandbox(request.workingDirectory, executable, config.directory, env, runtime);
-      }
+      release = runtime?.acquire();
+      const storage = path.join(config.root, 'storage');
+      if (!runtime) mkdirSync(storage, { mode: 0o700 });
+      const sandbox = openCodeWriteSandbox(request.workingDirectory, executable, config.directory, env,
+        runtime ?? { stateDirectory: storage, key: 'turn', protectedRoots: [] },
+        !isWrite);
       try {
-        if (sandbox) await this.prepareWriteSandboxData(bwrapPath!, sandbox, context?.signal);
-        await this.checkConfig(request.workingDirectory, env, config.directory, bwrapPath, context?.signal, sandbox?.configArgs, executable);
+        await this.prepareWriteSandboxData(bwrapPath, sandbox, request.workingDirectory, isWrite, context?.signal);
+        await this.checkConfig(request.workingDirectory, env, config.directory, bwrapPath, context?.signal, sandbox.configArgs, executable);
       } catch (error) {
         if (!context?.signal?.aborted ||
             (error instanceof BridgeError && error.code === OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED)) throw error;
@@ -973,13 +972,15 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         return { taskId: request.taskId, status: reason, error: terminationError(reason) };
       }
       const result = await this.executeChecked(request, context, env, executable, bwrapPath, childSecrets, agent, allowedTools,
-        config.root, sandbox?.args, sandbox?.configArgs);
-      if (!sandbox) return result;
-      const openCodeCredentialCheck = await compareOpenCodeWriteCredentials(bwrapPath!, sandbox.comparisonArgs, result.processCleanup?.verified === true);
+        config.root, sandbox.args, sandbox.configArgs);
+      if (!isWrite) return result;
+      const openCodeCredentialCheck = await compareOpenCodeWriteCredentials(bwrapPath, sandbox.comparisonArgs, result.processCleanup?.verified === true);
       return { ...result, openCodeCredentialCheck };
+    } catch (error) {
+      throw !isWrite && error instanceof BridgeError ? openCodeReadDiagnostic(error) : error;
     } finally {
       try {
-        rmSync(config.root, { recursive: true, force: true });
+        removePrivateConfigDirectory(config.root);
       } finally {
         release?.();
       }
@@ -1005,10 +1006,10 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     if (request.session || isWrite) {
       let listStdout = '';
       let listStdoutExceeded = false;
-      const listContext = request.effort ? {
+      const listContext = {
         ...context,
         signal: AbortSignal.any([AbortSignal.timeout(CONFIG_CHECK_TIMEOUT), ...(context?.signal ? [context.signal] : [])]),
-      } : context;
+      };
       const sessionListResult = await this.runContainedCommand({
         commandArgs: ['session', 'list', '--standalone', '--format', 'json'],
         workingDirectory: request.workingDirectory,
@@ -1018,7 +1019,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         env,
         childSecrets,
         context: listContext,
-        captureNamespace: request.effort !== undefined,
+        captureNamespace: true,
         onStdoutLine: line => {
           if (listStdoutExceeded) return;
           const next = `${line}\n`;
@@ -1034,9 +1035,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       });
       sessionListCleanup = sessionListResult.processCleanup;
 
-      const hostStopReason = request.effort
-        ? (context?.signal?.aborted ? terminationReason(context.signal) : undefined)
-        : sessionListResult.hostStopReason;
+      const hostStopReason = context?.signal?.aborted ? terminationReason(context.signal) : undefined;
       if (hostStopReason) {
         return {
           taskId: request.taskId,
@@ -1046,9 +1045,9 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         };
       }
 
-      if ((request.effort && listContext?.signal?.aborted) ||
+      if (listContext.signal.aborted ||
           listStdoutExceeded || sessionListResult.exitCode !== 0 || sessionListResult.closeSignal !== null ||
-          ((isWrite || request.effort) && !sessionListResult.processCleanup.verified)) {
+          !sessionListResult.processCleanup.verified) {
         if (isWrite) {
           const { code, message } = openCodeWriteRuntimeError();
           return {
@@ -1201,6 +1200,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       bwrapPath,
       writeSandbox,
       writableCopy: isWrite,
+      captureNamespace: true,
       env,
       childSecrets,
       context,
@@ -1617,7 +1617,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     for (const key of Object.keys(serverEnv)) {
       if (/_proxy$/i.test(key)) delete serverEnv[key];
     }
-    // Only serve opens the native profile/overlay. The API client needs the
+    // Only serve opens the lineage database. The API client needs the
     // private policy and loopback authentication, with no proxy or provider credentials.
     const clientEnv: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(target.env)) {
@@ -1841,10 +1841,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         capture.abort();
       }
     } : this.options.listProcesses ?? listProcessIdentities;
-    // Read the actual namespace init from Bubblewrap for overlay launches.
-    // Scanning the entire host /proc before seeing a newly mounted child is
-    // too racy to use as the only evidence for safe overlay reuse.
-    const statusFd = writeSandbox || (usePidNamespace && captureNamespace) ? 3 : undefined;
+    // Read the actual namespace init before allowing lineage data to be reused.
+    const statusFd = usePidNamespace && (writableCopy || captureNamespace) ? 3 : undefined;
     const launch = this.wrapWithContainment(bwrapPath, workingDirectory, executable, args, writeSandbox, writableCopy, statusFd);
     const containmentMode = launch.containment;
     const spawnedAt = Date.now();
@@ -2087,10 +2085,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
           return;
         }
         if (usePidNamespace) {
-          if (captureNamespace) {
-            graceTimer = setTimeout(clearGrace, OPENCODE_TERMINATION_GRACE_MS);
-            graceTimer.unref();
-          }
+          graceTimer = setTimeout(clearGrace, OPENCODE_TERMINATION_GRACE_MS);
+          graceTimer.unref();
           if (namespaceInit && verifyProcessIdentity(namespaceInit)) {
             try {
               process.kill(namespaceInit.pid, 'SIGKILL');
@@ -2433,15 +2429,28 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   }
 
   async listModels(): Promise<readonly ExecutionModel[]> {
+    if (process.platform !== 'linux' || this.options.containment === 'none') requireOpenCodeReadContainment();
     const env = openCodeEnvironment(this.options.allowedEnvVars ?? [], this.options.env ?? process.env);
     applySanitizedChildPath(env, undefined);
     const config = privateConfigDirectory(env);
     let stdout: string;
     try {
-      await this.checkConfig(config.root, env, config.directory, undefined);
-      stdout = await this.runUtility(['models', '--standalone'], { cwd: config.root, env });
+      const cwd = path.join(config.root, 'catalog');
+      const stateDirectory = path.join(config.root, 'storage');
+      mkdirSync(cwd, { mode: 0o700 });
+      mkdirSync(stateDirectory, { mode: 0o700 });
+      const bwrapPath = requireOpenCodeReadContainment(this.resolveBwrapPath(cwd));
+      const executable = this.resolveExecutable(config.root, childEnvironmentSecrets(env));
+      const sandbox = openCodeWriteSandbox(cwd, executable, config.directory, env,
+        { stateDirectory, key: 'model-catalog', protectedRoots: [] }, true);
+      await this.prepareWriteSandboxData(bwrapPath, sandbox, cwd);
+      await this.checkConfig(cwd, env, config.directory, bwrapPath, undefined, sandbox.configArgs, executable);
+      stdout = await this.runUtility(['models', '--standalone'],
+        { cwd, env, bwrapPath, executable, writeSandbox: sandbox.args });
+    } catch (error) {
+      throw error instanceof BridgeError ? openCodeReadDiagnostic(error) : error;
     } finally {
-      rmSync(config.root, { recursive: true, force: true });
+      removePrivateConfigDirectory(config.root);
     }
     return parseOpenCodeModels(stdout);
   }
@@ -2463,17 +2472,10 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       temp = realpathSync(os.tmpdir());
     } catch {
       throw openCodeWriteRuntimeError('Temporary OpenCode model storage is unavailable.',
-        'Set TMPDIR to a private writable location with working overlay support.');
+        'Set TMPDIR to a private writable location.');
     }
     const native = openCodeNativeDataDirectory(env);
-    let lower: string;
-    try {
-      lower = realpathSync(native);
-    } catch {
-      throw openCodeWriteRuntimeError('The native OpenCode data directory is missing or unreadable.',
-        'Check the data directory for the current OpenCode user.');
-    }
-    if ([source, state, native, lower].some(root => isInsideOrEqualDirectory(temp, root))) {
+    if ([source, state, native].some(root => isInsideOrEqualDirectory(temp, root))) {
       throw openCodeWritePathError('Temporary OpenCode model storage would be inside a protected directory.',
         'Set TMPDIR to a separate directory outside projects, native data and bridge state.');
     }
@@ -2489,10 +2491,9 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         mkdirSync(cwd, { mode: 0o700 });
         mkdirSync(storage, { mode: 0o700 });
         env.PWD = cwd;
-        // The same overlay layout and path checks as a turn, rooted entirely in this probe's temporary directory.
         sandbox = openCodeWriteSandbox(cwd, executable, config.directory, env,
           { stateDirectory: storage, key, protectedRoots: [source, state] });
-        await this.prepareWriteSandboxData(bwrap, sandbox);
+        await this.prepareWriteSandboxData(bwrap, sandbox, cwd);
       } catch (error) {
         if (error instanceof BridgeError) throw error;
         throw openCodeWriteRuntimeError();
@@ -2502,10 +2503,9 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       const signal = AbortSignal.timeout(CONFIG_CHECK_TIMEOUT);
       let stdout = '';
       let bounded = true;
-      let mountFailed = false;
       const { exitCode, closeSignal, processCleanup } = await this.runContainedCommand({
         commandArgs: ['models', '--standalone'], workingDirectory: cwd, executable,
-        bwrapPath: bwrap, writeSandbox: sandbox.args, env, childSecrets, context: { signal },
+        bwrapPath: bwrap, writeSandbox: sandbox.args, env, childSecrets, context: { signal }, captureNamespace: true,
         onStdoutLine: (line, stop) => {
           if (!bounded) return;
           if (stdout.length + line.length + 1 > MAX_RESPONSE_CHARS) {
@@ -2516,9 +2516,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
           stdout += `${line}\n`;
         },
         onStdoutOverflow: () => { bounded = false; },
-        onStderrLine: line => { if (line.startsWith('bwrap: ')) mountFailed = true; },
+        onStderrLine: () => { /* Catalog stderr is not a trusted setup diagnostic and can contain secrets. */ },
       });
-      if (mountFailed && exitCode !== 0) throw openCodeWriteRuntimeError();
       const models = parseOpenCodeModels(stdout);
       if (signal.aborted || !processCleanup.verified || !bounded || exitCode !== 0 || closeSignal !== null ||
           (models.length === 0 && stdout.trim() !== '')) {
@@ -2544,9 +2543,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         try {
           removeOpenCodeWriteOverlay(storage, key);
         } catch {
-          // Even removing the parent would bypass the overlay cleanup guard.
           throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED,
-            'Could not remove the private OpenCode model catalog overlay. The temporary directory was preserved for diagnosis.' +
+            'Could not remove the private OpenCode model catalog data. The temporary directory was preserved for diagnosis.' +
             (catalogFailure ?? ''));
         }
         try {
@@ -2554,12 +2552,12 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
           if (root) {
             if (!root.isDirectory() || root.uid !== process.getuid!() || (root.mode & 0o777) !== 0o700 ||
                 realpathSync(config.root) !== config.root) throw new Error('Unexpected temporary model catalog root');
-            assertUnaliasedOpenCodePaths([config.root]);
-            rmSync(config.root, { recursive: true, force: true });
+            assertUnaliasedOpenCodePaths([config.root], false);
+            removePrivateConfigDirectory(config.root);
           }
         } catch {
           throw new BridgeError(OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED,
-            'Could not remove the neutral temporary OpenCode model catalog root after overlay cleanup.' +
+            'Could not remove the neutral temporary OpenCode model catalog root after private data cleanup.' +
             (catalogFailure ?? ''));
         }
       }
@@ -2590,7 +2588,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   }
 
   async version(): Promise<string> {
-    const stdout = await this.runUtility(['--version']);
+    const stdout = await this.runUtility(['--version'], { env: { SystemRoot: process.env.SystemRoot } });
     const match = VERSION_PATTERN.exec(stdout);
     if (!match?.[1]) {
       throw new BridgeError('OPENCODE_PROCESS_FAILED', 'Unexpected OpenCode --version output');
@@ -2626,7 +2624,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   ): Promise<string> {
     const confidential = options?.confidential === true;
     const utilityError = () => configCheckError('OpenCode configuration command failed or timed out');
-    if (options?.signal?.aborted) {
+    const signal = options?.signal ?? AbortSignal.timeout(CONFIG_CHECK_TIMEOUT);
+    if (signal.aborted) {
       throw confidential ? utilityError() : new BridgeError('OPENCODE_PROCESS_FAILED', 'OpenCode utility command aborted');
     }
 
@@ -2660,6 +2659,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       }
 
       let settled = false;
+      let abortTimer: NodeJS.Timeout | undefined;
       let stdout = '';
       let stdoutExceeded = false;
       let stderr = '';
@@ -2694,15 +2694,19 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
       };
       const onAbort = () => {
         terminateSubprocess(child);
-        if (!confidential || settled || options?.writeSandbox) return;
-        settled = true;
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        reject(utilityError());
+        abortTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          reject(confidential ? utilityError() : new BridgeError('OPENCODE_PROCESS_FAILED', 'OpenCode utility command timed out'));
+        }, OPENCODE_TERMINATION_GRACE_MS);
       };
 
       const cleanup = () => {
-        options?.signal?.removeEventListener('abort', onAbort);
+        signal.removeEventListener('abort', onAbort);
+        clearTimeout(abortTimer);
         child.stdout?.removeListener('data', onStdoutData);
         child.stdout?.removeListener('error', onStreamError);
         child.stderr?.removeListener('data', onStderrData);
@@ -2724,27 +2728,27 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         reject(confidential ? utilityError() : spawnFailureError(error, childSecrets));
       };
 
-      const onClose = (exitCode: number | null, signal: NodeJS.Signals | null) => {
+      const onClose = (exitCode: number | null, closeSignal: NodeJS.Signals | null) => {
         if (settled) return;
         settled = true;
         cleanup();
         stdoutParser.end();
         stderrParser.end();
 
-        if (confidential && options?.signal?.aborted) {
-          reject(utilityError());
+        if (signal.aborted) {
+          reject(confidential ? utilityError() : new BridgeError('OPENCODE_PROCESS_FAILED', 'OpenCode utility command timed out'));
           return;
         }
         if (stdoutExceeded) {
           reject(confidential ? utilityError() : new BridgeError('OPENCODE_PROCESS_FAILED', 'OpenCode output exceeded 1048576 characters'));
           return;
         }
-        if (exitCode !== 0 || signal !== null) {
+        if (exitCode !== 0 || closeSignal !== null) {
           if (confidential) { reject(utilityError()); return; }
           const detail = stderr.trim()
             ? stderr.trim()
-            : signal !== null
-              ? `OpenCode terminated with signal ${signal}`
+            : closeSignal !== null
+              ? `OpenCode terminated with signal ${closeSignal}`
               : `OpenCode exited with code ${exitCode ?? 'unknown'}`;
           reject(new BridgeError('OPENCODE_PROCESS_FAILED', redactChild(detail, childSecrets)));
           return;
@@ -2752,13 +2756,8 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
         resolve(stdout);
       };
 
-      if (options?.signal) {
-        if (options.signal.aborted) {
-          onAbort();
-        } else {
-          options.signal.addEventListener('abort', onAbort, { once: true });
-        }
-      }
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
 
       child.stdout?.on('data', onStdoutData);
       child.stdout?.on('error', onStreamError);

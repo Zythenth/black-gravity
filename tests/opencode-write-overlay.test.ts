@@ -180,8 +180,8 @@ test('OpenCode 2.4.3 on real Bubblewrap: native auth, session, edit decisions an
         (entry: { id: string; directory: string }) => entry.id === session.id && entry.directory === copy));
       assert.ok(!JSON.parse(second.cliCall('session', 'list', '--standalone', '--format', 'json')).some(
         (entry: { id: string }) => entry.id === session.id));
-      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, first.dataArgs, true), { status: 'unchanged' });
-      assert.equal((await compareOpenCodeWriteCredentials(bwrap, first.dataArgs, false)).status, 'unavailable');
+      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, first.comparisonArgs, true), { status: 'unchanged' });
+      assert.equal((await compareOpenCodeWriteCredentials(bwrap, first.comparisonArgs, false)).status, 'unavailable');
 
       first.sqlOrFS(`
         import {DatabaseSync} from 'node:sqlite';
@@ -198,7 +198,7 @@ test('OpenCode 2.4.3 on real Bubblewrap: native auth, session, edit decisions an
           .run('fixture-upper-id', 'upper-integration-forbidden', 'upper-new-account-forbidden', '{"type":"key","key":"upper-only-fictional-key"}');
         data.close();
       `);
-      const check = await compareOpenCodeWriteCredentials(bwrap, first.dataArgs, true);
+      const check = await compareOpenCodeWriteCredentials(bwrap, first.comparisonArgs, true);
       assert.deepEqual(check, { status: 'changed', accounts: 1, controlAccounts: 1, providerCredentials: 4,
         affectedAccounts: [
           { kind: 'account', label: fictionalAccount },
@@ -210,7 +210,7 @@ test('OpenCode 2.4.3 on real Bubblewrap: native auth, session, edit decisions an
         identificationNotice: 'Some changes could not be matched to a safe original account label. Legacy account rows do not identify an integration in OpenCode 2.4.3.',
         message: 'OpenCode credentials differ from the original. The affected accounts or provider connections may require a new login outside this task.' });
       assert.ok(!/fictional|fixture-id|upper-.*-forbidden/.test(JSON.stringify(check)), 'credential check emits only original public metadata and counts');
-      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, second.dataArgs, true), { status: 'unchanged' });
+      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, second.comparisonArgs, true), { status: 'unchanged' });
       second.sqlOrFS(`
         import {DatabaseSync} from 'node:sqlite';
         const data = new DatabaseSync(${JSON.stringify(OPEN_CODE_DATABASE)});
@@ -218,7 +218,7 @@ test('OpenCode 2.4.3 on real Bubblewrap: native auth, session, edit decisions an
           .run('upper-new-id', 'anthropic', 'upper-forbidden-label', '{"type":"key","key":"fictional-new-only"}');
         data.close();
       `);
-      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, second.dataArgs, true), {
+      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, second.comparisonArgs, true), {
         status: 'changed', accounts: 0, controlAccounts: 0, providerCredentials: 1, affectedAccounts: [], unidentified: 1,
         message: 'OpenCode credentials differ from the original. The affected accounts or provider connections may require a new login outside this task.',
         identificationNotice: 'Some changes could not be matched to a safe original account label.',
@@ -229,21 +229,25 @@ test('OpenCode 2.4.3 on real Bubblewrap: native auth, session, edit decisions an
         data.exec('ALTER TABLE credential RENAME TO unsupported_fixture_schema');
         data.close();
       `);
-      const failed = await compareOpenCodeWriteCredentials(bwrap, second.dataArgs, true);
+      const failed = await compareOpenCodeWriteCredentials(bwrap, second.comparisonArgs, true);
       assert.deepEqual(failed, { status: 'unavailable',
         message: 'OpenCode credential comparison could not be verified; a change requiring a new login may have gone undetected.' });
 
-      // Fresh mount, same retained upper, no second profile or login.
+      // Fresh mount, same retained private data, no second profile or login.
       const resumed = layer('first');
       assert.equal(resumed.fresh, false);
       assert.ok(JSON.parse(resumed.cliCall('session', 'list', '--standalone', '--format', 'json')).some(
         (entry: { id: string }) => entry.id === session.id));
-      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, resumed.dataArgs, true), check);
+      assert.deepEqual(await compareOpenCodeWriteCredentials(bwrap, resumed.comparisonArgs, true), check);
       assert.deepEqual(nativeSnapshot(originalDB), before);
       for (const key of ['first', 'second']) {
         const runtime = path.join(state, 'opencode-data', key);
-        assert.equal(lstatSync(path.join(runtime, 'upper')).mode & 0o777, 0o700);
-        assert.equal(lstatSync(path.join(runtime, 'work')).mode & 0o777, 0o700);
+        const data = lstatSync(path.join(runtime, 'data', 'opencode'));
+        assert.ok(data.isDirectory());
+        assert.equal(data.mode & 0o777, 0o700);
+        const marker = lstatSync(path.join(runtime, 'minimal-v1'));
+        assert.ok(marker.isFile());
+        assert.equal(marker.mode & 0o777, 0o600);
         removeOpenCodeWriteOverlay(state, key);
         assert.equal(existsSync(runtime), false);
       }

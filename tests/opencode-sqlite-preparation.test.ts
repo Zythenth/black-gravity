@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, watch, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,19 +11,17 @@ import { detectBubblewrap } from '../src/linux-executor.js';
 import { OpenCodeExecutionAdapter } from '../src/opencode-execution-adapter.js';
 import { compareOpenCodeWriteCredentials, prepareOpenCodeWriteData } from '../src/opencode-write-credentials.js';
 import { OPEN_CODE_DATABASE, OPEN_CODE_ORIGINAL_DATA, OPEN_CODE_RUNTIME, openCodeSandboxBase, openCodeWriteSandbox } from '../src/opencode-write-sandbox.js';
-import { discardFixtureOverlays, fixtureWriteRuntime, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
+import { discardFixtureOverlays, fixtureWriteRuntime, requireOpenCodeBwrap, requireOpenCodeOverlay } from './opencode-bwrap-fixture.js';
 
 const detection = detectBubblewrap();
 const options = { skip: process.platform !== 'linux', timeout: 20_000 };
 const node = realpathSync(process.execPath);
 const changing = /original OpenCode SQLite database is changing or has a rollback journal/;
 const unverified = /private OpenCode SQLite copy could not be created or verified/;
-const badMount = /Bubblewrap could not mount the private overlay or read-only source for OpenCode SQLite/;
+const badMount = /Bubblewrap could not mount the private data directory or read-only source for OpenCode SQLite/;
 const fixtureSecret = 'fictional-value-not-for-diagnostics';
 
-// The preload observes the real helper inside the real namespace. It pauses
-// after a private file write or an incremental backup step, until a separate
-// host process acknowledges COMMIT. Neither SQLite nor the FS is substituted.
+// Pause the helper at file creation or after SQLite establishes its read transaction.
 const observeHelper = `
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -40,40 +38,23 @@ const exchange = phase => {
   event('confirmed:' + phase);
 };
 
-sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
-  constructor(filename, ...options) {
-    if (filename === source) {
-      assert.equal(options[0]?.readOnly, true);
-      event('source-open');
-    }
-    super(filename, ...options);
-  }
-};
-
-// Also let the writer commit during any read-write open of the runtime's
-// database by the preparation helper, which used to trigger overlay copy-up.
+const Database = sqlite.DatabaseSync;
 const open = fs.openSync;
 fs.openSync = function(file, flags, ...args) {
   const fd = open(file, flags, ...args);
-  if (mode === 'during-backup' && operation === 'prepare' && file === target && flags === 'r+') {
-    event('read-write-open');
-    exchange('backup');
-  }
-  return fd;
-};
-
-const write = fs.writeSync;
-let observedCopy = false;
-fs.writeSync = function(fd, ...args) {
-  const bytes = write(fd, ...args);
-  if (operation === 'prepare' && !observedCopy && fs.readlinkSync('/proc/self/fd/' + fd) === target) {
-    observedCopy = true;
-    event('copy');
-    if (mode.startsWith('during-copy')) exchange('copy');
+  if (operation === 'prepare' && file === target && flags === 'wx') {
+    event('private-create');
+    if (mode === 'during-copy') exchange('copy');
     if (mode === 'corrupt-copy' || mode === 'unsafe-cleanup') {
-      const output = fs.openSync(target, 'r+');
-      try { write(output, Buffer.from('invalid-header'), 0, 14, 0); }
-      finally { fs.closeSync(output); }
+      fs.writeSync(fd, Buffer.from('invalid-header'), 0, 14, 0);
+    }
+    if (mode === 'corrupt-backup') {
+      const db = new Database(target);
+      db.exec('CREATE TABLE damaged (value); INSERT INTO damaged VALUES (1)');
+      const { rootpage } = db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'damaged'").get();
+      const { page_size } = db.prepare('PRAGMA page_size').get();
+      db.close();
+      fs.writeSync(fd, Buffer.from([0]), 0, 1, (rootpage - 1) * page_size);
     }
     if (mode === 'unsafe-cleanup') fs.symlinkSync(source, target + '-shm');
     if (mode === 'timeout') {
@@ -81,47 +62,34 @@ fs.writeSync = function(fd, ...args) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     }
   }
-  return bytes;
+  return fd;
 };
 
-const backup = sqlite.backup;
-sqlite.backup = async function(database, destination, options) {
-  event('backup');
-  let observedBackup = false;
-  const copied = await backup(database, destination, {
-    ...options,
-    progress(progress) {
-      options?.progress?.(progress);
-      if (observedBackup || progress.remainingPages === 0 || mode !== 'during-backup') return;
-      observedBackup = true;
-      for (const suffix of ['', '-wal', '-shm']) {
-        const fds = fs.readdirSync('/proc/self/fd').filter(fd => {
-          try { return fs.readlinkSync('/proc/self/fd/' + fd) === source + suffix; }
-          catch { return false; }
-        });
-        assert.ok(fds.length > 0);
-        for (const fd of fds) {
-          const flags = fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8').match(/^flags:\\s+(\\d+)/m)[1];
-          assert.equal(parseInt(flags, 8) & 3, 0);
-        }
+const prepare = Database.prototype.prepare;
+Database.prototype.prepare = function(sql, ...args) {
+  const statement = prepare.call(this, sql, ...args);
+  if (operation !== 'prepare' || mode !== 'during-backup' || !sql.includes('FROM original.sqlite_schema')) return statement;
+  const all = statement.all.bind(statement);
+  statement.all = (...args) => {
+    const rows = all(...args);
+    for (const suffix of ['', '-wal', '-shm']) {
+      const fds = fs.readdirSync('/proc/self/fd').filter(fd => {
+        try { return fs.readlinkSync('/proc/self/fd/' + fd) === source + suffix; }
+        catch { return false; }
+      });
+      assert.ok(fds.length > 0);
+      for (const fd of fds) {
+        const flags = fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8').match(/^flags:\\s+(\\d+)/m)[1];
+        assert.equal(parseInt(flags, 8) & 3, 0);
       }
-      const mappings = fs.readFileSync('/proc/self/maps', 'utf8').split('\\n').filter(line => line.endsWith(source + '-shm'));
-      assert.ok(mappings.length && mappings.every(line => / r--s /.test(line)));
-      event('source-read-only');
-      exchange('backup');
-    },
-  });
-  if (mode === 'corrupt-backup') {
-    const copiedDB = new sqlite.DatabaseSync(destination, { readOnly: true });
-    const { rootpage } = copiedDB.prepare("SELECT rootpage FROM sqlite_schema WHERE name='payload'").get();
-    const { page_size } = copiedDB.prepare('PRAGMA page_size').get();
-    copiedDB.close();
-    // Keep the header and schema readable but break a table's b-tree page.
-    const fd = fs.openSync(destination, 'r+');
-    try { write(fd, Buffer.from([0]), 0, 1, (rootpage - 1) * page_size); }
-    finally { fs.closeSync(fd); }
-  }
-  return copied;
+    }
+    const mappings = fs.readFileSync('/proc/self/maps', 'utf8').split('\\n').filter(line => line.endsWith(source + '-shm'));
+    assert.ok(mappings.length && mappings.every(line => / r--s /.test(line)));
+    event('source-read-only');
+    exchange('backup');
+    return rows;
+  };
+  return statement;
 };
 if (mode === 'unexpected-output') process.stderr.write('fictional-value-not-for-diagnostics\\n');
 syncBuiltinESMExports();
@@ -135,6 +103,7 @@ const [database, control, phase, action, secret] = process.argv.slice(1);
 assert.equal(readFileSync(control + '/command', 'utf8'), phase);
 const db = new DatabaseSync(database);
 db.exec('PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; UPDATE state SET value = value + 1;');
+if (action !== 'credential') db.exec('UPDATE account SET token_expiry = token_expiry + 1');
 if (action === 'credential') {
   db.prepare('INSERT INTO credential VALUES (?,?,?,?)')
     .run('fixture', 'openai', 'Fixture connection', JSON.stringify({ key: secret }));
@@ -149,7 +118,9 @@ process.stdin.on('end', () => { if (db.isOpen) db.close(); });
 const cliFixture = `
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-const [command] = process.argv.slice(1);
+import { existsSync } from 'node:fs';
+const [original, command] = process.argv.slice(1);
+if (existsSync(original) || existsSync(${JSON.stringify(OPEN_CODE_ORIGINAL_DATA)})) process.exit(1);
 if (command === '--version') {
   console.log('opencode v2.4.3');
 } else if (command === 'debug') {
@@ -168,6 +139,10 @@ if (command === '--version') {
   console.log(JSON.stringify(sessions));
 } else if (command === 'run') {
   for await (const _ of process.stdin) { /* consume fixture prompt */ }
+  const db = new DatabaseSync(${JSON.stringify(OPEN_CODE_DATABASE)});
+  if (db.prepare("SELECT name FROM sqlite_schema WHERE name = 'session_v2'").get() &&
+      db.prepare('SELECT count(*) AS total FROM session_v2').get().total !== 0) process.exit(1);
+  db.close();
   console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_fixture', part: { type: 'step-finish' } }));
 } else {
   process.exitCode = 1;
@@ -175,7 +150,7 @@ if (command === '--version') {
 `;
 
 function fixture(t: TestContext, mode: string) {
-  if (!requireOpenCodeOverlay(t, detection)) return;
+  if (!requireOpenCodeBwrap(t, detection)) return;
   const bwrap = detection.path!;
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'bg-sqlite-preparation-')));
   const data = path.join(root, 'private-native-path');
@@ -189,8 +164,8 @@ function fixture(t: TestContext, mode: string) {
   mkdirSync(state, { mode: 0o700 });
   const runtime = fixtureWriteRuntime(state);
   const layer = path.join(state, 'opencode-data', runtime.key);
-  const privateDB = path.join(layer, 'upper', 'opencode.db');
-  const marker = path.join(layer, 'lower-identity');
+  const privateDB = path.join(layer, 'data', 'opencode', 'opencode.db');
+  const marker = path.join(layer, 'minimal-v1');
   const writers: ChildProcess[] = [];
   const releases = new Set<() => void>();
   t.after(async () => {
@@ -217,7 +192,7 @@ exec ${quote(node)} ${quote(wrapScript)} "$@"
 `, { mode: 0o700 });
   writeFileSync(wrapScript, `
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const script = args.indexOf('--input-type=module');
 const operation = args[script + 3];
@@ -227,17 +202,18 @@ const mount = ${JSON.stringify(OPEN_CODE_RUNTIME + '/instrument')};
 if (script !== -1 && ['prepare', 'check', 'compare'].includes(operation)) {
   args.splice(script, 0, '--import', mount + '/preload.mjs');
   args.splice(args.indexOf('--remount-ro'), 0, '--bind', control, mount);
-  const checkingMerged = operation === 'check' && args.includes(${JSON.stringify(OPEN_CODE_RUNTIME + '/data/opencode')}) && args.includes('--overlay');
-  if (mode === 'mount-failure' || (mode === 'resume-probe-failure' && checkingMerged)) {
+  if (mode === 'mount-failure') {
     args.splice(args.indexOf('--remount-ro'), 0, '--ro-bind', control + '/missing', mount + '/missing');
   }
 }
-if (args.at(-1) === '/bin/true' && args.includes('--overlay')) {
+if (args.at(-1) === '/bin/true' && args.includes(${JSON.stringify(OPEN_CODE_RUNTIME)})) {
   if (mode === 'probe-failure') {
     args.splice(args.indexOf('--remount-ro'), 0, '--ro-bind', control + '/missing', mount + '/missing');
   } else if (mode === 'cancel-at-probe') {
     writeFileSync(control + '/probe-entered', '');
-    readFileSync(control + '/resume-probe', 'utf8');
+    const until = Date.now() + 4000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!existsSync(control + '/resume-probe') && Date.now() < until) Atomics.wait(wait, 0, 0, 25);
   }
 }
 const result = spawnSync(${JSON.stringify(bwrap)}, args, { stdio: 'inherit', timeout: 10_000 });
@@ -273,7 +249,7 @@ process.exitCode = result.status ?? 1;
     execute(signal?: AbortSignal, resume = false) {
       return new OpenCodeExecutionAdapter({
         executable: node, env, bwrapPath: wrapped,
-        prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', cliFixture, '--'],
+        prefixArgs: ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', cliFixture, '--', original],
       }).execute({
         taskId: 'sqlite-fixture', mode: 'write', role: 'implementer', workingDirectory: copy, prompt: 'fixture',
         ...(resume ? { session: { id: 'ses_fixture' } } : {}),
@@ -292,18 +268,24 @@ function seed(filename: string, wal = true) {
     CREATE TABLE payload (bytes BLOB);
     INSERT INTO payload VALUES (zeroblob(1048576));
     CREATE TABLE account (id, email, access_token, refresh_token, token_expiry);
+    INSERT INTO account VALUES ('fixture', 'fixture@example.test', 'synthetic-access', 'synthetic-refresh', 1);
     CREATE TABLE control_account (email, url, access_token, refresh_token, token_expiry);
     CREATE TABLE credential (id, integration_id, label, value);
+    CREATE TABLE session_v2 (id TEXT);
+    INSERT INTO session_v2 VALUES ('foreign-fixture-session');
   `);
   if (wal) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   return db;
 }
 
-function assertDatabase(filename: string, value: number, rows = 1) {
+function assertDatabase(filename: string, expiry: number) {
   const db = new DatabaseSync(filename, { readOnly: true });
   try {
     assert.deepEqual(db.prepare('PRAGMA integrity_check').all().map(row => row.integrity_check), ['ok']);
-    assert.deepEqual(db.prepare('SELECT value FROM state ORDER BY value').all().map(row => row.value), rows === 1 ? [value] : [value, 50]);
+    assert.equal(db.prepare('SELECT token_expiry FROM account').get()?.token_expiry, expiry);
+    for (const table of ['state', 'payload', 'session_v2']) {
+      assert.equal(db.prepare(`SELECT count(*) AS total FROM ${table}`).get()?.total, 0, table);
+    }
   } finally {
     db.close();
   }
@@ -334,7 +316,7 @@ function assertSourceUnchanged(database: string, before: ReturnType<typeof sqlit
     'the original database and sidecars must remain byte-for-byte unchanged');
 }
 
-test('SQLite preparation pins committed WAL data while a different process commits during backup', options, async t => {
+test('SQLite preparation pins committed WAL credentials while a different process commits', options, async t => {
   const env = fixture(t, 'during-backup');
   if (!env) return;
   const release = env.acquire();
@@ -342,22 +324,23 @@ test('SQLite preparation pins committed WAL data while a different process commi
     const original = seed(env.original);
     try {
       const checkpoint = readFileSync(env.original);
-      original.exec('INSERT INTO state VALUES (50)');
+      original.exec('UPDATE account SET token_expiry = 50');
       assert.deepEqual(readFileSync(env.original), checkpoint, 'the new row exists only in the WAL');
       assert.ok(existsSync(env.original + '-shm'));
       const done = env.writer('backup', 'hold');
       try { await env.prepare(); }
       catch { assert.fail(`WAL preparation was refused; helper events: ${env.events().join(', ')}`); }
-      assert.deepEqual(env.events(), ['source-open', 'backup', 'source-read-only', 'confirmed:backup']);
+      assert.deepEqual(env.events(), ['private-create', 'source-read-only', 'confirmed:backup']);
       await done();
       assert.equal(original.prepare('SELECT min(value) AS value FROM state').get()?.value, 2);
-      assertDatabase(env.privateDB, 1, 2);
+      assert.equal(original.prepare('SELECT token_expiry FROM account').get()?.token_expiry, 51);
+      assertDatabase(env.privateDB, 50);
       assert.ok(existsSync(env.marker));
     } finally { original.close(); }
   } finally { release(); }
 });
 
-test('SQLite preparation verifies the exact bytes of a closed checkpointed WAL database', options, async t => {
+test('SQLite preparation seeds only credentials from a closed checkpointed WAL database', options, async t => {
   const env = fixture(t, 'observe');
   if (!env) return;
   seed(env.original).close();
@@ -368,10 +351,12 @@ test('SQLite preparation verifies the exact bytes of a closed checkpointed WAL d
   const release = env.acquire();
   try {
     const layer = await env.prepare();
-    assert.deepEqual(readFileSync(env.privateDB), originalBytes);
+    assert.ok(readFileSync(env.privateDB).length < originalBytes.length / 4);
+    assert.ok(!readFileSync(env.privateDB).includes('foreign-fixture-session'));
+    assert.deepEqual(readFileSync(env.original), originalBytes);
     assert.deepEqual(readdirSync(path.dirname(env.privateDB)), ['opencode.db']);
-    assert.deepEqual(env.events(), ['copy']);
-    assert.deepEqual(await compareOpenCodeWriteCredentials(env.bwrap, layer.dataArgs, true), { status: 'unchanged' });
+    assert.deepEqual(env.events(), ['private-create']);
+    assert.deepEqual(await compareOpenCodeWriteCredentials(env.bwrap, layer.comparisonArgs, true), { status: 'unchanged' });
     assertDatabase(env.privateDB, 1);
     for (const suffix of ['-wal', '-shm', '-journal']) assert.ok(!existsSync(env.original + suffix));
     assert.ok(existsSync(env.marker));
@@ -384,7 +369,7 @@ test('SQLite preparation initializes a private first-use store only if all origi
   const release = env.acquire();
   try {
     await env.prepare();
-    assert.deepEqual(env.events(), []);
+    assert.deepEqual(env.events(), ['private-create']);
     assert.deepEqual(readdirSync(path.dirname(env.privateDB)), ['opencode.db']);
     assert.deepEqual(readdirSync(path.dirname(env.original)), []);
     const db = new DatabaseSync(env.privateDB, { readOnly: true });
@@ -409,35 +394,31 @@ test('SQLite preparation refuses an isolated sidecar without falling back to a r
   } finally { release(); }
 });
 
-test('SQLite preparation discards a raw copy and takes one backup when WAL sidecars appear', options, async t => {
+test('SQLite preparation takes a WAL snapshot when sidecars appear before attachment', options, async t => {
   const env = fixture(t, 'during-copy');
   if (!env) return;
   seed(env.original).close();
-  const release = env.acquire();
-  try {
-    const done = env.writer('copy', 'hold');
-    await env.prepare();
-    assert.deepEqual(env.events(), ['copy', 'confirmed:copy', 'source-open', 'backup']);
-    await done();
-    assertDatabase(env.privateDB, 2);
-    assert.ok(existsSync(env.marker));
-  } finally { release(); }
+  const done = env.writer('copy', 'hold');
+  assert.equal((await env.execute()).status, 'completed');
+  assert.deepEqual(env.events(), ['private-create', 'confirmed:copy']);
+  assertDatabase(env.privateDB, 2);
+  assert.ok(existsSync(env.marker));
+  await done();
 });
 
-test('SQLite preparation refuses a changed WAL database if the backup cannot open it', options, async t => {
+test('SQLite preparation refuses a checkpoint changed during an immutable read', options, async t => {
   const env = fixture(t, 'during-copy');
   if (!env) return;
   seed(env.original).close();
-  const release = env.acquire();
-  try {
-    const done = env.writer('copy', 'close');
-    await assert.rejects(env.prepare(), refusal(changing, env.original, env.privateDB));
-    assert.deepEqual(env.events(), ['copy', 'confirmed:copy', 'source-open']);
-    await done();
-    assertDatabase(env.original, 2);
-    assert.ok(!existsSync(env.privateDB));
-    assert.ok(!existsSync(env.marker));
-  } finally { release(); }
+  const done = env.writer('copy', 'close');
+  await assert.rejects(env.execute(), refusal(changing, env.original, env.privateDB));
+  assert.deepEqual(env.events(), ['private-create', 'confirmed:copy']);
+  await done();
+  const original = new DatabaseSync(env.original, { readOnly: true });
+  try { assert.equal(original.prepare('SELECT token_expiry FROM account').get()?.token_expiry, 2); }
+  finally { original.close(); }
+  assert.ok(!existsSync(env.privateDB));
+  assert.ok(!existsSync(env.marker));
 });
 
 test('SQLite preparation refuses a rollback journal before copying or attempting recovery', options, async t => {
@@ -456,19 +437,16 @@ test('SQLite preparation refuses a rollback journal before copying or attempting
   } finally { original.close(); }
 });
 
-test('SQLite preparation does not retry when a rollback journal appears mid-copy', options, async t => {
+test('SQLite preparation does not retry when a rollback journal appears during seeding', options, async t => {
   const env = fixture(t, 'during-copy');
   if (!env) return;
   seed(env.original, false).close();
-  const release = env.acquire();
-  try {
-    const done = env.writer('copy', 'journal');
-    await assert.rejects(env.prepare(), refusal(changing, env.original, env.privateDB));
-    assert.deepEqual(env.events(), ['copy', 'confirmed:copy']);
-    assert.ok(!existsSync(env.privateDB));
-    assert.ok(!existsSync(env.marker));
-    await done();
-  } finally { release(); }
+  const done = env.writer('copy', 'journal');
+  await assert.rejects(env.execute(), refusal(changing, env.original, env.privateDB));
+  assert.deepEqual(env.events(), ['private-create', 'confirmed:copy']);
+  assert.ok(!existsSync(env.privateDB));
+  assert.ok(!existsSync(env.marker));
+  await done();
 });
 
 for (const mode of ['mount-failure', 'corrupt-original', 'corrupt-copy', 'corrupt-backup', 'unexpected-output'] as const) {
@@ -482,13 +460,12 @@ for (const mode of ['mount-failure', 'corrupt-original', 'corrupt-copy', 'corrup
       if (mode === 'corrupt-original') writeFileSync(env.original, fixtureSecret);
       await assert.rejects(env.execute(), refusal(mode === 'mount-failure' ? badMount : unverified, env.original, env.privateDB));
       assert.ok(!existsSync(env.marker));
-      if (mode === 'corrupt-copy') assert.deepEqual(env.events(), ['copy']);
-      if (mode === 'corrupt-backup') assert.deepEqual(env.events(), ['source-open', 'backup']);
+      if (mode === 'corrupt-copy' || mode === 'corrupt-backup') assert.deepEqual(env.events(), ['private-create']);
     } finally { if (original.isOpen) original.close(); }
   });
 }
 
-test('Runtime keeps newly appearing original sidecars masked and comparison reads current original credentials', options, async t => {
+test('Runtime cannot read newly appearing original sidecars and comparison reads current original credentials', options, async t => {
   const env = fixture(t, 'observe');
   if (!env) return;
   seed(env.original).close();
@@ -516,6 +493,7 @@ test('Runtime keeps newly appearing original sidecars masked and comparison read
         writeFileSync(control + '/command', 'runtime');
         assert.equal(readFileSync(control + '/ack', 'utf8'), 'done');
         assert.equal(db.prepare('SELECT count(*) AS total FROM credential').get().total, 0);
+        assert.equal(db.prepare('SELECT count(*) AS total FROM session_v2').get().total, 0);
         db.close();
         noSidecars();
       `, OPEN_CODE_DATABASE, OPEN_CODE_ORIGINAL_DATA, control,
@@ -524,7 +502,7 @@ test('Runtime keeps newly appearing original sidecars masked and comparison read
     assert.ok(existsSync(env.original + '-wal'));
     const resumed = await env.prepare(env.sandbox());
     assert.equal(resumed.fresh, false);
-    const check = await compareOpenCodeWriteCredentials(env.bwrap, resumed.dataArgs, true);
+    const check = await compareOpenCodeWriteCredentials(env.bwrap, resumed.comparisonArgs, true);
     assert.equal(check.status, 'changed');
     assert.deepEqual(check.affectedAccounts, [{ kind: 'credential', provider: 'openai', label: 'Fixture connection' }]);
     assert.equal(check.providerCredentials, 1);
@@ -566,12 +544,12 @@ for (const [mode, reason] of [['corrupt-backup', unverified], ['timeout', unveri
     try {
       await assert.rejects(env.execute(), refusal(reason, env.original, env.privateDB));
       assertSourceUnchanged(env.original, before);
-      assert.deepEqual(env.events(), mode === 'corrupt-backup' ? ['source-open', 'backup'] : ['copy']);
+      assert.deepEqual(env.events(), ['private-create']);
       assert.ok(!existsSync(env.privateDB), 'the failed preparation left a private SQLite file');
-      assert.ok(!existsSync(env.layer), 'the failed attempt left a mask, sidecar, or work directory');
+      assert.ok(!existsSync(env.layer), 'the failed attempt left a private directory');
       env.setMode('observe');
       assert.equal((await env.execute()).status, 'completed');
-      assertDatabase(env.privateDB, 1, mode === 'corrupt-backup' ? 2 : 1);
+      assertDatabase(env.privateDB, 1);
       assertSourceUnchanged(env.original, before);
     } finally { if (original.isOpen) original.close(); }
   });
@@ -600,7 +578,6 @@ test('SQLite preparation rollback handles cancellation after the helper and befo
   const before = sqliteFiles(env.original);
   const controller = new AbortController();
   const resumeProbe = path.join(env.control, 'resume-probe');
-  assert.equal(spawnSync('/usr/bin/mkfifo', [resumeProbe], { timeout: 5000 }).status, 0);
   let reached = false;
   const watcher = watch(env.control, (_event, file) => {
     if (file !== 'probe-entered' || reached) return;
@@ -613,28 +590,31 @@ test('SQLite preparation rollback handles cancellation after the helper and befo
     assert.ok(reached, 'the mount probe was reached after the helper');
     assert.equal(stopped.status, 'cancelled');
     assert.deepEqual(stopped.error, { code: 'TASK_CANCELLED', message: 'Task cancelled' });
-    assert.ok(!existsSync(env.layer), 'cancellation left a database or mask');
+    assert.ok(!existsSync(env.layer), 'cancellation left private data');
   } finally { watcher.close(); }
   env.setMode('observe');
   assert.equal((await env.execute()).status, 'completed');
   assertSourceUnchanged(env.original, before);
 });
 
-test('SQLite preparation rollback preserves a ready legacy database and whiteout through failed setup and resume', options, async t => {
-  const env = fixture(t, 'resume-probe-failure');
+test('SQLite preparation refuses legacy resume without modifying the database or whiteout', options, async t => {
+  if (!requireOpenCodeOverlay(t, detection)) return;
+  const env = fixture(t, 'observe');
   if (!env) return;
   seed(env.original).close();
   const before = sqliteFiles(env.original);
-  const upper = path.dirname(env.privateDB);
+  const upper = path.join(env.layer, 'upper');
+  const legacyDB = path.join(upper, 'opencode.db');
+  const legacyMarker = path.join(env.layer, 'lower-identity');
   const work = path.join(env.layer, 'work');
   const legacyLower = path.join(env.control, 'legacy-lower');
   for (const directory of [upper, work, legacyLower]) mkdirSync(directory, { mode: 0o700, recursive: true });
-  const legacy = seed(env.privateDB);
+  const legacy = seed(legacyDB);
   legacy.exec("UPDATE state SET value=77; CREATE TABLE fixture_session (id); INSERT INTO fixture_session VALUES ('ses_fixture')");
   legacy.close();
   const origin = lstatSync(path.dirname(env.original), { bigint: true });
-  writeFileSync(env.marker, JSON.stringify([path.dirname(env.original), String(origin.dev), String(origin.ino)]), { mode: 0o600 });
-  const oldMarker = readFileSync(env.marker);
+  writeFileSync(legacyMarker, JSON.stringify([path.dirname(env.original), String(origin.dev), String(origin.ino)]), { mode: 0o600 });
+  const oldMarker = readFileSync(legacyMarker);
   writeFileSync(path.join(legacyLower, 'opencode.db-wal'), '', { mode: 0o600 });
   const whiteoutMount = `${OPEN_CODE_RUNTIME}/legacy`;
   const mount = spawnSync(env.bwrap, [
@@ -642,33 +622,16 @@ test('SQLite preparation rollback preserves a ready legacy database and whiteout
     '--remount-ro', '/', '--', '/bin/rm', `${whiteoutMount}/opencode.db-wal`,
   ], { timeout: 5000, stdio: 'ignore' });
   assert.equal(mount.status, 0);
-  const whiteout = env.privateDB + '-wal';
+  const whiteout = legacyDB + '-wal';
   const originalWhiteout = lstatSync(whiteout);
   assert.ok(originalWhiteout.isCharacterDevice() && originalWhiteout.rdev === 0);
-  const checkpoint = createHash('sha256').update(readFileSync(env.privateDB)).digest('hex');
-  const maskWork = path.join(env.layer, 'sqlite-mask-work');
-  mkdirSync(maskWork, { mode: 0o700 });
-  await assert.rejects(env.execute(undefined, true), { code: 'OPENCODE_WRITE_RUNTIME_UNAVAILABLE' });
-  assert.ok(!existsSync(path.join(env.layer, 'sqlite-mask-seed')), 'setup left the seed it created before finding the blocker');
-  rmdirSync(maskWork);
-
-  await assert.rejects(env.execute(undefined, true), refusal(badMount, env.original, env.privateDB));
+  const checkpoint = createHash('sha256').update(readFileSync(legacyDB)).digest('hex');
+  await assert.rejects(env.execute(undefined, true), refusal(/predates the isolated lineage database format/, env.original, legacyDB, 'OPENCODE_LEGACY_DATA'));
+  await assert.rejects(env.execute(), { code: 'OPENCODE_LEGACY_DATA' });
   assert.deepEqual(readdirSync(env.layer).sort(), ['lower-identity', 'upper', 'work']);
-  assert.ok(readFileSync(env.marker).equals(oldMarker));
-  assert.ok(createHash('sha256').update(readFileSync(env.privateDB)).digest('hex') === checkpoint);
+  assert.deepEqual(readFileSync(legacyMarker), oldMarker);
+  assert.equal(createHash('sha256').update(readFileSync(legacyDB)).digest('hex'), checkpoint);
   assert.equal(lstatSync(whiteout).ino, originalWhiteout.ino);
-  env.setMode('observe');
-  assert.equal((await env.execute(undefined, true)).status, 'completed');
-  assert.ok(readFileSync(env.marker).equals(oldMarker));
-  assert.ok(createHash('sha256').update(readFileSync(env.privateDB)).digest('hex') === checkpoint);
-  const mask = path.join(env.layer, 'sqlite-mask');
-  const maskInode = lstatSync(mask).ino;
-  const retainedWalInode = lstatSync(whiteout, { throwIfNoEntry: false })?.ino;
-  env.setMode('mount-failure');
-  await assert.rejects(env.execute(undefined, true), refusal(badMount, env.original, env.privateDB));
-  assert.equal(lstatSync(mask).ino, maskInode, 'an already validated mask must survive a later refusal');
-  assert.equal(lstatSync(whiteout, { throwIfNoEntry: false })?.ino, retainedWalInode);
-  assert.ok(readFileSync(env.marker).equals(oldMarker));
-  assert.ok(createHash('sha256').update(readFileSync(env.privateDB)).digest('hex') === checkpoint);
+  assert.ok(!existsSync(env.privateDB));
   assertSourceUnchanged(env.original, before);
 });

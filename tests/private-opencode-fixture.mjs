@@ -25,7 +25,7 @@ if (command === '--version') {
   const nativeData = path.join(process.env.XDG_DATA_HOME, 'opencode');
   const write = args.includes('black-gravity-write');
   let authenticated;
-  if (write) {
+  if (write || originalDatabase) {
     const database = path.join(nativeData, 'opencode.db');
     assert.ok(originalDatabase && !existsSync(originalDatabase), 'the original fixture database must not be exposed');
     assert.ok(existsSync(database), 'the effective data directory must contain the prepared database');
@@ -34,7 +34,8 @@ if (command === '--version') {
     try {
       authenticated = db.prepare("SELECT json_extract(value, '$.key') AS key FROM credential WHERE id = ?")
         .get('fixture')?.key === 'synthetic-key';
-      db.prepare('UPDATE credential SET value = ? WHERE id = ?').run('{"key":"synthetic-task-key"}', 'fixture');
+      if (write) db.prepare('UPDATE credential SET value = ? WHERE id = ?').run('{"key":"synthetic-task-key"}', 'fixture');
+      else assert.equal(db.prepare('SELECT count(*) AS count FROM session_v2').get().count, 0);
     } finally {
       db.close();
     }

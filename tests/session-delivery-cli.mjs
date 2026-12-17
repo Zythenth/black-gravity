@@ -96,7 +96,9 @@ if (args.includes('--version')) {
       if (prompt.startsWith('EDIT_ATTEMPT')) {
         emit('tool_use', { tool: 'edit', id: 'edit-denied', state: { status: 'error', error: 'edit denied' } });
       }
-      if (prompt.startsWith('COPY_CHANGED')) writeFileSync('source.txt', 'unexpected edit\n');
+      if (prompt.startsWith('COPY_CHANGED') && readFileSync('source.txt', 'utf8') !== 'unexpected edit\n') {
+        writeFileSync('source.txt', 'unexpected edit\n');
+      }
       const text = review ? JSON.stringify(report) : 'I loaded the complete definitions.';
       emit('text', { id: 'text', text: prompt.startsWith('FENCED') ? '```json\n' + text + '\n```' : text });
       emit('step_finish', { type: 'step-finish' }, prompt.startsWith('OTHER_SESSION') ? { sessionID: 'ses_foreign' } : ids);

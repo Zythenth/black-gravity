@@ -330,7 +330,16 @@ export const successOutputSchemas = {
   black_gravity_record_test: testEvidenceSchema,
   black_gravity_integrate: z.object({ ...previewShape, restoredByteOrderMarks: z.array(z.string()).optional(), leftoverFiles: z.array(z.string()).optional() }).strict(),
   black_gravity_discard: task,
-  black_gravity_cleanup: z.object({ discardedTaskIds: z.array(id) }).strict(),
+  black_gravity_cleanup: z.object({
+    discardedTaskIds: z.array(id),
+    sizeRetention: z.object({ limitBytes: z.number().int(), retainedBytes: z.number().int(), discardedTaskIds: z.array(id) }).strict().optional(),
+    removedOrphans: z.object({
+      archives: z.array(id), receipts: z.array(z.string()), openCodeData: z.array(z.string()),
+      count: z.number().int(), bytes: z.number().int(),
+    }).strict().optional(),
+    legacyOpenCodeTaskIds: z.array(id).optional(),
+    removedTemporaryDirectories: z.array(z.string()).optional(),
+  }).strict(),
   black_gravity_status: task,
   black_gravity_tasks: z.object({
     tasks: z.array(z.union([listedTaskSchema, compactListedTaskSchema, taskListingStubSchema])).max(50),
