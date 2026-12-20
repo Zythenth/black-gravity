@@ -41,7 +41,7 @@ function findOpenCodeInPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): 
 }
 
 export function resolveOpenCodeRegistration(
-  config: Pick<Config, 'openCodePath' | 'openCodePathInvalid' | 'allowedEnvVars'>,
+  config: Pick<Config, 'openCodePath' | 'openCodePathInvalid' | 'allowedEnvVars' | 'minimumFreeBytes'>,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): OpenCodeRegistration {
@@ -62,6 +62,7 @@ export function resolveOpenCodeRegistration(
     provider: 'opencode',
     adapter: new OpenCodeExecutionAdapter({
       executable,
+      minimumFreeBytes: config.minimumFreeBytes,
       allowedEnvVars: config.allowedEnvVars,
     }),
   };

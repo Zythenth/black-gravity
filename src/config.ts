@@ -1,3 +1,4 @@
+import { defaultMinimumFreeBytes } from './disk-space.js';
 import path from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
 import { selectableAgyProjectName } from './agy-projects.js';
@@ -66,6 +67,7 @@ function positiveInteger(value: string | undefined, fallback: number, max: numbe
 }
 
 export interface ProjectLimits {
+  minimumFreeBytes?: number;
   maxCopyFiles: number;
   maxCopyBytes: number;
   maxChangedFiles: number;
@@ -769,6 +771,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     memoryMaxEntries,
     memoryMaxBytes,
     memoryMaxEntryBytes,
+    minimumFreeBytes: positiveInteger(env.BRIDGE_MIN_FREE_BYTES, defaultMinimumFreeBytes, Number.MAX_SAFE_INTEGER),
     maxCopyFiles: positiveInteger(env.MAX_COPY_FILES, DEFAULT_PROJECT_LIMITS.maxCopyFiles, 1000000),
     maxCopyBytes: positiveInteger(env.MAX_COPY_BYTES, DEFAULT_PROJECT_LIMITS.maxCopyBytes, 1024 ** 4),
     maxChangedFiles: positiveInteger(env.MAX_CHANGED_FILES, DEFAULT_PROJECT_LIMITS.maxChangedFiles, 1000000),

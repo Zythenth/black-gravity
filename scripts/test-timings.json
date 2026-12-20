@@ -96,6 +96,7 @@
   ["skills-api", 11223, 45610],
   ["specialist-profiles", 216, 276],
   ["specialist-runtime", 6220, 25161],
+  ["state-capacity", 1665, 9129],
   ["state-directory-degraded", 2042, 7935],
   ["state-lock", 574, 901],
   ["state-migration", 3554, 7895],

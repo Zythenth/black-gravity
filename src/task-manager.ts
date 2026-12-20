@@ -1,3 +1,4 @@
+import { checkDiskSpace, openCodePreparationBytes } from './disk-space.js';
 import { type WorkflowHook, type WorkflowCheckpoint, type WorkflowInput } from './workflows.js';
 import { observeGroupBudget, requireGroupBudget } from './group-budget.js';
 import { extractPeerMessages, peerOriginSchema, peerContextSchema, isPeerRouteAllowed, type PeerOrigin } from './peer-messages.js';
@@ -23,19 +24,19 @@ import { appendMessage, deliveryModeSchema, extractAgentMessages, listedTask, re
 import { CliAdapter, handoffContext, taskPrompt, type Model } from './cli-adapter.js';
 import { AgyExecutionAdapter, MAX_DENIED_READS, type AgyExecutionHooks, type AgyExecutionResult } from './agy-execution-adapter.js';
 import { OpenCodeExecutionAdapter, type OpenCodeExecutionContext, type OpenCodeExecutionResult } from './opencode-execution-adapter.js';
-import { assertOpenCodeDataLayout, legacyOpenCodeDataDirectory, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { assertOpenCodeDataLayout, legacyOpenCodeDataDirectory, openCodeRuntimeDataPath, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { declaredProcessContainment, isCapabilitySupported, type ExecutionAdapter, type ExecutionAdapterIdentity, type ExecutionCapabilities, type ExecutionIdentity, type ExecutionRequest, type ExecutionResult, type ProcessContainment, type ProcessLaunch } from './execution-contract.js';
 import { terminateSubprocess, redactDiagnostic, redactionContextDigest, containsCredential } from './subprocess.js';
 import { currentTaskOwner, launchEndedByReboot, readBootId, reconcileLaunchIdentity, recordedProcessStart, sameTaskOwner, taskOwnerDiagnostic, taskOwnerExitProven, type ProcessCleanupReason, type TaskOwner } from './process-tree.js';
 import { sanitizePayload } from './payload-safety.js';
-import { providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
+import { providedSkillBytes, providedSkillsSchema, MAX_TOTAL_BUNDLES_BYTES, verifyProvidedSkills, type StagedSkill } from './skills.js';
 import { prepareCraft, mergePermanentSkills, verifyCraftSelection, craftStatus, CRAFT_REQUIRED_MESSAGE, PERMANENT_SKILLS, type CraftStatus } from './craft.js';
 import { convertCrlfToLf, listCopyFiles, normalizeEditedLineEndings, planLineEndings, restoreByteOrderMarks, restoreCrlfLineEndings, type LineEndingStyle } from './line-endings.js';
 import { assertForbiddenDirectoriesUsable, assertSecretExclusionsUsable, assertAgyPathUsable, assertWindowsNodeCacheDirectoryUsable, assertAntiAiCraftDirectoryUsable, type Config, type ApprovalMode, type ConfigurationIssue, type ConfigurationIssueReason, type TestExecutor } from './config.js';
 import { EventStore } from './event-store.js';
 import { ancestorDirectories, assertManagedCopyPresent, assertTextIsUtf8, checkFenceMarker, createProjectCopy, handoffProjectExecutionPolicyWithProvenMcpConfig, stageProjectExecutionPolicy, verifyManagedCopy, discardProjectCopy, fingerprintProjectCopy, snapshotCopyFiles, snapshotReadOnlyCopy, integrateProjectCopy, previewProjectCopy, readProjectPatch, verifyReadOnlyCopy, editableCopyFiles, validRelative, writeLineEndingConversions, readLineEndingConversions, readLineEndingConversionsMarker, clearLineEndingConversions, readProcessCleanupMarkerSync, upsertProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntrySync, removeProcessCleanupMarkerEntriesSync, inspectOpenCodeWriteIdentity, type ChangePreview, type ProcessCleanupMarker, type ProcessCleanupMarkerEntry, type ProjectCopy } from './isolation.js';
 import { assertNoLinkAncestrySync, canonicalWorkspacePaths, invalidateWorkspaceOccupant, isOwnedWorkspacePath, legacyWorkspaceCopyPath, readWorkspaceMetadata, verifyFixedWorkspaceLpacPermissions, workspaceCopyLockPath, workspaceDirectoryPresent, workspaceKey, writeWorkspaceMetadata, TASK_ARCHIVES_DIR_NAME, WORKSPACE_META_FILE_NAME, type WorkspaceMetadata } from './workspace-paths.js';
-import { archiveDirectoryFor, archiveTaskCheckpoint, hasTaskArchive, loadTaskArchiveManifest, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
+import { archiveDirectoryFor, archiveTaskCheckpoint, checkpointStoragePaths, hasTaskArchive, loadTaskArchiveManifest, loadVerifiedTaskArchive, previewFromArchive, readArtifactFromArchive, readPatchFromArchive, removeTaskArchive, restoreTaskCheckpointIntoWorkspace, verifyCriteriaFromArchive, type TaskArchiveManifest, type VerifiedTaskArchive } from './workspace-archive.js';
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
 import { BridgeError, OPENCODE_WRITE_DATA_DIRECTORY, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
 import { validatePrompt, validateRuntimeCacheSeparation, validateWorkingDirectory, validateStateSeparation } from './validation.js';
@@ -202,6 +203,11 @@ interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>
 }
 // Only an orderly shutdown in this process can attest to a closed manager without a process exit.
 const closedTaskOwners = new Set<string>();
+// An executor can report success before the bridge finishes its own verification.
+function hasCompletionEvidence(record: TaskRecord): boolean {
+  return record.result != null && record.exitCode === 0 && !record.error &&
+    record.processCleanup?.verified === true && record.processCleanup.remaining === 0;
+}
 const terminal = new Set(['completed', 'failed', 'cancelled', 'timeout']);
 const OPENCODE_COPY_DAMAGED = 'OPENCODE_COPY_DAMAGED';
 const TAMPER_ERROR_CODES = new Set([
@@ -743,7 +749,7 @@ export class TaskManager {
     } finally { release?.(); }
   }
 
-  private persist(taskId: string): void {
+  private persist(taskId: string, completionReady = false): void {
     if (this.degraded) return;
     const task = this.tasks.get(taskId);
     const pending = this.pendingSnapshots;
@@ -752,7 +758,7 @@ export class TaskManager {
       else if (this.lockedTaskSnapshots.has(taskId)) throw new BridgeError('STATE_BUSY', 'Task ownership changed; read the current task and retry');
       return;
     }
-    const snapshot = { record: task.record, options: task.options, project: task.project, ...this.taskOwner, ...this.events.snapshot(taskId) };
+    const snapshot = { ...(completionReady ? { completionReady: true as const } : {}), record: task.record, options: task.options, project: task.project, ...this.taskOwner, ...this.events.snapshot(taskId) };
     if (!pending) this.publishTaskSnapshot(task, () => {
       if (task.record.discardedAt || this.preservingTaskEvents.has(taskId)) {
         const persisted = this.persistedTaskEvents(taskId);
@@ -1356,7 +1362,8 @@ export class TaskManager {
             item.record.error = { code: 'ORPHAN_PROCESS_RUNNING', message: 'The previous bridge stopped but its recorded process is still alive; no automatic replay or PID-based termination' };
           } else {
             interrupted.add(item.record.taskId);
-            this.finish(task, 'failed', 'SERVER_RESTARTED', 'Previous execution was interrupted; inspect its copy before starting new work');
+            if (item.completionReady && hasCompletionEvidence(item.record)) this.finish(task, 'completed');
+            else this.finish(task, 'failed', 'SERVER_RESTARTED', 'Previous execution was interrupted; inspect its copy before starting new work');
           }
         }
       }
@@ -1486,9 +1493,9 @@ export class TaskManager {
     return { exclusions, history };
   }
 
-  private effectiveTestExecutor(linuxBwrap: BubblewrapDetection | undefined): TestExecutor {
-    if (!this.config.testExecutorExplicit && this.config.testExecutor === 'agy' && linuxBwrap &&
-        !this.canFallbackFromLinuxBwrap(linuxBwrap)) {
+  private effectiveTestExecutor(linuxBwrap: BubblewrapDetection | undefined, pendingLinuxProbe = false): TestExecutor {
+    if (!this.config.testExecutorExplicit && this.config.testExecutor === 'agy' &&
+        (linuxBwrap ? !this.canFallbackFromLinuxBwrap(linuxBwrap) : pendingLinuxProbe)) {
       return 'linux-bwrap';
     }
     return this.config.testExecutor;
@@ -1607,6 +1614,48 @@ export class TaskManager {
     return this.projectMemory().remove(await this.memoryProject(workingDirectory), specialist, expectedSha256);
   }
 
+  private checkTaskSpace(input: {
+    workingDirectory?: string;
+    provider?: string;
+    project?: ProjectCopy;
+    contextProject?: ProjectCopy;
+    skillBytes?: number;
+    archiveTaskIds?: readonly string[];
+  } = {}): void {
+    const { workingDirectory, provider, project, contextProject, skillBytes = 0, archiveTaskIds = [] } = input;
+    const state = this.config.stateDirectory;
+    const destinations = [state, os.tmpdir(), ...checkpointStoragePaths(state)];
+    if (workingDirectory && (!project || project.workspaceStateDirectory)) {
+      const workspace = canonicalWorkspacePaths(state, workingDirectory);
+      destinations.push(workspace.copyDirectory, workspace.gitDirectory, legacyWorkspaceCopyPath(workspace.copyDirectory));
+    }
+    for (const candidate of [project, contextProject]) {
+      if (candidate) destinations.push(candidate.copyDirectory, candidate.gitDirectory);
+    }
+    for (const taskId of archiveTaskIds) destinations.push(...checkpointStoragePaths(state, taskId));
+    if (provider === 'opencode') {
+      const canonicalState = realpathSync.native(state);
+      destinations.push(openCodeRuntimeDataPath(canonicalState));
+      if (project) destinations.push(openCodeRuntimeDataPath(canonicalState, this.openCodeWriteRuntime(project).key));
+    }
+    const estimate = this.config.maxCopyBytes * 3 + skillBytes + (provider === 'opencode' ? openCodePreparationBytes : 0);
+    checkDiskSpace(destinations, estimate, this.config.minimumFreeBytes);
+  }
+
+  private previousRun<T extends Pick<InternalTask, 'record' | 'project'>>(
+    tasks: readonly T[], workingDirectory: string, taskId?: string, sessionId?: string,
+  ): T | undefined {
+    if (taskId) return tasks.find(task => task.record.taskId === taskId);
+    if (sessionId) return [...tasks].reverse().find(task => task.record.sessionId === sessionId &&
+      task.record.workingDirectory === workingDirectory && task.project &&
+      !(task.record.error?.code === 'STATE_PERSISTENCE_FAILED' && !task.record.startedAt));
+  }
+
+  private runProvider(requested: string | undefined, previous: Pick<InternalTask, 'record'> | undefined): string {
+    const inherited = previous?.record.execution?.provider ?? 'agy';
+    return requested ?? (previous && this.executors.has(inherited) ? inherited : this.executor.identity.provider);
+  }
+
   async resume(options: RunOptions, resumeTaskId?: string): Promise<TaskRecord> {
     this.assertStateDirectoryUsable();
     if (Boolean(options.sessionId) === Boolean(resumeTaskId)) throw new BridgeError('INVALID_SESSION', `Resume requires exactly one of taskId or sessionId. ${RESUME_GUIDANCE}`);
@@ -1615,6 +1664,7 @@ export class TaskManager {
 
   async run(options: RunOptions, resumeTaskId?: string, linuxAutoFallback?: InternalTask['linuxAutoFallback']): Promise<TaskRecord> {
     this.assertStateDirectoryUsable();
+    this.checkTaskSpace({ provider: options.provider });
     options = { ...options };
     delete options.resumeFromTaskId;
     const requestedProvider = options.provider;
@@ -1650,7 +1700,7 @@ export class TaskManager {
     if (options.skills !== undefined) {
       const parsed = providedSkillsSchema.safeParse(options.skills);
       if (!parsed.success) throw new BridgeError('INVALID_SKILL_INPUT', 'Invalid supplied skill bundles');
-      const bytes = parsed.data.reduce((sum, skill) => sum + Buffer.byteLength(skill.content, 'utf8') + (skill.resources ?? []).reduce((n, file) => n + Buffer.byteLength(file.content, 'utf8'), 0), 0);
+      const bytes = providedSkillBytes(parsed.data);
       if (bytes > MAX_TOTAL_BUNDLES_BYTES) throw new BridgeError('COPY_LIMIT_EXCEEDED', 'Supplied skills exceed the 1 MiB text budget');
       options = { ...options, skills: parsed.data };
     }
@@ -1658,17 +1708,6 @@ export class TaskManager {
     if (options.outputSchema !== undefined) options.outputSchema = validateOutputSchema(options.outputSchema);
     if (options.artifactPaths !== undefined) options.artifactPaths = [...artifactPathsSchema.parse(options.artifactPaths)];
     assertSecretExclusionsUsable(this.config);
-    let resolvedPreLockExecutor: ExecutionAdapter | undefined;
-    if (requestedProvider !== undefined) {
-      resolvedPreLockExecutor = await this.requireAvailableExecutor(requestedProvider);
-      if (resolvedPreLockExecutor instanceof AgyExecutionAdapter) {
-        assertAgyPathUsable(this.config);
-      } else if (policyInputsSupplied) {
-        throw new BridgeError('INVALID_AGENT_POLICY', `${requestedProvider} tasks use the bridge's fixed file tools; allowedTools and mcpServers apply only to agy`);
-      }
-    } else if (!options.sessionId && !resumeTaskId && this.executor instanceof AgyExecutionAdapter) {
-      assertAgyPathUsable(this.config);
-    }
     const workingDirectory = await validateWorkingDirectory(options.workingDirectory, this.forbiddenDirectories());
     await validateRuntimeCacheSeparation(workingDirectory, this.config.windowsNodeCacheDirectory);
     if (options.groupAdmission) {
@@ -1676,6 +1715,35 @@ export class TaskManager {
       if (options.workingDirectory !== workingDirectory) throw new BridgeError('GROUP_CHANGED', 'Group project no longer resolves to its saved canonical directory');
     }
     if (options.isolateWorktree === false) throw new BridgeError('ISOLATION_REQUIRED', 'Direct execution in the source project is disabled');
+    // The first admission check is read-only: no availability/catalog probes
+    // (or registry writes) until we know the selected provider and storage roots.
+    const retained = resumeTaskId || options.sessionId || options.contextTaskId
+      ? this.state.loadWithQuarantine().tasks : [];
+    const admissionPrevious = this.previousRun(retained, workingDirectory, resumeTaskId, options.sessionId);
+    const admissionContext = retained.find(item => item.record.taskId === options.contextTaskId &&
+      item.record.workingDirectory === workingDirectory);
+    const admissionProvider = this.runProvider(requestedProvider, admissionPrevious);
+    const taskId = randomUUID();
+    // A new session has not installed its permanent bundles yet. Budget the
+    // validated total cap once, inclusive of supplied skills, not in addition to them.
+    const skillBytes = !resumeTaskId && !options.sessionId && !options.contextTaskId ? MAX_TOTAL_BUNDLES_BYTES :
+      providedSkillBytes(options.skills) || (admissionPrevious?.project?.providedSkills?.length ||
+        admissionContext?.project?.providedSkills?.length ? MAX_TOTAL_BUNDLES_BYTES : 0);
+    const archiveTaskIds = [taskId, ...(admissionPrevious ? [admissionPrevious.record.taskId] : []),
+      ...(admissionContext ? [admissionContext.record.taskId] : [])];
+    this.checkTaskSpace({ workingDirectory, provider: admissionProvider, skillBytes, archiveTaskIds,
+      project: admissionPrevious?.record.workingDirectory === workingDirectory ? admissionPrevious.project : undefined,
+      contextProject: admissionContext?.project });
+    let resolvedPreLockExecutor: ExecutionAdapter | undefined;
+    if (requestedProvider !== undefined) {
+      resolvedPreLockExecutor = await this.requireAvailableExecutor(requestedProvider);
+      if (resolvedPreLockExecutor instanceof AgyExecutionAdapter) assertAgyPathUsable(this.config);
+      else if (policyInputsSupplied) {
+        throw new BridgeError('INVALID_AGENT_POLICY', `${requestedProvider} tasks use the bridge's fixed file tools; allowedTools and mcpServers apply only to agy`);
+      }
+    } else if (!options.sessionId && !resumeTaskId && this.executor instanceof AgyExecutionAdapter) {
+      assertAgyPathUsable(this.config);
+    }
     const preLockSessionPattern = (resolvedPreLockExecutor
       ? resolvedPreLockExecutor instanceof AgyExecutionAdapter
       : this.executors.size === 1 && this.executor instanceof AgyExecutionAdapter)
@@ -1739,23 +1807,18 @@ export class TaskManager {
       }
       let previous: InternalTask | undefined = resumeSource;
       if (!previous && options.sessionId) {
-        previous = [...this.tasks.values()].reverse().find(task =>
-          task.record.sessionId === options.sessionId && task.record.workingDirectory === workingDirectory && task.project &&
-          !(task.record.error?.code === 'STATE_PERSISTENCE_FAILED' && !task.record.startedAt));
+        previous = this.previousRun([...this.tasks.values()], workingDirectory, undefined, options.sessionId);
         if (!previous || !this.isTaskResumableStatus(previous.record)) {
           throw new BridgeError('INVALID_SESSION', RESUME_REFUSED);
         }
         validateResumeLineage(previous);
         options.resumeFromTaskId = previous.record.taskId;
       }
-      const previousProvider = previous?.record.execution?.provider ?? 'agy';
-      const targetProvider = requestedProvider ?? (previous
-        ? (this.executors.has(previousProvider) ? previousProvider : this.executor.identity.provider)
-        : this.executor.identity.provider);
+      const targetProvider = this.runProvider(requestedProvider, previous);
+      this.checkTaskSpace({ workingDirectory, provider: targetProvider, skillBytes, archiveTaskIds,
+        project: previous?.project, contextProject: contextSource?.project });
       const executor = resolvedPreLockExecutor ?? await this.requireAvailableExecutor(targetProvider);
-      if (!resolvedPreLockExecutor && executor instanceof AgyExecutionAdapter) {
-        assertAgyPathUsable(this.config);
-      }
+      if (!resolvedPreLockExecutor && executor instanceof AgyExecutionAdapter) assertAgyPathUsable(this.config);
       if (options.sessionId) {
         const sessionIdPattern = executor instanceof AgyExecutionAdapter ? /^[a-zA-Z0-9-]{1,128}$/ : /^[a-zA-Z0-9_-]{1,128}$/;
         if (!sessionIdPattern.test(options.sessionId)) throw new BridgeError('INVALID_SESSION', `Invalid conversation ID. ${RESUME_GUIDANCE}`);
@@ -1804,7 +1867,7 @@ export class TaskManager {
         const craft = await prepareCraft(this.config);
         const skills = mergePermanentSkills(craft.permanent, options.skills ?? []);
         if (!providedSkillsSchema.safeParse(skills).success) throw new BridgeError('INVALID_SKILL_INPUT', 'The two permanent Anti-AI Craft skills plus supplied skills exceed the bundle limits');
-        const bytes = skills.reduce((sum, skill) => sum + Buffer.byteLength(skill.content, 'utf8') + (skill.resources ?? []).reduce((n, file) => n + Buffer.byteLength(file.content, 'utf8'), 0), 0);
+        const bytes = providedSkillBytes(skills);
         if (bytes > MAX_TOTAL_BUNDLES_BYTES) throw new BridgeError('COPY_LIMIT_EXCEEDED', 'Permanent and supplied skills exceed the 1 MiB text budget');
         options = { ...options, skills, craft: craft.selection };
       }
@@ -2082,7 +2145,6 @@ export class TaskManager {
         options.outputSchema = undefined;
         options.artifactPaths = undefined;
       }
-      const taskId = randomUUID();
       options.group = options.groupAdmission ? { ...options.groupAdmission, rootTaskId: taskId } : previous?.record.group && structuredClone(previous.record.group);
       delete options.groupAdmission;
       const isAgyExecutor = executor instanceof AgyExecutionAdapter;
@@ -2566,7 +2628,7 @@ export class TaskManager {
     return !hasTaskArchive(this.config.stateDirectory, record.taskId);
   }
 
-  private resolveWindowsPrePrepRetryChain(source: InternalTask): { checkpointTask: InternalTask; chain: InternalTask[] } | undefined {
+  private resolveWindowsPrePrepRetryChain(source: InternalTask, lookup?: (id: string) => InternalTask | undefined): { checkpointTask: InternalTask; chain: InternalTask[] } | undefined {
     if (!this.isPrePrepWindowsLocalFailure(source)) return undefined;
     const requiredPin = source.options.parentArchiveSha256!;
     const pinnedCheckpointId = source.options.parentCheckpointTaskId;
@@ -2585,9 +2647,9 @@ export class TaskManager {
       const parentId = cursor.options.parentTaskId;
       if (!parentId || cursor.record.parentTaskId !== parentId || visited.has(parentId)) return undefined;
       if (cursor.options.parentArchiveSha256 !== requiredPin) return undefined;
-      const parent = this.tasks.get(parentId);
+      const parent = lookup ? lookup(parentId) : this.tasks.get(parentId);
       if (!parent) {
-        this.assertNotQuarantined(parentId);
+        if (!lookup) this.assertNotQuarantined(parentId);
         return undefined;
       }
       if (
@@ -2725,12 +2787,37 @@ export class TaskManager {
     }
   }
 
+  private localRepairProvider(record: TaskRecord | undefined, maxAttempts: number): string | undefined {
+    return record && maxAttempts > 1 ? this.resumeExecutorFor(record).identity.provider : undefined;
+  }
+
+  private checkStartTestSpace(target: InternalTask | undefined, backend: TestExecutor, maxAttempts: number,
+    lookup: (id: string) => InternalTask | undefined): void {
+    const provider = isLocalTestBackend(backend) ? this.localRepairProvider(target?.record, maxAttempts) : this.executor.identity.provider;
+    // A pre-preparation LPAC failure retains its copy and runtime key on the pinned checkpoint.
+    const checkpoint = provider === 'opencode' && backend === 'windows-lpac' && target && !target.project
+      ? this.resolveWindowsPrePrepRetryChain(target, lookup)?.checkpointTask : undefined;
+    const project = target?.project ?? checkpoint?.project;
+    this.checkTaskSpace({ workingDirectory: target?.record.workingDirectory, project, provider,
+      archiveTaskIds: [...(target ? [target.record.taskId] : []), ...(checkpoint ? [checkpoint.record.taskId] : [])],
+      skillBytes: project?.providedSkills?.length ? MAX_TOTAL_BUNDLES_BYTES : 0 });
+  }
+
   async startTests(taskId: string, expectedSha256: string, command: TestCommand, retries = 0, timeoutSeconds = 600, sandbox?: unknown) {
     this.assertStateDirectoryUsable();
     testCommandSchema.parse(command);
     if (!Number.isInteger(retries) || retries < 0 || retries > 3) throw new BridgeError('INVALID_TEST_COMMAND', 'retries must be between 0 and 3');
+    // status() may publish restart recovery for this or unrelated records.
+    // Inspect the persisted target before any recovery or availability probe.
+    const retained = this.state.loadWithQuarantine().tasks;
+    const lookup = (id: string) => retained.find(item => item.record.taskId === id);
+    // Until automatic discovery finishes, a Linux local test can still request a repair.
+    const admissionBackend = this.effectiveTestExecutor(this.linuxBwrapOverride, process.platform === 'linux');
+    const maxAttempts = retries + 1;
+    this.checkStartTestSpace(lookup(taskId), admissionBackend, maxAttempts, lookup);
     const task = this.status(taskId);
     if (!task.sessionId || task.mode === 'read-only') throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with a CLI conversation');
+    this.checkStartTestSpace(this.tasks.get(taskId), admissionBackend, maxAttempts, id => this.tasks.get(id));
     const mountHistory = this.linuxBwrapMountHistory;
     const linuxBwrap = this.currentLinuxBwrapStatus();
     const executor = this.effectiveTestExecutor(linuxBwrap);
@@ -2758,7 +2845,7 @@ export class TaskManager {
       if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Preview the current patch before starting tests');
     }
     if (isLocalTestBackend(executor)) {
-      return this.queueLocalTest(executor, taskId, task, expectedSha256, command, retries, timeoutSeconds, sandbox, mountHistory);
+      return this.queueLocalTest(executor, taskId, task, expectedSha256, command, maxAttempts, timeoutSeconds, sandbox, mountHistory);
     }
     if (task.agentPolicy) throw new BridgeError('POLICY_TEST_EXECUTOR_UNAVAILABLE', 'Tasks with an enforced tool policy require the bridge Windows LPAC executor for direct tests; native terminal access is not granted by this policy');
     if (sandbox !== undefined) throw new BridgeError('SANDBOX_PERMISSIONS_UNSUPPORTED', 'Per-test sandbox permissions require the Windows LPAC executor');
@@ -2770,7 +2857,7 @@ export class TaskManager {
         model: task.model,
         timeoutSeconds,
         provider: this.executor.identity.provider,
-        nativeTest: { ...command, expectedSha256, maxAttempts: retries + 1 },
+        nativeTest: { ...command, expectedSha256, maxAttempts },
       },
       taskId,
       checkedFallback,
@@ -2885,7 +2972,7 @@ export class TaskManager {
     return current;
   }
 
-  private async queueLocalTest(backend: LocalTestBackend, sourceTaskId: string, source: TaskRecord, expectedSha256: string, command: TestCommand, retries: number, timeoutSeconds: number, sandbox: unknown, mountHistory: BwrapMountHistory): Promise<TaskRecord> {
+  private async queueLocalTest(backend: LocalTestBackend, sourceTaskId: string, source: TaskRecord, expectedSha256: string, command: TestCommand, maxAttempts: number, timeoutSeconds: number, sandbox: unknown, mountHistory: BwrapMountHistory): Promise<TaskRecord> {
     assertAntiAiCraftDirectoryUsable(this.config);
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 86400) {
       throw new BridgeError('INVALID_TIMEOUT', 'timeoutSeconds must be between 1 and 86400');
@@ -2896,7 +2983,7 @@ export class TaskManager {
       throw new BridgeError('SANDBOX_PERMISSIONS_UNSUPPORTED', 'Linux bwrap executor cannot enforce childProcesses: false');
     }
     const nativeTest: LocalNativeTestRequest = { ...command, expectedSha256,
-      maxAttempts: retries + 1, backend, sandbox: selection, policySha256: policy.sha256 };
+      maxAttempts, backend, sandbox: selection, policySha256: policy.sha256 };
     if (backend === 'windows-processcontainer') {
       const { current, project } = this.localTestSource(sourceTaskId);
       await processContainerExecutor.preflight(command, this.processContainerSettings(project, selection, current.record.agentPolicy !== undefined));
@@ -2931,7 +3018,7 @@ export class TaskManager {
           throw new BridgeError(detection.code ?? 'LINUX_BWRAP_MISSING', detection.reason ?? 'Bubblewrap is unavailable');
         }
       };
-      const agyProject = retries > 0
+      const agyProject = nativeTest.maxAttempts > 1
         ? await this.admitAgyProject(target.sourceExecutor, target.current.record.workingDirectory, true, target.current.record.agyProject)
         : target.current.record.agyProject;
       target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
@@ -3470,6 +3557,11 @@ export class TaskManager {
 
   async cleanup(now = Date.now(), sweepOrphans = true): Promise<CleanupResult> {
     if (this.degraded) return { discardedTaskIds: [] };
+    const release = this.state.acquire('maintenance');
+    try { return await this.cleanupHeld(now, sweepOrphans); } finally { release(); }
+  }
+
+  private async cleanupHeld(now: number, sweepOrphans: boolean): Promise<CleanupResult> {
     this.refresh();
     const protectedTempPaths = [this.config.stateDirectory,
       ...[...this.tasks.values()].flatMap(({ project }) => project ? [project.copyDirectory, project.gitDirectory] : [])];
@@ -3624,13 +3716,19 @@ export class TaskManager {
 
   // The warning carries only the code, since error messages may contain private paths.
   async maintain(now = Date.now()): Promise<string | undefined> {
+    if (this.degraded) return undefined;
     try {
+      let release: () => void;
+      try { release = this.state.acquire('maintenance'); }
+      catch (error) {
+        if (error instanceof StateLockContention) return undefined;
+        throw error;
+      }
       let result: CleanupResult;
       try {
-        await this.recoverPendingProcessContainers();
-      } finally {
-        result = await this.cleanup(now, false);
-      }
+        try { await this.recoverPendingProcessContainers(); }
+        finally { result = await this.cleanupHeld(now, false); }
+      } finally { release(); }
       this.maintenanceIssue = undefined;
       if (result.sizeRetention) {
         const { discardedTaskIds, retainedBytes, limitBytes } = result.sizeRetention;
@@ -4356,8 +4454,17 @@ export class TaskManager {
 
   private async execute(task: InternalTask): Promise<void> {
     const record = task.record;
-    if (task.options.nativeTest && 'backend' in task.options.nativeTest && isLocalTestBackend(task.options.nativeTest.backend)) {
-      const backend = task.options.nativeTest.backend;
+    const request = task.options.nativeTest;
+    const local = request && 'backend' in request && isLocalTestBackend(request.backend) ? request : undefined;
+    try {
+      const provider = local ? this.localRepairProvider(record, local.maxAttempts) : record.execution?.provider;
+      this.checkTaskSpace({ workingDirectory: record.workingDirectory, provider,
+        project: task.project, archiveTaskIds: [record.taskId],
+        skillBytes: task.project?.providedSkills?.length ? MAX_TOTAL_BUNDLES_BYTES : providedSkillBytes(task.options.skills) });
+    }
+    catch (error) { await this.finalizeFromError(task, error, 'DISK_SPACE_UNVERIFIED'); return; }
+    if (local) {
+      const { backend } = local;
       record.usageProvenance = 'local-executor';
       try {
         if (backend === 'windows-lpac') await this.executeWindowsNativeTest(task);
@@ -6453,7 +6560,7 @@ export class TaskManager {
     // A termination request may arrive while the task is being archived.
     ({ status, code, message } = this.computeTerminalOutcome(task, status, code, message));
     const execution = task.record.execution;
-    if (execution?.provider === 'opencode' && task.record.effort !== undefined) {
+    if (!(this.pendingSnapshots && status === 'completed') && execution?.provider === 'opencode' && task.record.effort !== undefined) {
       const receipt = typeof task.record.result === 'object' && task.record.result !== null && !Array.isArray(task.record.result)
         ? task.record.result as Record<string, unknown> : undefined;
       const effort = task.pendingOpenCodeEffort;
@@ -6468,6 +6575,11 @@ export class TaskManager {
         }
       }
       delete task.pendingOpenCodeEffort;
+    }
+    // The checkpoint is local to this publication, not inherited by any later turn.
+    // It precedes the terminal event but follows verification, archiving and cancellation.
+    if (!this.pendingSnapshots && status === 'completed' && hasCompletionEvidence(task.record)) {
+      this.persist(task.record.taskId, true);
     }
     task.record.status = status;
     task.record.completedAt = new Date().toISOString();

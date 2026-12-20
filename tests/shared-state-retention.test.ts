@@ -547,6 +547,29 @@ test('startup defers interrupted recovery while its snapshot lock cannot be veri
   assert.equal(saved.events.filter(event => event.type === 'task.failed').length, 1);
 });
 
+async function withUnverifiableCopyLock(t: TestContext, lockFile: string, operation: () => Promise<void>) {
+  const link = fs.linkSync;
+  let published = false;
+  const hook = t.mock.method(fs, 'linkSync', (source: fs.PathLike, destination: fs.PathLike) => {
+    // Copy locks publish by linking a fully written record into the final path.
+    if (destination === lockFile && !published) {
+      fs.writeFileSync(lockFile, unverifiableLockRecord, { flag: 'wx', mode: 0o600 });
+      published = true;
+    }
+    return link(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    await operation();
+    assert.equal(published, true);
+    assert.equal(await readFile(lockFile, 'utf8'), unverifiableLockRecord);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    if (published) await rm(lockFile, { force: true });
+  }
+}
+
 test('retention evicts another candidate when the first copy lock cannot be verified', async t => {
   const f = await fixture(t, 3);
   const tasks = f.manager();
@@ -560,7 +583,7 @@ test('retention evicts another candidate when the first copy lock cannot be veri
   const before = await readFile(f.snapshot(first.taskId));
   const lockFile = path.join(path.dirname(f.snapshot(first.taskId)), `${copyLockName(first.copyDirectory!)}.lock`);
 
-  await withUnverifiableLock(t, lockFile, async () => {
+  await withUnverifiableCopyLock(t, lockFile, async () => {
     const next = await complete(tasks, await f.project('next'));
     await assert.rejects(readFile(f.snapshot(other.taskId)), { code: 'ENOENT' });
     assert.equal(tasks.status(next.taskId).status, 'completed');
@@ -577,7 +600,7 @@ test('maintenance discards another copy when the first copy lock cannot be verif
   const before = await readFile(f.snapshot(locked.taskId));
   const lockFile = path.join(path.dirname(f.snapshot(locked.taskId)), `${copyLockName(locked.copyDirectory!)}.lock`);
 
-  await withUnverifiableLock(t, lockFile, async () => {
+  await withUnverifiableCopyLock(t, lockFile, async () => {
     assert.equal(await tasks.maintain(Date.now() + 365 * 24 * 3600_000), undefined);
     assert.deepEqual(tasks.maintenanceIssues, []);
     assert.ok(tasks.status(other.taskId).discardedAt);

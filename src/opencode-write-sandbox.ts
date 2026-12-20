@@ -163,6 +163,11 @@ function overlayDirectory(stateDirectory: string, key: string): string {
   return path.join(stateDirectory, OPENCODE_WRITE_DATA_DIRECTORY, key);
 }
 
+export function openCodeRuntimeDataPath(stateDirectory: string, key?: string): string {
+  return key === undefined ? path.join(stateDirectory, OPENCODE_WRITE_DATA_DIRECTORY) :
+    path.join(overlayDirectory(stateDirectory, key), 'data', 'opencode');
+}
+
 export function assertOpenCodeDataLayout(stateDirectory: string, key: string, resume: boolean, readOnly = false): boolean {
   const directory = overlayDirectory(stateDirectory, key);
   try {
@@ -242,8 +247,8 @@ export function openCodeWriteSandbox(
 ) {
   const { stateDirectory, key, protectedRoots } = runtimeState;
   const directory = overlayDirectory(stateDirectory, key);
-  const dataHome = path.join(directory, 'data');
-  const local = path.join(dataHome, 'opencode');
+  const local = openCodeRuntimeDataPath(stateDirectory, key);
+  const dataHome = path.dirname(local);
   let created: Stats | undefined;
   const rollback = (failure: BridgeError) => {
     if (!created) return;

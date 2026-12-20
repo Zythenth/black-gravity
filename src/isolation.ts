@@ -1,3 +1,4 @@
+import { checkDiskSpace } from './disk-space.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { git, type HostGitOptions } from './host-git.js';
 import { isUtf8 } from 'node:buffer';
@@ -7,7 +8,7 @@ import { makeOwnedTempDirectory, removeTempDirectoryOwner } from './temporary-di
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
+import { providedSkillBytes, stageProvidedSkills, verifyProvidedSkills, type ProvidedSkill, type StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { checkIntegratedText, decodeUtf16, renderLines, replaceInsideRoot, type LfConversion } from './line-endings.js';
 import { stageExecutionPolicy, handoffExecutionPolicyWithProvenMcpConfig, verifyExecutionPolicy, discardExecutionPolicy, isDisplayableProjectPath, EXECUTION_POLICY_PATHS, MAX_DIAGNOSTIC_SCOPE_PATHS, type ProjectSelectorScope, type StagedExecutionPolicy } from './execution-policy.js';
@@ -750,6 +751,10 @@ export async function createProjectCopy(
   execution?: ExecutionPolicyRequest,
   workspace?: FixedWorkspaceOptions,
 ): Promise<ProjectCopy> {
+  const fixedWorkspace = workspace ? canonicalWorkspacePaths(workspace.stateDirectory, sourceDirectory) : undefined;
+  const destinations = fixedWorkspace ? [fixedWorkspace.copyDirectory, fixedWorkspace.gitDirectory] : [os.tmpdir()];
+  const skillBytes = providedSkillBytes(skills);
+  checkDiskSpace(destinations, 3 * limits.maxCopyBytes + skillBytes, limits.minimumFreeBytes);
   const prepareStartMs = performance.now();
   const unignored = await enumerateGitCandidates(sourceDirectory);
 
@@ -810,7 +815,7 @@ export async function createProjectCopy(
     if (totalBytes > limits.maxCopyBytes) throw new BridgeError('COPY_LIMIT_EXCEEDED', `Copy exceeds ${limits.maxCopyBytes} bytes. Narrow includePaths.`);
   }
 
-  const fixedWorkspace = workspace ? canonicalWorkspacePaths(workspace.stateDirectory, sourceDirectory) : undefined;
+  checkDiskSpace(destinations, 3 * totalBytes + skillBytes, limits.minimumFreeBytes);
   let copyDirectory: string;
   let gitDirectory: string;
   let existingCopy: Awaited<ReturnType<typeof lstat>> | undefined;

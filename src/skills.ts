@@ -36,6 +36,11 @@ export interface ProvidedSkill {
   readonly resources?: readonly ProvidedSkillResource[];
 }
 
+export function providedSkillBytes(skills: readonly ProvidedSkill[] = []): number {
+  return skills.reduce((sum, skill) => sum + Buffer.byteLength(skill.content) +
+    (skill.resources ?? []).reduce((bytes, resource) => bytes + Buffer.byteLength(resource.content), 0), 0);
+}
+
 export interface StagedSkillFile {
   readonly path: string;
   readonly sha256: string;

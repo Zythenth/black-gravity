@@ -117,6 +117,10 @@ claude mcp list
 agy mcp add black-gravity -- node "$server"
 ```
 
+### Espaço em disco
+
+Antes de despachar ou retomar uma tarefa, iniciar testes, copiar o workspace ou preparar o OpenCode, a ponte verifica o espaço livre. Ela exige a estimativa da operação mais uma margem de 10 GB (`BRIDGE_MIN_FREE_BYTES`). A recusa informa os bytes disponíveis, a margem e a estimativa. Veja [configuração e recuperação](documentation/configuration-and-security.md#storage-and-recovery).
+
 ### OpenCode como executor delegado de escrita
 
 O OpenCode 2.4.3 pode remover worktrees Git com a permissão de edição de arquivos. O bridge nega edições na raiz da worktree. Os dois modos de execução e a consulta ao catálogo exigem Linux com Bubblewrap funcional e namespaces de usuário sem privilégios. O OpenCode verifica o sandbox isolado diretamente, sem exigir a sonda de rede compartilhada do executor de testes. Windows e macOS recusam a execução delegada do OpenCode até que exista contenção adequada. O `agy` continua disponível quando a contenção do OpenCode não está disponível.

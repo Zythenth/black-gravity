@@ -3,7 +3,7 @@ import { groupAssignmentSchema } from './group-contract.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
 import { computeProjectId, memorySummarySchema } from './project-memory.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { z } from 'zod';
@@ -74,6 +74,7 @@ export const taskOwnerSchema = z.object({
 });
 const snapshotSchema = taskOwnerSchema.extend({
   version: z.literal(1),
+  completionReady: z.literal(true).optional(),
   record: z.object({ taskId: z.string().uuid(), workingDirectory: z.string(), prompt: z.string(),
     status: z.enum(['queued', 'starting', 'running', 'streaming', 'completed', 'failed', 'cancelled', 'timeout']),
     createdAt: z.string().datetime(), completedAt: z.string().datetime().optional(), pid: z.number().int().positive().optional(),
@@ -225,6 +226,7 @@ export function copyLockName(copyDirectory: string, platform: NodeJS.Platform = 
 }
 
 export interface StoredTask extends TaskOwner {
+  completionReady?: true;
   record: TaskRecord;
   options: RunOptions;
   project?: ProjectCopy;
@@ -1029,6 +1031,8 @@ export class StateStore {
         throw new BridgeError('INVALID_STATE', 'Private state storage identity changed');
       }
     };
+    const stagedLock = /^copy-[a-f0-9]{64}$/.test(name) || name === 'maintenance';
+    const stagePath = (target: string, id: string) => target + '.' + id + '.publish.tmp';
     const retryInspection = busy();
     const inspect = (target: string, competing = false) => {
       const unverified = () => competing ? new StateLockUnverified() : busy();
@@ -1036,7 +1040,7 @@ export class StateStore {
       let text;
       try {
         stat = lstatSync(target, { bigint: true });
-        if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n || stat.size > 1024n) throw unverified();
+        if (stat.isSymbolicLink() || !stat.isFile() || (stat.nlink !== 1n && !(stagedLock && stat.nlink === 2n)) || stat.size > 1024n) throw unverified();
         if (stat.size === 0n) throw competing ? retryInspection : busy();
         text = readFileSync(target, 'utf8');
       } catch (error) {
@@ -1052,7 +1056,17 @@ export class StateStore {
           (data.token !== undefined && (typeof data.token !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(data.token)))) throw unverified();
       const owner = taskOwnerSchema.safeParse({ ...data, ownerPid: data.pid });
       if (!owner.success) throw unverified();
-      return { stat, pid: data.pid, owner: owner.data, token: data.token as string | undefined, version: data.version };
+      // A crash between link and unlink can leave exactly the known staging name.
+      // Other multi-link records are not lock ownership evidence.
+      let stage: string | undefined;
+      if (stat.nlink === 2n) {
+        if (data.version !== 1 || typeof data.token !== 'string') throw unverified();
+        stage = stagePath(target, data.token);
+        const staged = lstatSync(stage, { bigint: true, throwIfNoEntry: false });
+        if (!staged) throw competing ? retryInspection : busy();
+        if (!staged.isFile() || staged.nlink !== 2n || staged.dev !== stat.dev || staged.ino !== stat.ino) throw unverified();
+      }
+      return { stat, stage, pid: data.pid, owner: owner.data, token: data.token as string | undefined, version: data.version };
     };
     const removeOwned = (target: string, owned: ReturnType<typeof inspect>) => {
       checkRoot();
@@ -1062,12 +1076,54 @@ export class StateStore {
           current.owner.ownerStart !== owned.owner.ownerStart || current.owner.ownerPidNamespace !== owned.owner.ownerPidNamespace) throw busy();
       rmSync(target);
     };
+    const publish = (target: string, id: string) => {
+      const value = JSON.stringify({ ...lockIdentity, token: id });
+      if (!stagedLock) {
+        writeFileSync(target, value, { flag: 'wx', mode: 0o600, flush: true });
+        return;
+      }
+      // Publish complete bytes without replacing an existing lock. Disk-full can
+      // leave neither a partial record nor an empty public lock, even during flush.
+      const stage = stagePath(target, id), fd = openSync(stage, 'wx', 0o600);
+      try {
+        try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
+        checkRoot();
+        linkSync(stage, target);
+      } finally { checkRoot(); rmSync(stage); }
+    };
+    const withRecoveryGate = (action: () => void) => {
+      const gate = file + '.recovery', id = randomUUID();
+      try { publish(gate, id); } catch { throw busy(); }
+      const owned = inspect(gate);
+      if (owned.pid !== process.pid || owned.token !== id) throw busy();
+      try { checkRoot(); action(); } finally { removeOwned(gate, owned); }
+    };
+    const recoverEmpty = () => {
+      if (!stagedLock) return false;
+      const old = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!old?.isFile() || old.nlink !== 1n || old.size !== 0n || old.mtimeMs > BigInt(Date.now() - 300_000)) return false;
+      // Only stale, empty copy locks qualify. Pin the inode under the recovery gate:
+      // even a suspended publisher cannot complete inspect() with two links. Age
+      // alone is not evidence that a live owner exited.
+      withRecoveryGate(() => {
+        const pin = file + '.' + token + '.tmp';
+        linkSync(file, pin);
+        try {
+          const current = lstatSync(file, { bigint: true }), pinned = lstatSync(pin, { bigint: true });
+          if (!current.isFile() || current.dev !== old.dev || current.ino !== old.ino ||
+              pinned.dev !== old.dev || pinned.ino !== old.ino || current.nlink !== 2n ||
+              current.size !== 0n || current.mtimeNs !== old.mtimeNs) throw busy();
+          rmSync(file);
+        } finally { checkRoot(); rmSync(pin); }
+      });
+      return true;
+    };
     const attempts = 3;
     for (let attempt = 0; attempt < attempts; attempt++) {
       checkRoot();
       let created = false;
       try {
-        writeFileSync(file, JSON.stringify({ ...lockIdentity, token }), { flag: 'wx', mode: 0o600, flush: true });
+        publish(file, token);
         created = true;
       } catch (error) {
         // On Windows, exclusive creation of a delete-pending lock file yields EPERM instead of EEXIST.
@@ -1085,6 +1141,7 @@ export class StateStore {
         observed = inspect(file, true);
       } catch (error) {
         if (error !== retryInspection) throw error;
+        if (recoverEmpty()) continue;
         // The holder may have released or may still be publishing the lock record.
         if (attempt + 1 === attempts) throw new StateLockUnverified();
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -1106,20 +1163,15 @@ export class StateStore {
         throw new StateLockUnverified();
       }
       // Serialize stale recovery. A leftover recovery gate fails closed for inspection.
-      const gate = file + '.recovery', gateToken = randomUUID();
-      try { writeFileSync(gate, JSON.stringify({ ...lockIdentity, token: gateToken }), { flag: 'wx', mode: 0o600, flush: true }); }
-      catch { throw busy(); }
-      const ownedGate = inspect(gate);
-      if (ownedGate.pid !== process.pid || ownedGate.token !== gateToken) throw busy();
-      try {
-        checkRoot();
+      withRecoveryGate(() => {
         const current = inspect(file);
         if (current.stat.dev !== observed.stat.dev || current.stat.ino !== observed.stat.ino ||
             current.pid !== observed.pid || current.token !== observed.token ||
             current.owner.ownerStart !== observed.owner.ownerStart || current.owner.ownerPidNamespace !== observed.owner.ownerPidNamespace ||
             !taskOwnerExitProven(current.owner)) throw busy();
+        if (current.stage) rmSync(current.stage);
         rmSync(file);
-      } finally { removeOwned(gate, ownedGate); }
+      });
     }
     throw busy();
   }

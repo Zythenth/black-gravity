@@ -1,3 +1,4 @@
+import { checkDiskSpace, openCodePreparationBytes } from './disk-space.js';
 /**
  * OpenCode CLI execution adapter.
  * Runs `opencode` with `--standalone` so each invocation uses an isolated server and honors adapter environment variables.
@@ -30,7 +31,7 @@ import {
   type ProcessContainment,
 } from './execution-contract.js';
 import { detectBubblewrap, parseBwrapStatus, resolveTrustedBwrap } from './linux-executor.js';
-import { assertUnaliasedOpenCodePaths, canonicalOpenCodeDataPath, openCodeNativeDataDirectory, openCodeReadDiagnostic, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, requireOpenCodeReadContainment, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
+import { assertUnaliasedOpenCodePaths, canonicalOpenCodeDataPath, openCodeNativeDataDirectory, openCodeReadDiagnostic, openCodeRuntimeDataPath, openCodeWritePathError, openCodeWriteRuntimeError, openCodeWriteSandbox, OPENCODE_WRITE_RUNTIME_CLEANUP_FAILED, removeOpenCodeWriteOverlay, requireOpenCodeReadContainment, requireOpenCodeWriteContainment, type OpenCodeWriteRuntime } from './opencode-write-sandbox.js';
 import { compareOpenCodeWriteCredentials, openCodeWriteDataError, prepareOpenCodeWriteData, type OpenCodeCredentialCheck } from './opencode-write-credentials.js';
 import {
   countPidNamespaceMembers,
@@ -138,6 +139,7 @@ export interface OpenCodePermissionRule {
 }
 
 export interface OpenCodeAdapterOptions {
+  minimumFreeBytes?: number;
   executable: string;
   prefixArgs?: readonly string[];
   allowedEnvVars?: readonly string[];
@@ -927,6 +929,9 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     const allowedTools = isWrite ? WRITE_TOOLS_SET : READ_TOOLS_SET;
 
     const runtime = context?.writeRuntime;
+    const destinations = [os.tmpdir()];
+    if (runtime) destinations.push(runtime.stateDirectory, openCodeRuntimeDataPath(runtime.stateDirectory, runtime.key));
+    checkDiskSpace(destinations, openCodePreparationBytes, this.options.minimumFreeBytes);
     const detectedBwrap = this.resolveBwrapPath(request.workingDirectory, isWrite, runtime && [runtime.stateDirectory, ...runtime.protectedRoots]);
     const writeBwrap = isWrite ? requireOpenCodeWriteContainment(process.platform, detectedBwrap) : undefined;
     if (isWrite && !runtime) throw openCodeWriteRuntimeError();
@@ -2432,6 +2437,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
     if (process.platform !== 'linux' || this.options.containment === 'none') requireOpenCodeReadContainment();
     const env = openCodeEnvironment(this.options.allowedEnvVars ?? [], this.options.env ?? process.env);
     applySanitizedChildPath(env, undefined);
+    checkDiskSpace([os.tmpdir()], openCodePreparationBytes, this.options.minimumFreeBytes);
     const config = privateConfigDirectory(env);
     let stdout: string;
     try {
@@ -2456,6 +2462,7 @@ export class OpenCodeExecutionAdapter implements ExecutionAdapter {
   }
 
   async validateWriteModel(model: string, source: string, stateDirectory: string): Promise<void> {
+    checkDiskSpace([os.tmpdir(), stateDirectory], openCodePreparationBytes, this.options.minimumFreeBytes);
     const state = realpathSync(stateDirectory);
     const bwrap = requireOpenCodeWriteContainment(process.platform, this.resolveBwrapPath(source, true, [state]));
     this.assertWriteSource(source);

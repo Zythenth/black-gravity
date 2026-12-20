@@ -1,3 +1,4 @@
+import { checkDiskSpace } from './disk-space.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync, renameSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -23,7 +24,7 @@ import {
   type ChangePreview,
   type ProjectCopy,
 } from './isolation.js';
-import { stageProvidedSkills, stagedSkillsSchema, verifyProvidedSkills, type StagedSkill } from './skills.js';
+import { MAX_TOTAL_BUNDLES_BYTES, stageProvidedSkills, stagedSkillsSchema, verifyProvidedSkills, type StagedSkill } from './skills.js';
 import { BridgeError } from './types.js';
 import { criteriaSchema, reviewSchema, type AcceptanceCriterion, type ReviewEvidence, type VerificationRecord } from './verification.js';
 import {
@@ -138,6 +139,12 @@ export function archiveDirectoryFor(stateDirectory: string, taskId: string): str
   return path.join(canonicalState, TASK_ARCHIVES_DIR_NAME, taskId.toLowerCase());
 }
 
+export function checkpointStoragePaths(stateDirectory: string, taskId?: string): string[] {
+  if (!taskId) return [path.join(realpathSync.native(stateDirectory), TASK_ARCHIVES_DIR_NAME)];
+  const directory = archiveDirectoryFor(stateDirectory, taskId);
+  return [directory, path.join(directory, ARCHIVE_BLOBS_DIR_NAME), path.join(directory, ARCHIVE_SKILLS_DIR_NAME)];
+}
+
 export function hasTaskArchive(stateDirectory: string, taskId: string): boolean {
   if (!UUID_RE.test(taskId)) return false;
   try {
@@ -234,6 +241,8 @@ export async function archiveTaskCheckpoint(params: {
 }): Promise<TaskArchiveManifest> {
   const limits = params.limits ?? DEFAULT_PROJECT_LIMITS;
   const { project, taskId, lineageId, mode } = params;
+  checkDiskSpace(checkpointStoragePaths(params.stateDirectory, taskId),
+    3 * limits.maxCopyBytes + (project.providedSkills?.length ? MAX_TOTAL_BUNDLES_BYTES : 0), limits.minimumFreeBytes);
   const archiveDir = archiveDirectoryFor(params.stateDirectory, taskId);
   if (params.requireFreshArchive) {
     const existingArchive = await lstat(archiveDir).catch(error => {
