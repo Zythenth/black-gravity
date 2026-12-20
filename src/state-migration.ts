@@ -75,17 +75,63 @@ function kind(target: string): 'missing' | 'directory' | 'other' {
   }
 }
 
+export type MigrationMarkerEvidence = { kind: 'absent' | 'unknown' } | { kind: 'verified'; marker: MigrationMarker };
+
+export function inspectMigrationMarker(directory: string): MigrationMarkerEvidence {
+  const file = path.join(directory, MIGRATION_MARKER);
+  let stat: BigIntStats;
+  try {
+    stat = lstatSync(file, { bigint: true });
+  } catch (error) {
+    return { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unknown' };
+  }
+  let fd: number | undefined;
+  try {
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 1_000_000n) return { kind: 'unknown' };
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const opened = fstatSync(fd, { bigint: true });
+    const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+    if (!opened.isFile() || !same(stat, opened)) return { kind: 'unknown' };
+    const data = parseMigrationMarker(readFileSync(fd, 'utf8'), true);
+    if (!data) return { kind: 'unknown' };
+    if (!same(opened, fstatSync(fd, { bigint: true })) || !same(opened, lstatSync(file, { bigint: true }))) return { kind: 'unknown' };
+    return { kind: 'verified', marker: data as MigrationMarker };
+  } catch { return { kind: 'unknown' }; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+const migrationMarkerKeys = new Set(['version', 'source', 'completedAt', 'files', 'bytes', 'sha256', 'skipped', 'skippedTotal', 'kept']);
+const skipReasons = new Set(['kept-from-new-root', 'reserved-name', 'link', 'not-a-regular-file', 'lock', 'temporary']);
+
+function markerSkipValid(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return Object.keys(entry).length === 2 && typeof entry.path === 'string' && !entry.path.includes('\0') &&
+    !path.isAbsolute(entry.path) && entry.path.split('/').every(part => part !== '' && part !== '.' && part !== '..') &&
+    typeof entry.reason === 'string' && skipReasons.has(entry.reason);
+}
+
+function parseMigrationMarker(text: string, strict = false): MigrationMarker | undefined {
+  const data = JSON.parse(text) as Partial<MigrationMarker> | null;
+  if (!data || typeof data !== 'object' || data.version !== 1 || typeof data.source !== 'string' || !path.isAbsolute(data.source) ||
+        typeof data.completedAt !== 'string' || typeof data.files !== 'number' || typeof data.bytes !== 'number' ||
+        typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256) || !Array.isArray(data.skipped) || typeof data.skippedTotal !== 'number' ||
+        (data.kept !== undefined && (!Array.isArray(data.kept) || data.kept.some(name => typeof name !== 'string' || !ADOPTABLE_ENTRIES.has(name))))) return undefined;
+  if (strict && (Object.keys(data).some(key => !migrationMarkerKeys.has(key)) || data.source.includes('\0') || path.resolve(data.source) !== data.source ||
+      !Number.isFinite(Date.parse(data.completedAt)) || new Date(data.completedAt).toISOString() !== data.completedAt ||
+      ![data.files, data.bytes, data.skippedTotal].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      data.skipped.length !== Math.min(data.skippedTotal, MAX_LISTED_SKIPS) || data.skipped.some(entry => !markerSkipValid(entry)) ||
+      new Set(data.skipped.map(entry => entry.path)).size !== data.skipped.length ||
+      (data.kept && new Set(data.kept).size !== data.kept.length))) return undefined;
+  return data as MigrationMarker;
+}
+
 export function readMigrationMarker(directory: string): MigrationMarker | undefined {
   const file = path.join(directory, MIGRATION_MARKER);
   try {
     const stat = lstatSync(file);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 1_000_000) return undefined;
-    const data = JSON.parse(readFileSync(file, 'utf8')) as Partial<MigrationMarker> | null;
-    if (!data || typeof data !== 'object' || data.version !== 1 || typeof data.source !== 'string' || !path.isAbsolute(data.source) ||
-        typeof data.completedAt !== 'string' || typeof data.files !== 'number' || typeof data.bytes !== 'number' ||
-        typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256) || !Array.isArray(data.skipped) || typeof data.skippedTotal !== 'number' ||
-        (data.kept !== undefined && (!Array.isArray(data.kept) || data.kept.some(name => typeof name !== 'string' || !ADOPTABLE_ENTRIES.has(name))))) return undefined;
-    return data as MigrationMarker;
+    return parseMigrationMarker(readFileSync(file, 'utf8'));
   } catch { return undefined; }
 }
 

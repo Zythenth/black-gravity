@@ -119,7 +119,7 @@ agy mcp add black-gravity -- node "$server"
 
 ### OpenCode as a delegated write executor
 
-OpenCode 2.4.3 can remove Git worktrees through its file-edit permission. The bridge denies edits to the worktree root. Both execution modes and model discovery require Linux with working Bubblewrap and unprivileged user namespaces. Windows and macOS refuse delegated OpenCode execution until suitable containment exists. `agy` remains available when OpenCode containment is unavailable.
+OpenCode 2.4.3 can remove Git worktrees through its file-edit permission. The bridge denies edits to the worktree root. Both execution modes and model discovery require Linux with working Bubblewrap and unprivileged user namespaces. OpenCode checks the isolated sandbox directly; it does not require the local test executor’s shared-network probe. Windows and macOS refuse delegated OpenCode execution until suitable containment exists. `agy` remains available when OpenCode containment is unavailable.
 
 The bridge uses private configuration with fixed file-tool rules, without project/global MCP servers or plugins. Native account connections stored by OpenCode can be reused. A provider defined only in the user's global OpenCode configuration is unavailable to delegated writes. An explicit, saved or resumed model must be listed by the contained `models --standalone` catalog before the task is admitted (`MODEL_NOT_AVAILABLE` if absent).
 
@@ -135,9 +135,11 @@ Keep the project, bridge state, and native data in separate directories. The nat
 
 ### Linux Bubblewrap test executor (`linux-bwrap`)
 
-When `BRIDGE_TEST_EXECUTOR` is unset on Linux, `black_gravity_test` uses `linux-bwrap` only if startup detection finds `bwrap` and passes the user-namespace probe; otherwise it stays on `agy` (also selectable explicitly with `BRIDGE_TEST_EXECUTOR=agy`).
+When `BRIDGE_TEST_EXECUTOR` is unset on Linux, `black_gravity_test` uses `linux-bwrap` when a trusted Bubblewrap binary passes the basic namespace probe. It stays on `agy` if the binary is genuinely absent or the basic namespace probe definitively fails. It refuses to run when the binary, its mount origin, or the inventory of excluded locations cannot be verified. The bridge checks directory identities, not just path spellings, and remembers conflicting mount evidence until restart. You can explicitly select `agy` with `BRIDGE_TEST_EXECUTOR=agy`.
 
-Use a distribution package if it supplies a usable Bubblewrap. A version or `--help` check alone does not establish mount support. Without working Bubblewrap, `black_gravity_test` stays on `agy` when `BRIDGE_TEST_EXECUTOR` is unset.
+A network-disabled test also requires a working network namespace. A confirmed network-specific failure returns `LINUX_NETWORK_NAMESPACE_BLOCKED`; a user-namespace failure during that probe is reported separately. Neither failure switches to `agy` or shares the host network. Only tests that explicitly request network access within the configured policy can use shared networking.
+
+Use a distribution package if it supplies a usable Bubblewrap. A version or `--help` check alone does not establish mount support, mount origin, or network isolation. Filesystems that do not expose a verifiable backing origin, such as overlay layouts, and executables with multiple hard links can be refused even if Bubblewrap is installed. Check `black_gravity_health.testExecutor` to see which backend was selected and why.
 
 ```bash
 sudo apt install bubblewrap    # Debian / Ubuntu
@@ -151,7 +153,7 @@ Then check, without root, whether Bubblewrap can create a user namespace:
 bwrap --unshare-user --ro-bind / / true && echo ok
 ```
 
-If it prints `ok`, skip the next step. On the verified Ubuntu 26.04.1 server, the `apparmor` package ships and loads a `bwrap` profile (`/etc/apparmor.d/bwrap-userns-restrict`) that allows user namespaces and confines the processes started by `bwrap`. Do not add the profile below where such a profile is loaded: `apparmor_parser -r` replaces any loaded profile with the same name, whatever the file name.
+If it prints `ok`, skip the next step. This check covers user namespaces only; it does not verify mount origins or private networking. On the verified Ubuntu 26.04.1 server, the `apparmor` package ships and loads a `bwrap` profile (`/etc/apparmor.d/bwrap-userns-restrict`) that allows user namespaces and confines the processes started by `bwrap`. Do not add the profile below where such a profile is loaded: `apparmor_parser -r` replaces any loaded profile with the same name, whatever the file name.
 
 Where AppArmor restricts unprivileged user namespaces and no suitable profile is loaded, an administrator can grant `userns` specifically to `/usr/bin/bwrap`. This profile uses `flags=(unconfined)`, so it does not add AppArmor confinement to `bwrap` or its children. It leaves the system-wide user-namespace policy in place:
 

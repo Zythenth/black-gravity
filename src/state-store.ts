@@ -3,7 +3,7 @@ import { groupAssignmentSchema } from './group-contract.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
 import { computeProjectId, memorySummarySchema } from './project-memory.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { z } from 'zod';
@@ -21,7 +21,7 @@ import { roleDefinitionSchema, effortSchema } from './roles.js';
 import { parseSandboxPolicySnapshot, sandboxPolicyDigest, sandboxPolicySchema, type SandboxPolicySnapshot } from './sandbox-policy.js';
 import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.js';
 import { validateStateDirectory, type ConfigurationIssue } from './config.js';
-import { readMigrationMarker, samePath } from './state-migration.js';
+import { inspectMigrationMarker, readMigrationMarker, samePath } from './state-migration.js';
 import { assertNoLinkAncestrySync, copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
 import { BOOT_UNAVAILABLE_START, currentTaskOwner, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
@@ -193,6 +193,31 @@ function extractCopyHints(raw: unknown): string[] {
     }
   }
   return hints;
+}
+
+// Deny-only evidence from a quarantined record. Knowing one path does not
+// make malformed fields (or an unreadable enclosing record) complete.
+export function snapshotBwrapEvidence(raw: unknown): { roots: string[]; complete: boolean } {
+  const roots: string[] = [];
+  if (!isRecord(raw)) return { roots, complete: false };
+  const project = isRecord(raw.project) ? raw.project : undefined;
+  const record = isRecord(raw.record) ? raw.record : undefined;
+  // A validated record without a project is handled by the normal reader.
+  // An invalid record cannot establish that an omitted project never existed.
+  let complete = Boolean(record && project);
+  const add = (value: unknown, required: boolean) => {
+    if (value === undefined && !required) return;
+    if (typeof value === 'string' && value.length <= 4096 && path.isAbsolute(value) && !value.includes('\0')) roots.push(value);
+    else complete = false;
+  };
+  add(record?.copyDirectory, false);
+  if (project) {
+    add(project.copyDirectory, true);
+    add(project.gitDirectory, true);
+    add(project.workspaceStateDirectory, false);
+    add(project.executionStateDirectory, false);
+  }
+  return { roots, complete: complete && roots.length > 0 };
 }
 
 export function copyLockName(copyDirectory: string, platform: NodeJS.Platform = process.platform): string {
@@ -626,6 +651,7 @@ export class StateStore {
     name: string,
     selfRealpath: string,
     migrationOrigin: string | undefined,
+    reportBwrapEvidence?: (raw: unknown) => void,
   ): StoredTask | undefined {
     let stat;
     try {
@@ -639,7 +665,18 @@ export class StateStore {
     }
     let text: string;
     try {
-      text = readFileSync(file, 'utf8');
+      if (!reportBwrapEvidence) text = readFileSync(file, 'utf8');
+      else {
+        const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+        try {
+          const opened = fstatSync(fd);
+          const same = (other: typeof opened) => opened.dev === other.dev && opened.ino === other.ino &&
+            opened.size === other.size && opened.ctimeMs === other.ctimeMs && opened.mtimeMs === other.mtimeMs;
+          if (!opened.isFile() || !same(stat)) throw new Error('Changed snapshot');
+          text = readFileSync(fd, 'utf8');
+          if (!same(fstatSync(fd)) || !same(lstatSync(file))) throw new Error('Changed snapshot');
+        } finally { closeSync(fd); }
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new SnapshotRejection('unreadable', 'Invalid persisted task: ' + name);
@@ -651,6 +688,7 @@ export class StateStore {
     } catch {
       throw new SnapshotRejection('invalid-snapshot', 'Invalid persisted task: ' + name, fingerprint);
     }
+    reportBwrapEvidence?.(parsed);
     const copyHints = extractCopyHints(parsed);
     let data: z.infer<typeof snapshotSchema>;
     try {
@@ -792,6 +830,58 @@ export class StateStore {
       tasks: tasks.sort((a, b) => a.record.createdAt.localeCompare(b.record.createdAt)),
       quarantined: quarantined.sort((a, b) => a.taskId.localeCompare(b.taskId)),
     };
+  }
+
+  readBwrapInventory(): { roots: string[]; complete: boolean } {
+    const roots = new Set([this.directory]);
+    let complete = true;
+    try {
+      const before = lstatSync(this.directory, { bigint: true });
+      if (!before.isDirectory() || before.isSymbolicLink()) return { roots: [...roots], complete: false };
+      const root = realpathSync.native(this.directory);
+      const migration = inspectMigrationMarker(this.directory);
+      const origin = migration.kind === 'verified' ? migration.marker.source : undefined;
+      if (origin !== undefined) roots.add(origin);
+      if (migration.kind === 'unknown') complete = false;
+      const names = () => readdirSync(this.directory).filter(name => name.endsWith('.json') &&
+        canonicalUuidSchema.safeParse(name.slice(0, -5)).success).sort();
+      const initialNames = names();
+      const observed = new Map<string, NonNullable<ReturnType<typeof lstatSync>>>();
+      for (const name of initialNames) {
+        const file = path.join(this.directory, name);
+        let evidence: ReturnType<typeof snapshotBwrapEvidence> | undefined;
+        try {
+          observed.set(name, lstatSync(file));
+          const task = this.loadSnapshotFile(file, name, root, origin, raw => { evidence = snapshotBwrapEvidence(raw); });
+          if (!task) { complete = false; continue; }
+          const { record, project } = task;
+          if (record.copyDirectory !== undefined) roots.add(record.copyDirectory);
+          if (project) {
+            roots.add(project.copyDirectory);
+            roots.add(project.gitDirectory);
+            if (project.workspaceStateDirectory !== undefined) roots.add(project.workspaceStateDirectory);
+            if (project.executionStateDirectory !== undefined) roots.add(project.executionStateDirectory);
+          }
+        } catch {
+          if (!evidence?.complete) complete = false;
+          for (const hint of evidence?.roots ?? []) roots.add(hint);
+        }
+      }
+      const after = lstatSync(this.directory, { bigint: true });
+      if (!before.isDirectory() || !after.isDirectory() || before.ino !== after.ino || before.dev !== after.dev ||
+          before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs ||
+          JSON.stringify(initialNames) !== JSON.stringify(names())) complete = false;
+      for (const [name, prior] of observed) {
+        const now = lstatSync(path.join(this.directory, name));
+        if (prior.dev !== now.dev || prior.ino !== now.ino || prior.ctimeMs !== now.ctimeMs ||
+            prior.mtimeMs !== now.mtimeMs || prior.size !== now.size) complete = false;
+      }
+      const current = inspectMigrationMarker(this.directory);
+      if (current.kind !== migration.kind ||
+          (current.kind === 'verified' && (migration.kind !== 'verified' || current.marker.source !== migration.marker.source))) complete = false;
+      if (current.kind === 'verified') roots.add(current.marker.source);
+    } catch { complete = false; }
+    return { roots: [...roots], complete };
   }
 
   private readQuarantinedForDiscard(file: string, expectedFingerprint: string, canWrite: (owner: TaskOwner) => boolean): z.infer<typeof snapshotSchema> {

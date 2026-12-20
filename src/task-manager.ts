@@ -55,7 +55,8 @@ import { comparisonModelsSchema, compareFindings, type Comparison } from './comp
 import { normalizeSandboxPolicy, resolveSandboxSelection, sandboxPolicyDigest, type SandboxPolicySnapshot } from './sandbox-policy.js';
 import { assertNoPendingMcpCustodyForCopy, executeWindowsTest, hasPendingWindowsExecutionLeases, recoverWindowsExecutions, type WindowsExecution } from './windows-executor.js';
 import { assertProcessContainerSelection, confirmProcessContainerExit, processContainerExecutor, processContainerStartSkewMs, processContainerTimeoutGraceMs, recoverProcessContainer } from './windows-processcontainer.js';
-import { detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
+import { BwrapMountHistory, verifyBwrapMounts } from './bwrap-mount-trust.js';
+import { BWRAP_EXCLUSIONS_REASON, LINUX_BWRAP_EXCLUSIONS_UNVERIFIED, canonicalBwrapExclusions, detectBubblewrap, executeLinuxTest, type BubblewrapDetection, type LinuxExecution } from './linux-executor.js';
 import { portableNodeStatus, type PortableNodeStatus } from './portable-node.js';
 import { classifyInitModel, evaluateModelProof } from './model-resolution.js';
 import { hasLinuxMountAlias, isInside, removeAbandonedTempDirectories } from './temporary-directories.js';
@@ -194,6 +195,9 @@ function maintenanceErrorCode(error: unknown): string {
 interface InternalTask extends TaskOwner { publicResponses?: Map<number, string>; messageKeys?: Set<string>; responseChars?: number; messageBufferLimited?: boolean; messageLimitReported?: boolean; record: TaskRecord; owned?: boolean; archiveAttempted?: boolean; workspacePrepared?: boolean; project?: ProjectCopy; releaseProject?: () => void; completion?: Promise<void>; child?: ChildProcessWithoutNullStreams; nativeAbort?: AbortController; executionAbort?: AbortController; timer?: NodeJS.Timeout; termination?: 'cancelled' | 'timeout'; editReceipts?: { offset: number; pending: Map<string, ReceiptEdit[]>; ambiguous: Set<string> }; nativeTest?: { nonce: string; commandLine: string; attempts: Array<{ receipt: NativeTestReceipt; output: string }>; steps: Set<number>; failure?: BridgeError };
   options: RunOptions & { processContainerSpawnedAt?: string };
   pendingOpenCodeEffort?: Effort;
+  bwrapExcludedDirectories?: readonly string[];
+  bwrapMountHistory?: BwrapMountHistory;
+  linuxAutoFallback?: { exclusions: readonly string[]; history: BwrapMountHistory };
   unpublished?: true;
 }
 // Only an orderly shutdown in this process can attest to a closed manager without a process exit.
@@ -326,7 +330,9 @@ export class TaskManager {
   get executorProviders(): readonly [string, ...string[]] {
     return Object.freeze([...this.executors.keys()] as [string, ...string[]]);
   }
-  private readonly linuxBwrapStatus?: BubblewrapDetection;
+  private readonly linuxBwrapOverride?: BubblewrapDetection;
+  private readonly linuxBwrapKnownRoots = new Set<string>();
+  private readonly linuxBwrapMountHistory = new BwrapMountHistory();
   private readonly agyProjectsDirectory: string;
   private readonly creatingAgyProjects = new Set<string>();
   private readonly cleanupPlatform: NodeJS.Platform;
@@ -370,15 +376,7 @@ export class TaskManager {
         unavailableReason: entry.unavailableReason,
       });
     }
-    if (runtimeOptions?.linuxBwrapDetection) {
-      this.linuxBwrapStatus = runtimeOptions.linuxBwrapDetection;
-    } else if (process.platform === 'win32') {
-      if (config.testExecutor === 'linux-bwrap') {
-        this.linuxBwrapStatus = { available: false, code: 'LINUX_BWRAP_MISSING', reason: 'unsupported-platform' };
-      }
-    } else if (process.platform === 'linux' || config.testExecutor === 'linux-bwrap') {
-      this.linuxBwrapStatus = detectBubblewrap();
-    }
+    this.linuxBwrapOverride = runtimeOptions?.linuxBwrapDetection;
     this.events = new EventStore(config.eventBufferSize, taskId => this.persist(taskId));
 
     if (config.stateDirectoryInvalid) {
@@ -405,6 +403,49 @@ export class TaskManager {
     }
 
     this.degraded = false;
+    if (process.platform === 'linux' && !this.linuxBwrapOverride) this.currentLinuxBwrapStatus();
+  }
+
+  private linuxBwrapExclusions(active?: ProjectCopy, frozen: readonly string[] = []): string[] | undefined {
+    // Read the raw inventory independently of health/quarantine presentation.
+    // In particular, an owned task does not hide an incomplete disk snapshot.
+    if (!this.stateStore || this.degraded) return undefined;
+    const inventory = this.stateStore.readBwrapInventory();
+    const roots = new Set([this.config.stateDirectory, ...frozen, ...this.linuxBwrapKnownRoots, ...inventory.roots]);
+    const addProject = (project: ProjectCopy) => {
+      roots.add(project.copyDirectory);
+      roots.add(project.gitDirectory);
+      if (project.workspaceStateDirectory !== undefined) roots.add(project.workspaceStateDirectory);
+      if (project.executionStateDirectory !== undefined) roots.add(project.executionStateDirectory);
+    };
+    if (active) addProject(active);
+    // Includes retained and recovered snapshots, queued tasks, and projects
+    // assigned during preparation. A status alone does not prove removal.
+    for (const { record, project, bwrapExcludedDirectories } of this.tasks.values()) {
+      if (project) addProject(project);
+      if (record.copyDirectory !== undefined) roots.add(record.copyDirectory);
+      if (!terminal.has(record.status)) {
+        for (const previous of bwrapExcludedDirectories ?? []) roots.add(previous);
+      }
+    }
+    // Remember both lexical and verified canonical deny-only paths in this
+    // process, even when a different source makes this inventory incomplete.
+    let complete = inventory.complete;
+    for (const root of roots) {
+      if (path.isAbsolute(root) && !root.includes('\0')) this.linuxBwrapKnownRoots.add(root);
+      const canonical = canonicalBwrapExclusions([root]);
+      if (!canonical) { complete = false; continue; }
+      for (const location of canonical) this.linuxBwrapKnownRoots.add(location);
+    }
+    return complete ? [...this.linuxBwrapKnownRoots] : undefined;
+  }
+
+  private verifyLinuxBwrapExclusions(active: ProjectCopy | undefined, frozen: readonly string[] | undefined, history: BwrapMountHistory): string[] {
+    const exclusions = this.linuxBwrapExclusions(active, frozen);
+    if (!exclusions || verifyBwrapMounts([], exclusions, { history }).kind !== 'verified') {
+      throw new BridgeError(LINUX_BWRAP_EXCLUSIONS_UNVERIFIED, BWRAP_EXCLUSIONS_REASON);
+    }
+    return exclusions;
   }
 
   private initialExecutionIdentity(model: string | undefined, effort: Effort | undefined, executor: ExecutionAdapter = this.executor): ExecutionIdentity {
@@ -1410,17 +1451,54 @@ export class TaskManager {
   }
   windowsRuntimeStatus(): Promise<PortableNodeStatus> { return portableNodeStatus(this.config.windowsNodeRuntime, this.config.windowsNodeCacheDirectory, undefined, { cacheDirectoryInvalid: this.config.windowsNodeCacheDirectoryInvalid, passive: true }); }
   antiAiCraftStatus(): Promise<CraftStatus> { return craftStatus(this.config); }
-  private effectiveTestExecutor(): TestExecutor {
-    if (!this.config.testExecutorExplicit && this.config.testExecutor === 'agy' && this.linuxBwrapStatus?.available) {
+  private currentLinuxBwrapStatus(): BubblewrapDetection | undefined {
+    const history = this.linuxBwrapMountHistory;
+    if (process.platform !== 'linux') {
+      return this.linuxBwrapOverride ?? (this.config.testExecutor === 'linux-bwrap' ? detectBubblewrap() : undefined);
+    }
+    if (this.degraded) return { available: false, code: LINUX_BWRAP_EXCLUSIONS_UNVERIFIED, reason: BWRAP_EXCLUSIONS_REASON };
+    // With an explicitly selected executor, a known negative result cannot
+    // authorize a probe, a launch, or a switch to another backend.
+    if (this.config.testExecutorExplicit && this.linuxBwrapOverride?.available === false) return this.linuxBwrapOverride;
+    const exclusions = this.linuxBwrapExclusions();
+    if (!exclusions || verifyBwrapMounts([], exclusions, { history }).kind !== 'verified') {
+      return { available: false, code: LINUX_BWRAP_EXCLUSIONS_UNVERIFIED, reason: BWRAP_EXCLUSIONS_REASON };
+    }
+    return this.linuxBwrapOverride ?? detectBubblewrap({
+      untrustedDirectories: exclusions, mountHistory: history, collectExclusions: () => this.linuxBwrapExclusions(),
+    });
+  }
+  private canFallbackFromLinuxBwrap(detection: BubblewrapDetection | undefined): boolean {
+    return !!detection && !detection.available &&
+      (detection.code === 'LINUX_BWRAP_MISSING' || detection.code === 'LINUX_USER_NAMESPACES_BLOCKED');
+  }
+
+  private verifyLinuxAutoFallback(frozen: NonNullable<InternalTask['linuxAutoFallback']>, active?: ProjectCopy): NonNullable<InternalTask['linuxAutoFallback']> {
+    const { history } = frozen;
+    const exclusions = this.verifyLinuxBwrapExclusions(active, frozen.exclusions, history);
+    const detection = this.linuxBwrapOverride ?? detectBubblewrap({
+      untrustedDirectories: exclusions, mountHistory: history, collectExclusions: () => this.linuxBwrapExclusions(active, exclusions),
+    });
+    if (!this.canFallbackFromLinuxBwrap(detection)) {
+      throw new BridgeError(detection.available ? 'TEST_EXECUTOR_CHANGED' : detection.code ?? 'TEST_EXECUTOR_CHANGED',
+        detection.reason ?? 'Linux test executor selection changed; start the test again');
+    }
+    return { exclusions, history };
+  }
+
+  private effectiveTestExecutor(linuxBwrap: BubblewrapDetection | undefined): TestExecutor {
+    if (!this.config.testExecutorExplicit && this.config.testExecutor === 'agy' && linuxBwrap &&
+        !this.canFallbackFromLinuxBwrap(linuxBwrap)) {
       return 'linux-bwrap';
     }
     return this.config.testExecutor;
   }
   testExecutorStatus(): { selected: TestExecutor; explicit: boolean; linuxBwrap?: BubblewrapDetection } {
+    const linuxBwrap = this.currentLinuxBwrapStatus();
     return {
-      selected: this.effectiveTestExecutor(),
+      selected: this.effectiveTestExecutor(linuxBwrap),
       explicit: this.config.testExecutorExplicit,
-      ...(this.linuxBwrapStatus ? { linuxBwrap: { ...this.linuxBwrapStatus } } : {}),
+      ...(linuxBwrap ? { linuxBwrap: { ...linuxBwrap } } : {}),
     };
   }
 
@@ -1535,7 +1613,7 @@ export class TaskManager {
     return this.run(options, resumeTaskId);
   }
 
-  async run(options: RunOptions, resumeTaskId?: string): Promise<TaskRecord> {
+  async run(options: RunOptions, resumeTaskId?: string, linuxAutoFallback?: InternalTask['linuxAutoFallback']): Promise<TaskRecord> {
     this.assertStateDirectoryUsable();
     options = { ...options };
     delete options.resumeFromTaskId;
@@ -2020,7 +2098,8 @@ export class TaskManager {
         : undefined;
       transientProjectRelease?.();
       transientProjectRelease = undefined;
-      return this.enqueueTask({ record, ...this.taskOwner, owned: true, unpublished: true, options: { ...options, provider: executor.identity.provider, model: model ?? null, role, acceptanceCriteria, workingDirectory, timeoutSeconds, mode }, project: initialProject });
+      if (linuxAutoFallback) linuxAutoFallback = this.verifyLinuxAutoFallback(linuxAutoFallback, initialProject);
+      return this.enqueueTask({ record, ...this.taskOwner, owned: true, unpublished: true, linuxAutoFallback, options: { ...options, provider: executor.identity.provider, model: model ?? null, role, acceptanceCriteria, workingDirectory, timeoutSeconds, mode }, project: initialProject });
     } finally { transientProjectRelease?.(); releaseRegistry(); }
   }
 
@@ -2652,7 +2731,16 @@ export class TaskManager {
     if (!Number.isInteger(retries) || retries < 0 || retries > 3) throw new BridgeError('INVALID_TEST_COMMAND', 'retries must be between 0 and 3');
     const task = this.status(taskId);
     if (!task.sessionId || task.mode === 'read-only') throw new BridgeError('TASK_NOT_READY', 'Tests require a completed write task with a CLI conversation');
-    const executor = this.effectiveTestExecutor();
+    const mountHistory = this.linuxBwrapMountHistory;
+    const linuxBwrap = this.currentLinuxBwrapStatus();
+    const executor = this.effectiveTestExecutor(linuxBwrap);
+    const automaticLinuxFallback = process.platform === 'linux' && !this.config.testExecutorExplicit &&
+      executor === 'agy' && this.canFallbackFromLinuxBwrap(linuxBwrap);
+    const frozenFallback = automaticLinuxFallback ? this.verifyLinuxAutoFallback({ exclusions: [], history: mountHistory }) : undefined;
+    if (executor === 'linux-bwrap' && (linuxBwrap?.code === LINUX_BWRAP_EXCLUSIONS_UNVERIFIED ||
+        (this.config.testExecutorExplicit && this.linuxBwrapOverride?.available === false))) {
+      throw new BridgeError(linuxBwrap?.code ?? 'LINUX_BWRAP_MISSING', linuxBwrap?.reason ?? 'Bubblewrap is unavailable');
+    }
     const internal = this.tasks.get(taskId);
     if (executor === 'windows-processcontainer' && internal?.project) await this.recoverLpacBeforeProcessContainer(internal.project);
     if (executor === 'windows-lpac' && this.isPrePrepWindowsLocalFailure(internal)) {
@@ -2670,18 +2758,11 @@ export class TaskManager {
       if (preview.sha256 !== expectedSha256) throw new BridgeError('REVIEW_CHANGED', 'Preview the current patch before starting tests');
     }
     if (isLocalTestBackend(executor)) {
-      if (executor === 'linux-bwrap') {
-        const detection = this.linuxBwrapStatus ?? (process.platform === 'win32'
-          ? { available: false, code: 'LINUX_BWRAP_MISSING', reason: 'unsupported-platform' }
-          : detectBubblewrap());
-        if (!detection.available) {
-          throw new BridgeError(detection.code ?? 'LINUX_BWRAP_MISSING', detection.reason ?? 'Bubblewrap is unavailable');
-        }
-      }
-      return this.queueLocalTest(executor, taskId, task, expectedSha256, command, retries, timeoutSeconds, sandbox);
+      return this.queueLocalTest(executor, taskId, task, expectedSha256, command, retries, timeoutSeconds, sandbox, mountHistory);
     }
     if (task.agentPolicy) throw new BridgeError('POLICY_TEST_EXECUTOR_UNAVAILABLE', 'Tasks with an enforced tool policy require the bridge Windows LPAC executor for direct tests; native terminal access is not granted by this policy');
     if (sandbox !== undefined) throw new BridgeError('SANDBOX_PERMISSIONS_UNSUPPORTED', 'Per-test sandbox permissions require the Windows LPAC executor');
+    const checkedFallback = frozenFallback ? this.verifyLinuxAutoFallback(frozenFallback, this.tasks.get(taskId)?.project) : undefined;
     return this.run(
       {
         prompt: 'Run the requested tests in the native sandbox.',
@@ -2692,6 +2773,7 @@ export class TaskManager {
         nativeTest: { ...command, expectedSha256, maxAttempts: retries + 1 },
       },
       taskId,
+      checkedFallback,
     );
   }
 
@@ -2803,7 +2885,7 @@ export class TaskManager {
     return current;
   }
 
-  private async queueLocalTest(backend: LocalTestBackend, sourceTaskId: string, source: TaskRecord, expectedSha256: string, command: TestCommand, retries: number, timeoutSeconds: number, sandbox: unknown): Promise<TaskRecord> {
+  private async queueLocalTest(backend: LocalTestBackend, sourceTaskId: string, source: TaskRecord, expectedSha256: string, command: TestCommand, retries: number, timeoutSeconds: number, sandbox: unknown, mountHistory: BwrapMountHistory): Promise<TaskRecord> {
     assertAntiAiCraftDirectoryUsable(this.config);
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 86400) {
       throw new BridgeError('INVALID_TIMEOUT', 'timeoutSeconds must be between 1 and 86400');
@@ -2828,10 +2910,32 @@ export class TaskManager {
         return await this.queueWindowsPrePrepRetryUnderLock(sourceTaskId, backend, nativeTest, timeoutSeconds);
       }
       let target = this.localTestSource(sourceTaskId);
+      let bwrapExcludedDirectories: readonly string[] | undefined;
+      const admitLinuxBwrap = (project: ProjectCopy) => {
+        if (backend !== 'linux-bwrap') return;
+        // Only a Linux host has mount origins to freeze. Elsewhere discovery
+        // refuses the backend; an injected result cannot authorize a launch.
+        if (process.platform === 'linux') {
+          bwrapExcludedDirectories = this.verifyLinuxBwrapExclusions(project, bwrapExcludedDirectories, mountHistory);
+        }
+        const detection = this.linuxBwrapOverride ?? detectBubblewrap({
+          untrustedDirectories: bwrapExcludedDirectories, mountHistory,
+          requireNetworkIsolation: !selection.network,
+          collectExclusions: () => {
+            const latest = this.linuxBwrapExclusions(project, bwrapExcludedDirectories);
+            if (latest) bwrapExcludedDirectories = latest;
+            return latest;
+          },
+        });
+        if (!detection.available) {
+          throw new BridgeError(detection.code ?? 'LINUX_BWRAP_MISSING', detection.reason ?? 'Bubblewrap is unavailable');
+        }
+      };
       const agyProject = retries > 0
         ? await this.admitAgyProject(target.sourceExecutor, target.current.record.workingDirectory, true, target.current.record.agyProject)
         : target.current.record.agyProject;
       target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
+      admitLinuxBwrap(target.project);
       if (target.isLocalExecutorFailure && backend === 'windows-lpac') {
         await recoverWindowsExecutions(this.config.stateDirectory, { requireIdle: true });
         target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
@@ -2841,7 +2945,10 @@ export class TaskManager {
           terminal.has(candidate.record.status) && candidate.record.taskId !== sourceTaskId && !this.hasPendingInbox(candidate.record));
         const allCandidates = [...otherCandidates, ...(!this.hasPendingInbox(target.current.record) ? [target.current] : [])];
         const evicted = await this.makeRetentionSlot(allCandidates, sourceTaskId, undefined, expectedSha256);
-        if (evicted !== sourceTaskId) target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
+        if (evicted !== sourceTaskId) {
+          target = await this.revalidateLocalTestSource(sourceTaskId, expectedSha256);
+          admitLinuxBwrap(target.project);
+        }
       }
       const { current, project, sourceExecutor } = target;
       const isAgyExecutor = sourceExecutor instanceof AgyExecutionAdapter;
@@ -2858,7 +2965,7 @@ export class TaskManager {
       const options: RunOptions = { parentTaskId: current.record.taskId, ...(project.archiveSha256 ? { parentArchiveSha256: project.archiveSha256 } : {}), group: structuredClone(current.record.group), memory: structuredClone(current.options.memory), memorySnapshots: structuredClone(current.options.memorySnapshots), craft: current.options.craft, deliveryMode: record.deliveryMode, providedSkills: record.providedSkills, prompt: record.prompt, workingDirectory: record.workingDirectory, sessionId: record.sessionId,
         agentPolicy: record.agentPolicy, model: record.model, effort: record.effort, timeoutSeconds, mode: 'write', role: record.role, roleDefinition: record.roleDefinition,
         acceptanceCriteria: record.acceptanceCriteria, nativeTest };
-      return this.enqueueTask({ record, options, ...this.taskOwner, owned: true, unpublished: true, project: this.cloneProject(project, { archivedAt: undefined, archiveSha256: undefined }) }, backend);
+      return this.enqueueTask({ record, options, ...this.taskOwner, owned: true, unpublished: true, bwrapExcludedDirectories, bwrapMountHistory: bwrapExcludedDirectories ? mountHistory : undefined, project: this.cloneProject(project, { archivedAt: undefined, archiveSha256: undefined }) }, backend);
     } finally { releaseRegistry(); }
   }
 
@@ -5113,12 +5220,26 @@ export class TaskManager {
         });
       }
       if (request.backend === 'linux-bwrap') {
+        if (!task.bwrapExcludedDirectories || !task.bwrapMountHistory) {
+          throw new BridgeError(LINUX_BWRAP_EXCLUSIONS_UNVERIFIED, BWRAP_EXCLUSIONS_REASON);
+        }
+        this.refresh(false);
+        // Keep previously verified paths across all attempts, including retries
+        // after a workspace restore or a change to the retained snapshots.
+        task.bwrapExcludedDirectories = this.verifyLinuxBwrapExclusions(task.project, task.bwrapExcludedDirectories, task.bwrapMountHistory);
         return await executeLinuxTest({ executable: request.executable, args: request.args }, task.project.copyDirectory, {
           timeoutSeconds, maxFiles: this.config.maxCopyFiles,
-          mode: task.record.mode, stateDirectory: this.config.stateDirectory,
+          mode: task.record.mode, stateDirectory: this.config.stateDirectory, gitDirectory: task.project.gitDirectory,
           protectedPaths,
           sandbox: request.sandbox, signal: controller.signal,
-          detection: this.linuxBwrapStatus,
+          detection: this.linuxBwrapOverride,
+          bwrapExcludedDirectories: task.bwrapExcludedDirectories, mountHistory: task.bwrapMountHistory,
+          collectBwrapExclusions: () => {
+            if (!task.project || !task.bwrapExcludedDirectories) return undefined;
+            const latest = this.linuxBwrapExclusions(task.project, task.bwrapExcludedDirectories);
+            if (latest) task.bwrapExcludedDirectories = latest;
+            return latest;
+          },
           onProcess,
         });
       }
@@ -5633,6 +5754,9 @@ export class TaskManager {
           spawnWorkingDirectory: project.copyDirectory,
           readOnlyPolicy: mode === 'read-only' ? project.executionPolicy : undefined,
           beforeSpawn: () => this.withAgyProjectLock(record.workingDirectory, () => {
+            if (task.linuxAutoFallback) {
+              task.linuxAutoFallback = this.verifyLinuxAutoFallback(task.linuxAutoFallback, task.project);
+            }
             const check = this.agyProjectCheck(record.workingDirectory);
             const plan = planAgyProjectLaunch({
               ...check,
@@ -5790,6 +5914,9 @@ export class TaskManager {
         };
         let executionThrew = false;
         try {
+          if (task.linuxAutoFallback) {
+            task.linuxAutoFallback = this.verifyLinuxAutoFallback(task.linuxAutoFallback, task.project);
+          }
           result = await executor.execute(request, hooks);
         } catch (error) {
           executionThrew = true;

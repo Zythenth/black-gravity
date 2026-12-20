@@ -2235,7 +2235,7 @@ test('detectBubblewrap skips untrusted PATH candidates and refuses bwrapPath ins
     });
     assert.equal(plain.available, true);
     assert.equal(plain.path, path.join(aliasBin, 'bwrap'));
-    assert.deepEqual(calledFiles, [path.join(aliasBin, 'bwrap'), path.join(aliasBin, 'bwrap')]);
+    assert.deepEqual(calledFiles, [path.join(aliasBin, 'bwrap'), path.join(aliasBin, 'bwrap'), path.join(aliasBin, 'bwrap')]);
     assert.equal(resolveTrustedBwrap(path.join(aliasBin, 'bwrap'), copy), realBwrap);
     assert.equal(resolveTrustedBwrap(copyBwrap, copy), undefined);
   } finally {

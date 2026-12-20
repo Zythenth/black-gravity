@@ -119,7 +119,7 @@ agy mcp add black-gravity -- node "$server"
 
 ### OpenCode como executor delegado de escrita
 
-O OpenCode 2.4.3 pode remover worktrees Git com a permissão de edição de arquivos. O bridge nega edições na raiz da worktree. Os dois modos de execução e a consulta ao catálogo exigem Linux com Bubblewrap funcional e namespaces de usuário sem privilégios. Windows e macOS recusam a execução delegada do OpenCode até que exista contenção adequada. O `agy` continua disponível quando a contenção do OpenCode não está disponível.
+O OpenCode 2.4.3 pode remover worktrees Git com a permissão de edição de arquivos. O bridge nega edições na raiz da worktree. Os dois modos de execução e a consulta ao catálogo exigem Linux com Bubblewrap funcional e namespaces de usuário sem privilégios. O OpenCode verifica o sandbox isolado diretamente, sem exigir a sonda de rede compartilhada do executor de testes. Windows e macOS recusam a execução delegada do OpenCode até que exista contenção adequada. O `agy` continua disponível quando a contenção do OpenCode não está disponível.
 
 O bridge usa uma configuração privada com regras fixas para ferramentas de arquivo, sem servidores MCP ou plugins do projeto ou da configuração global. As conexões de conta armazenadas pelo próprio OpenCode podem ser reutilizadas. Um provedor definido apenas na configuração global do OpenCode do usuário não está disponível para escrita delegada. O modelo informado explicitamente, salvo ou herdado de uma retomada precisa constar no catálogo executado sob contenção (`models --standalone`) antes que a tarefa seja aceita (`MODEL_NOT_AVAILABLE` se estiver ausente).
 
@@ -135,11 +135,13 @@ Mantenha o projeto, o estado do bridge e os dados nativos em diretórios separad
 
 ### Executor de testes Linux Bubblewrap (`linux-bwrap`)
 
-Quando `BRIDGE_TEST_EXECUTOR` não está definido no Linux, `black_gravity_test` usa `linux-bwrap` apenas se a detecção inicial encontrar o `bwrap` e aprovar o teste de user namespace; caso contrário permanece em `agy` (também selecionável explicitamente com `BRIDGE_TEST_EXECUTOR=agy`).
+Quando `BRIDGE_TEST_EXECUTOR` não está definido no Linux, `black_gravity_test` usa `linux-bwrap` se um binário confiável passar na sonda dos namespaces básicos. Permanece em `agy` se o binário estiver de fato ausente ou se a sonda básica falhar de forma conclusiva. O teste é recusado se não for possível verificar o binário, a origem da montagem ou o inventário de caminhos excluídos. O bridge verifica a identidade dos diretórios além de seus nomes e retém evidências conflitantes sobre montagens até reiniciar. Para selecionar `agy` explicitamente, use `BRIDGE_TEST_EXECUTOR=agy`.
 
 O prazo dos testes nativos inclui o preparo. Para uma tarefa do `agy` cujo processo fechou no prazo, a limpeza não gera `timeout`: a tarefa pode terminar cerca de 16 segundos depois do prazo enquanto confirma a limpeza. Se a confirmação falhar, o motivo aparece em `process.cleanup` e, quando a prévia for bloqueada, na mensagem de `PROCESS_CLEANUP_UNVERIFIED`.
 
-Use o pacote da distribuição se ele fornecer uma versão funcional do Bubblewrap. Consultar a versão ou `--help` não basta para confirmar o suporte à montagem. Sem Bubblewrap funcionando, `black_gravity_test` permanece em `agy` quando `BRIDGE_TEST_EXECUTOR` não está definido.
+Um teste com rede desativada também exige um namespace de rede funcional. Uma falha específica de rede retorna `LINUX_NETWORK_NAMESPACE_BLOCKED`. Uma falha do namespace de usuário durante essa sonda tem diagnóstico próprio. Nenhuma delas muda o executor para `agy` nem compartilha a rede do host. Só os testes que solicitarem acesso à rede dentro dos limites da política podem usar a rede compartilhada.
+
+Use o pacote da distribuição se ele fornecer uma versão funcional do Bubblewrap. Consultar a versão ou `--help` não basta para confirmar o suporte e a origem da montagem ou o isolamento de rede. Uma origem de armazenamento não verificável, como em layouts overlay, ou um executável com múltiplos hard links pode ser recusado mesmo com o Bubblewrap instalado. Consulte `black_gravity_health.testExecutor` para ver o executor selecionado e o motivo.
 
 ```bash
 sudo apt install bubblewrap    # Debian / Ubuntu
@@ -153,7 +155,7 @@ Depois confira, sem root, se o Bubblewrap consegue criar um user namespace:
 bwrap --unshare-user --ro-bind / / true && echo ok
 ```
 
-Se aparecer `ok`, pule o próximo passo. No servidor Ubuntu 26.04.1 verificado, o pacote `apparmor` traz e carrega um perfil `bwrap` (`/etc/apparmor.d/bwrap-userns-restrict`) que permite user namespaces e confina os processos iniciados pelo `bwrap`. Não adicione o perfil abaixo onde um perfil assim estiver carregado: `apparmor_parser -r` substitui qualquer perfil carregado com o mesmo nome, seja qual for o nome do arquivo.
+Se aparecer `ok`, pule o próximo passo. Essa verificação cobre apenas namespaces de usuário; não confirma a origem das montagens nem a rede privada. No servidor Ubuntu 26.04.1 verificado, o pacote `apparmor` traz e carrega um perfil `bwrap` (`/etc/apparmor.d/bwrap-userns-restrict`) que permite user namespaces e confina os processos iniciados pelo `bwrap`. Não adicione o perfil abaixo onde um perfil assim estiver carregado: `apparmor_parser -r` substitui qualquer perfil carregado com o mesmo nome, seja qual for o nome do arquivo.
 
 Onde o AppArmor restringe namespaces de usuário sem privilégios e não há um perfil adequado carregado, um administrador pode conceder `userns` especificamente a `/usr/bin/bwrap`. Este perfil usa `flags=(unconfined)`, portanto não adiciona confinamento do AppArmor ao `bwrap` nem aos seus processos filhos. A política de namespaces de usuário do sistema permanece em vigor:
 

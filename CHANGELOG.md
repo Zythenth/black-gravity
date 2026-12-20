@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Linux test admission distinguishes a failed network namespace from a failed basic Bubblewrap probe. Network-disabled tests refuse when network isolation is unavailable; tests explicitly authorized to share networking can still use the filesystem and process sandbox. Discovery checks the binary’s mount origin and refuses on an incomplete snapshot or migration inventory. The same bridge instance preserves verified exclusion origins across health checks, admissions and retries, remembers contradictions, and rechecks automatic fallback before launch. Directory and mount identities, not path spellings alone, establish separation. Ambiguous backing layers, hard-linked executables and incomplete migration markers fail closed. An isolated user-namespace refusal has its own diagnostic and cannot authorize a switch. Delegated OpenCode keeps its independent isolated probe without a shared-network prerequisite.
+
 - Group peer messages retry while a target copy is being prepared. Definitive delivery failures and exhausted retries pause the group; resuming retries the same input ID. Group status, receipts and task events show delivery failures without exposing message bodies.
 
 - Windows process cleanup shares a 15-second `taskkill` budget across all targets in each reconciliation. Cleanup still depends on a valid process listing. ProcessContainer reports the last observed step and elapsed time when PowerShell fails while checking system Node.js.
