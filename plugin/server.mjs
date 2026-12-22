@@ -43589,7 +43589,7 @@ function parseMounts(raw) {
     const decode3 = (input2) => input2.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
     const root = decode3(encodedRoot), point = decode3(encodedPoint);
     const filesystem = fields2[separator + 1], source = fields2[separator + 2];
-    if (!isName(root) || !isName(point) || !filesystem || !source)
+    if (!isName(root) && !(filesystem === "nsfs" && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot)) || !isName(point) || !filesystem || !source)
       return unproved();
     mounts.set(id2, { id: id2, parent, device, root, point, filesystem, source });
   }

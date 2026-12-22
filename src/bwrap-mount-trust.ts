@@ -103,7 +103,9 @@ function parseMounts(raw: string): Map<string, Mount> {
     const decode = (input: string) => input.replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(parseInt(code, 8)));
     const root = decode(encodedRoot), point = decode(encodedPoint);
     const filesystem = fields[separator + 1], source = fields[separator + 2];
-    if (!isName(root) || !isName(point) || !filesystem || !source) return unproved();
+    // nsfs prints a namespace identifier instead of an escaped path.
+    if ((!isName(root) && !(filesystem === 'nsfs' && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot))) ||
+        !isName(point) || !filesystem || !source) return unproved();
     mounts.set(id, { id, parent, device, root, point, filesystem, source });
   }
   for (const mount of mounts.values()) {

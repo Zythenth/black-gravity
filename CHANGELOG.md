@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Unrelated Linux namespace mounts no longer prevent Bubblewrap from verifying the mount inventory.
+
 - Group reads retry when a concurrent update replaces the state file during inspection. If the file keeps changing, server reads report `STATE_BUSY` and `wait --group` retries until its deadline.
 
 - The bridge checks available disk space before work starts, records verified completion before publishing its final task status, and recovers abandoned empty copy locks without taking a live owner's lock. Servers sharing state now serialize maintenance.
