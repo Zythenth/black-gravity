@@ -121,9 +121,14 @@ function createFileReader<T>(
         const code = (error as NodeJS.ErrnoException).code;
         return code === 'ENOENT' ? { status: 'missing' } : { status: 'invalid' };
       }
-      if (stat.isSymbolicLink() || !stat.isFile() || (requireSingleLink && stat.nlink !== 1n) || stat.size > maxBytes) {
+      if (
+        stat.isSymbolicLink() || !stat.isFile() ||
+        (requireSingleLink && stat.nlink !== 1n && stat.nlink !== 0n) || stat.size > maxBytes
+      ) {
         return { status: 'invalid' };
       }
+      // An atomic replacement can detach the inode observed by lstat.
+      if (requireSingleLink && stat.nlink === 0n) return { status: 'transient' };
       const key = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
       if (key !== lastKey || !current) {
         try {

@@ -31,6 +31,7 @@
   ["fixed-workspace-migration", 12023, 8252],
   ["fixed-workspace-review-fixes", 54342, 308404],
   ["group-runtime", 18337, 58864],
+  ["group-state-read", 1106, 3550],
   ["host-git", 40596, 47914],
   ["inbox", 30085, 160139],
   ["integration-policy", 23216, 133127],

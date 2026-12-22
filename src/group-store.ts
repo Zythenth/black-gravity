@@ -7,6 +7,9 @@ import { StateStore, replaceStateFile } from './state-store.js';
 import { coordinationErrorFields, groupRecordSchema, groupDefinitionSha256, type GroupRecord } from './group-contract.js';
 import { groupReadiness } from './task-groups.js';
 
+const GROUP_FILE_LIMIT = 5 * 1024 * 1024;
+const GROUP_STAT_ATTEMPTS = 4;
+
 type GroupStateCheck = 'lstat' | 'unsafe-file' | 'read' | 'json' | 'schema' | 'identity' | 'checkpoint' | 'profiles' | 'readiness';
 type UnsafeFileReason = 'not-file' | 'symlink' | 'nlink' | 'size';
 
@@ -39,8 +42,14 @@ export class GroupStore {
     let check: GroupStateCheck = 'lstat';
     let reason: UnsafeFileReason | undefined;
     try {
-      const stat = lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 5 * 1024 * 1024) {
+      let stat = lstatSync(file);
+      // Atomic replacement can detach a regular inode while lstat is collecting its metadata.
+      // Never accept that inode; look up the current name and apply all checks again.
+      for (let attempt = 1; stat.isFile() && !stat.isSymbolicLink() && stat.size <= GROUP_FILE_LIMIT && stat.nlink === 0; attempt++) {
+        if (attempt === GROUP_STAT_ATTEMPTS) throw new BridgeError('STATE_BUSY', 'Group state is changing; retry the read');
+        stat = lstatSync(this.file(groupId));
+      }
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > GROUP_FILE_LIMIT) {
         check = 'unsafe-file';
         reason = stat.isSymbolicLink() ? 'symlink' : !stat.isFile() ? 'not-file' : stat.nlink !== 1 ? 'nlink' : 'size';
         throw Error('Unsafe group file');
@@ -63,6 +72,7 @@ export class GroupStore {
         Object.fromEntries(Object.entries(record.nodes).map(([key, value]) => [key, value.state])));
       return record;
     } catch (error) {
+      if (check === 'lstat' && error instanceof BridgeError && error.code === 'STATE_BUSY') throw error;
       const fields = coordinationErrorFields(error);
       if (fields.code === 'ENOENT') throw new BridgeError('GROUP_NOT_FOUND', 'Unknown group');
       const cause = { ...fields, check, ...(reason ? { reason } : {}) };

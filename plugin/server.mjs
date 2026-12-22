@@ -65536,6 +65536,8 @@ var StateStore = class {
 };
 
 // dist/src/group-store.js
+var GROUP_FILE_LIMIT = 5 * 1024 * 1024;
+var GROUP_STAT_ATTEMPTS = 4;
 var GroupStore = class {
   state;
   root;
@@ -65571,8 +65573,13 @@ var GroupStore = class {
     let check2 = "lstat";
     let reason;
     try {
-      const stat4 = lstatSync14(file3);
-      if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1 || stat4.size > 5 * 1024 * 1024) {
+      let stat4 = lstatSync14(file3);
+      for (let attempt = 1; stat4.isFile() && !stat4.isSymbolicLink() && stat4.size <= GROUP_FILE_LIMIT && stat4.nlink === 0; attempt++) {
+        if (attempt === GROUP_STAT_ATTEMPTS)
+          throw new BridgeError("STATE_BUSY", "Group state is changing; retry the read");
+        stat4 = lstatSync14(this.file(groupId));
+      }
+      if (!stat4.isFile() || stat4.isSymbolicLink() || stat4.nlink !== 1 || stat4.size > GROUP_FILE_LIMIT) {
         check2 = "unsafe-file";
         reason = stat4.isSymbolicLink() ? "symlink" : !stat4.isFile() ? "not-file" : stat4.nlink !== 1 ? "nlink" : "size";
         throw Error("Unsafe group file");
@@ -65598,6 +65605,8 @@ var GroupStore = class {
       groupReadiness({ nodes: record2.definition.jobs.map(({ key, owner, dependsOn }) => ({ key, owner, dependsOn })) }, Object.fromEntries(Object.entries(record2.nodes).map(([key, value]) => [key, value.state])));
       return record2;
     } catch (error62) {
+      if (check2 === "lstat" && error62 instanceof BridgeError && error62.code === "STATE_BUSY")
+        throw error62;
       const fields2 = coordinationErrorFields(error62);
       if (fields2.code === "ENOENT")
         throw new BridgeError("GROUP_NOT_FOUND", "Unknown group");
@@ -76559,9 +76568,11 @@ function createFileReader(file3, maxBytes, requireSingleLink, parse4) {
         const code = error62.code;
         return code === "ENOENT" ? { status: "missing" } : { status: "invalid" };
       }
-      if (stat4.isSymbolicLink() || !stat4.isFile() || requireSingleLink && stat4.nlink !== 1n || stat4.size > maxBytes) {
+      if (stat4.isSymbolicLink() || !stat4.isFile() || requireSingleLink && stat4.nlink !== 1n && stat4.nlink !== 0n || stat4.size > maxBytes) {
         return { status: "invalid" };
       }
+      if (requireSingleLink && stat4.nlink === 0n)
+        return { status: "transient" };
       const key = `${stat4.dev}:${stat4.ino}:${stat4.size}:${stat4.mtimeNs}`;
       if (key !== lastKey || !current) {
         try {

@@ -15,6 +15,8 @@ The client creates a group with a stable UUID, Git root, title and up to 32 task
 | `black_gravity_peer_receipts` | Returns compact receipts for messages between nodes. |
 | `black_gravity_workflow_result` | Returns the final summary and reference after revalidating checkpoints. |
 
+Status, list, wait and peer receipt reads retry if a concurrent update replaces the group file during inspection. If repeated updates prevent a stable lookup, retry the read after `STATE_BUSY`; do not edit the group record. Invalid group files still return `INVALID_STATE`.
+
 Example `definition` for `black_gravity_group_create`:
 
 ```json

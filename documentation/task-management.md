@@ -45,14 +45,14 @@ For `question` or `blocker`, read the message with `black_gravity_wait` on the r
 | Code | Outcome | Condition and reason |
 | --- | --- | --- |
 | `0` | `completed` | One task completed, all targets completed, or the group and all its targets completed. `reason: null`. |
-| `1` | `error` | Invalid arguments (`INVALID_ARGUMENTS`), relative or invalid state directory (`INVALID_STATE_DIRECTORY`), or three consecutive invalid file or JSON reads (`INVALID_STATE`). |
+| `1` | `error` | Invalid arguments (`INVALID_ARGUMENTS`), relative or invalid state directory (`INVALID_STATE_DIRECTORY`), or a state file that cannot be inspected safely or fails three consecutive reads or parses (`INVALID_STATE`). |
 | `2` | `failed` | A target failed. `reason` is a valid `error.code` or `null`. |
 | `3` | `cancelled` | A target was cancelled. `reason: null`. |
 | `4` | `timeout` | A target reached its execution timeout. `reason: null`. |
 | `5` | `question` | Public question with `sequence > after`. The target's `cursor` and `resumeAfter` take that sequence. |
 | `6` | `blocker` | Public blocker with `sequence > after`. The target's `cursor` and `resumeAfter` take that sequence. |
 | `7` | `unknown-task` | State directory or `<taskId>.json` missing (`TASK_NOT_FOUND`). |
-| `8` | `wait-deadline` | `--timeout` reached with active targets or an unfinished group, including `created` (`WAIT_DEADLINE`). Restart with the input cursor or all returned `taskId:resumeAfter` pairs. |
+| `8` | `wait-deadline` | `--timeout` reached with active targets, an unfinished group (including `created`), or repeated observations of a group file being replaced (`WAIT_DEADLINE`). Restart with the input cursor or all returned `taskId:resumeAfter` pairs. |
 | `9` | `owner-stopped` | The `ownerPid` for a still-active target is gone (`OWNER_STOPPED`). |
 | `10` | `unknown-group` | State directory or `group-<groupId>.json` missing (`GROUP_NOT_FOUND`). |
 | `11` | `group-paused` | The group is `paused` (`GROUP_PAUSED`) or `running` with its owner process gone (`OWNER_STOPPED`). |
