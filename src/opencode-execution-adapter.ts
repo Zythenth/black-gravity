@@ -4,9 +4,9 @@ import { checkDiskSpace, openCodePreparationBytes } from './disk-space.js';
  * Runs `opencode` with `--standalone` so each invocation uses an isolated server and honors adapter environment variables.
  * Write mode requires Bubblewrap and the fixed file-tool policy.
  * Never passes `--auto`, so any permission resolving to "ask" is auto-rejected in non-interactive runs and classified as
- * `EXECUTION_INCOMPLETE`. Ordinary read/glob/grep missing-path and binary-file errors inside the copy are classified as
- * bounded `toolErrors` instead of `EXECUTION_INCOMPLETE`, while permission denials, external paths, write-tool errors,
- * disallowed tools, and unclassified errors remain incomplete. Inherited `OPENCODE_*` variables are stripped,
+ * `EXECUTION_INCOMPLETE`. Ordinary read/glob/grep missing-path, non-directory, binary, media-limit, and offset errors
+ * inside the copy are classified as bounded `toolErrors` instead of `EXECUTION_INCOMPLETE`, while permission denials,
+ * external paths, write-tool errors, disallowed tools, and unclassified errors remain incomplete. Inherited `OPENCODE_*` variables are stripped,
  * project/Claude configs are neutralized via the `OPENCODE_*` environment variables constructed below, and formatters and
  * language servers are disabled in both modes.
  */
@@ -555,45 +555,132 @@ function classifyProviderError(errType: string | undefined, message: string): Pr
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
-const READ_NOT_FOUND_WITH_DIR_RE = /^File not found: (.+)\n\nThe folder (.+) does not exist\. The nearest folder that does is (.+)\.$/;
-const READ_NOT_FOUND_RE = /^File not found: (.+)$/;
+const READ_NOT_FOUND_RE = /^File not found: (.+)(?:\n\nThe folder (.+)\.)?(?:\n\nDid you mean one of these\?\n([\s\S]*))?$/;
+const MISSING_FOLDER_SEPARATOR = ' does not exist. The nearest folder that does is ';
 const READ_BINARY_RE = /^Cannot read binary file: (.+)$/;
+const READ_MEDIA_LIMIT_RE = /^Media exceeds 20971520 byte ingestion limit: (.+)$/;
+const READ_NEGATIVE_OFFSET_RE = /^A negative offset only works for files, and (.+) is a directory$/;
 const SEARCH_PATH_MISSING_RE = /^Search path does not exist: (.+)$/;
+const SEARCH_NOT_DIRECTORY_RE = /^Search path is not a directory: (.+)$/;
 
-function extractReadToolError(
-  tool: string,
-  error: string,
-): { path: string; directories?: readonly [string, string] } | undefined {
+interface ReadToolError {
+  path: string;
+  directories?: readonly [string, string];
+  suggestions?: string;
+  relativePath?: 'binary' | 'other';
+  requiresRequest?: boolean;
+}
+
+function extractReadToolError(tool: string, error: string): ReadToolError | undefined {
   if (tool === 'read') {
-    const withDir = READ_NOT_FOUND_WITH_DIR_RE.exec(error);
-    if (withDir) {
-      const [, filePath, missingDir, nearestDir] = withDir;
-      if (
-        !filePath ||
-        !missingDir ||
-        !nearestDir ||
-        CONTROL_CHAR_RE.test(filePath) ||
-        CONTROL_CHAR_RE.test(missingDir) ||
-        CONTROL_CHAR_RE.test(nearestDir)
-      ) {
-        return undefined;
+    const notFound = READ_NOT_FOUND_RE.exec(error);
+    if (notFound?.[1] !== undefined) {
+      const [, , folderParagraph, suggestions] = notFound;
+      let directories: ReadToolError['directories'];
+      if (folderParagraph !== undefined) {
+        const lastSeparatorStart = folderParagraph.length - MISSING_FOLDER_SEPARATOR.length - 1;
+        const separator = folderParagraph.lastIndexOf(MISSING_FOLDER_SEPARATOR, lastSeparatorStart);
+        if (separator <= 0) return undefined;
+        directories = [
+          folderParagraph.slice(0, separator),
+          folderParagraph.slice(separator + MISSING_FOLDER_SEPARATOR.length),
+        ];
       }
-      return { path: filePath, directories: [missingDir, nearestDir] };
+      return {
+        path: notFound[1],
+        directories,
+        suggestions,
+        requiresRequest: suggestions !== undefined,
+      };
     }
-    const single = READ_NOT_FOUND_RE.exec(error) ?? READ_BINARY_RE.exec(error);
-    if (!single?.[1] || CONTROL_CHAR_RE.test(single[1])) {
-      return undefined;
-    }
-    return { path: single[1] };
+    const binaryPath = READ_BINARY_RE.exec(error)?.[1];
+    if (binaryPath !== undefined) return { path: binaryPath, relativePath: 'binary' };
+
+    const relativePath = READ_MEDIA_LIMIT_RE.exec(error)?.[1] ?? READ_NEGATIVE_OFFSET_RE.exec(error)?.[1];
+    if (relativePath !== undefined) return { path: relativePath, relativePath: 'other', requiresRequest: true };
   }
   if (tool === 'grep' || tool === 'glob') {
-    const match = SEARCH_PATH_MISSING_RE.exec(error);
-    if (!match?.[1] || CONTROL_CHAR_RE.test(match[1])) {
-      return undefined;
+    const missingPath = SEARCH_PATH_MISSING_RE.exec(error)?.[1];
+    if (missingPath !== undefined) return { path: missingPath };
+
+    if (tool === 'glob') {
+      const notDirectory = SEARCH_NOT_DIRECTORY_RE.exec(error)?.[1];
+      if (notDirectory !== undefined) return { path: notDirectory, requiresRequest: true };
     }
-    return { path: match[1] };
   }
   return undefined;
+}
+
+function normalizeLookAlikeName(name: string): string {
+  return name.normalize('NFC').replace(/[\u00a0\u202f]/g, ' ').replace(/[\u2018\u2019]/g, "'");
+}
+
+function matchesRelativeReadPath(reportedPath: string, requestedPath: string, workingDirs: readonly string[]): boolean {
+  return workingDirs.some(directory => {
+    const reported = path.resolve(directory, reportedPath);
+    const relative = path.relative(directory, reported);
+    if (!isInsideOrEqualDirectory(reported, directory) || reportedPath !== (relative.replaceAll(path.sep, '/') || '.')) return false;
+
+    const requested = path.resolve(directory, requestedPath);
+    return path.relative(path.dirname(reported), path.dirname(requested)) === '' &&
+      normalizeLookAlikeName(path.basename(reported)) === normalizeLookAlikeName(path.basename(requested));
+  });
+}
+
+function withinEditDistance(left: string, right: string, edits: number, leftIndex = 0, rightIndex = 0): boolean {
+  if (Math.abs((left.length - leftIndex) - (right.length - rightIndex)) > edits) return false;
+
+  while (leftIndex < left.length && rightIndex < right.length && left[leftIndex] === right[rightIndex]) {
+    leftIndex += 1;
+    rightIndex += 1;
+  }
+  if (leftIndex === left.length || rightIndex === right.length) return true;
+  if (edits === 0) return false;
+
+  return withinEditDistance(left, right, edits - 1, leftIndex + 1, rightIndex + 1) ||
+    withinEditDistance(left, right, edits - 1, leftIndex + 1, rightIndex) ||
+    withinEditDistance(left, right, edits - 1, leftIndex, rightIndex + 1);
+}
+
+function nameStem(name: string): string {
+  return name.slice(0, name.length - path.extname(name).length) || name;
+}
+
+// This mirrors OpenCode v2.4.3; recheck it when the supported version changes.
+function isSimilarSuggestion(name: string, wantedName: string): boolean {
+  const candidate = name.toLowerCase();
+  const wanted = wantedName.toLowerCase();
+  if (candidate === wanted) return true;
+  if (normalizeLookAlikeName(candidate) === normalizeLookAlikeName(wanted)) return false;
+
+  const candidateStem = nameStem(candidate);
+  const wantedStem = nameStem(wanted);
+  if (candidateStem === wantedStem) return true;
+  if (wantedStem.length < 3) return false;
+  if (candidateStem.length >= 3 && (
+    candidate.includes(wanted) || wanted.includes(candidate) ||
+    candidateStem.includes(wantedStem) || wantedStem.includes(candidateStem)
+  )) {
+    return true;
+  }
+  return withinEditDistance(candidateStem, wantedStem, wantedStem.length < 5 ? 1 : 2);
+}
+
+function hasValidReadSuggestions(
+  block: string,
+  base: string,
+  wantedName: string,
+  isSafePath: (candidate: string) => boolean,
+): boolean {
+  const lines = block.split('\n', 4);
+  if (lines.length > 3 || new Set(lines).size !== lines.length) return false;
+
+  return lines.every(line => {
+    const name = path.basename(line);
+    return name !== '' && name !== '.' && name !== '..' && name !== wantedName &&
+      !line.startsWith('Permission denied:') && line === path.join(base, name) &&
+      isSafePath(line) && isSimilarSuggestion(name, wantedName);
+  });
 }
 
 export function classifyOpenCodeReadToolError(
@@ -619,32 +706,56 @@ export function classifyOpenCodeReadToolError(
     realWorkingDir = resolvedWorkingDir;
   }
 
-  const isInsideWorkingDir = (candidate: string): boolean => {
+  const workingDirs = [resolvedWorkingDir, realWorkingDir];
+  const isSafePath = (candidate: string): boolean => {
+    if (CONTROL_CHAR_RE.test(candidate)) return false;
     const resolved = path.resolve(resolvedWorkingDir, candidate);
-    return (
-      isInsideOrEqualDirectory(resolved, resolvedWorkingDir) ||
-      isInsideOrEqualDirectory(resolved, realWorkingDir)
-    );
+    return workingDirs.some(directory => isInsideOrEqualDirectory(resolved, directory));
   };
 
-  if (![extracted.path, ...(extracted.directories ?? [])].every(isInsideWorkingDir)) {
+  const requestedPaths = isRecord(input)
+    ? [input.path, input.filePath].filter(value => typeof value === 'string')
+    : [];
+  const [requestedPath, alternatePath] = requestedPaths;
+  if (alternatePath !== undefined && alternatePath !== requestedPath) return undefined;
+
+  const { path: reportedPath, relativePath, directories, suggestions, requiresRequest } = extracted;
+  if ((requiresRequest && requestedPaths.length === 0) ||
+      ![reportedPath, ...(directories ?? []), ...requestedPaths].every(isSafePath)) {
     return undefined;
   }
 
-  if (isRecord(input)) {
-    for (const field of ['path', 'filePath'] as const) {
-      const value = input[field];
-      if (typeof value === 'string') {
-        if (CONTROL_CHAR_RE.test(value) || !isInsideWorkingDir(value)) {
-          return undefined;
-        }
+  // OpenCode may expand ~/, so cwd-relative resolution cannot verify the expanded path.
+  const homeRelative = requestedPath === '~' || requestedPath?.startsWith('~/');
+  if (relativePath !== undefined) {
+    if (homeRelative && relativePath !== 'binary') return undefined;
+    if (requestedPath !== undefined && !homeRelative &&
+        !matchesRelativeReadPath(reportedPath, requestedPath, workingDirs)) return undefined;
+  } else if (requestedPath !== undefined &&
+      (requestedPath !== reportedPath || (homeRelative && directories && suggestions !== undefined))) {
+    return undefined;
+  }
+
+  if (suggestions !== undefined) {
+    let base = path.dirname(reportedPath);
+    let wantedName = path.basename(reportedPath);
+    if (directories) {
+      const [missingDir, nearestDir] = directories;
+      if (requestedPath === undefined || path.resolve(missingDir) !== missingDir ||
+          nearestDir !== path.dirname(missingDir) ||
+          !workingDirs.some(directory =>
+            isInsideOrEqualDirectory(path.dirname(path.resolve(directory, requestedPath)), missingDir))) {
+        return undefined;
       }
+      base = nearestDir;
+      wantedName = path.basename(missingDir);
     }
+    if (!hasValidReadSuggestions(suggestions, base, wantedName, isSafePath)) return undefined;
   }
 
   return {
     toolName: tool,
-    path: redactChild(extracted.path, secrets).slice(0, 1000),
+    path: redactChild(requestedPath ?? reportedPath, secrets).slice(0, 1000),
     reason: redactChild(error, secrets).slice(0, 500),
   };
 }

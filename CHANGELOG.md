@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- OpenCode records a tool error and continues the turn when `read` reports a missing file with up to three similar-name suggestions, media over the 20,971,520-byte ingestion limit, or a negative offset on a directory, or when `glob` receives a file as its search path. The path in the error must match the path the tool requested, so a message about a different file still fails the turn even if that file is in the copy. If the tool event has no requested path, previously accepted messages are handled as before and newly supported messages still fail the turn. Unexpected text around the suggestions, permission denials, and paths outside the copy still fail the turn.
+
 - Unrelated Linux namespace mounts no longer prevent Bubblewrap from verifying the mount inventory.
 
 - Group reads retry when a concurrent update replaces the state file during inspection. If the file keeps changing, server reads report `STATE_BUSY` and `wait --group` retries until its deadline.

@@ -53287,34 +53287,110 @@ function classifyProviderError(errType, message) {
   return void 0;
 }
 var CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
-var READ_NOT_FOUND_WITH_DIR_RE = /^File not found: (.+)\n\nThe folder (.+) does not exist\. The nearest folder that does is (.+)\.$/;
-var READ_NOT_FOUND_RE = /^File not found: (.+)$/;
+var READ_NOT_FOUND_RE = /^File not found: (.+)(?:\n\nThe folder (.+)\.)?(?:\n\nDid you mean one of these\?\n([\s\S]*))?$/;
+var MISSING_FOLDER_SEPARATOR = " does not exist. The nearest folder that does is ";
 var READ_BINARY_RE = /^Cannot read binary file: (.+)$/;
+var READ_MEDIA_LIMIT_RE = /^Media exceeds 20971520 byte ingestion limit: (.+)$/;
+var READ_NEGATIVE_OFFSET_RE = /^A negative offset only works for files, and (.+) is a directory$/;
 var SEARCH_PATH_MISSING_RE = /^Search path does not exist: (.+)$/;
+var SEARCH_NOT_DIRECTORY_RE = /^Search path is not a directory: (.+)$/;
 function extractReadToolError(tool, error62) {
   if (tool === "read") {
-    const withDir = READ_NOT_FOUND_WITH_DIR_RE.exec(error62);
-    if (withDir) {
-      const [, filePath, missingDir, nearestDir] = withDir;
-      if (!filePath || !missingDir || !nearestDir || CONTROL_CHAR_RE.test(filePath) || CONTROL_CHAR_RE.test(missingDir) || CONTROL_CHAR_RE.test(nearestDir)) {
-        return void 0;
+    const notFound = READ_NOT_FOUND_RE.exec(error62);
+    if (notFound?.[1] !== void 0) {
+      const [, , folderParagraph, suggestions] = notFound;
+      let directories;
+      if (folderParagraph !== void 0) {
+        const lastSeparatorStart = folderParagraph.length - MISSING_FOLDER_SEPARATOR.length - 1;
+        const separator = folderParagraph.lastIndexOf(MISSING_FOLDER_SEPARATOR, lastSeparatorStart);
+        if (separator <= 0)
+          return void 0;
+        directories = [
+          folderParagraph.slice(0, separator),
+          folderParagraph.slice(separator + MISSING_FOLDER_SEPARATOR.length)
+        ];
       }
-      return { path: filePath, directories: [missingDir, nearestDir] };
+      return {
+        path: notFound[1],
+        directories,
+        suggestions,
+        requiresRequest: suggestions !== void 0
+      };
     }
-    const single = READ_NOT_FOUND_RE.exec(error62) ?? READ_BINARY_RE.exec(error62);
-    if (!single?.[1] || CONTROL_CHAR_RE.test(single[1])) {
-      return void 0;
-    }
-    return { path: single[1] };
+    const binaryPath = READ_BINARY_RE.exec(error62)?.[1];
+    if (binaryPath !== void 0)
+      return { path: binaryPath, relativePath: "binary" };
+    const relativePath2 = READ_MEDIA_LIMIT_RE.exec(error62)?.[1] ?? READ_NEGATIVE_OFFSET_RE.exec(error62)?.[1];
+    if (relativePath2 !== void 0)
+      return { path: relativePath2, relativePath: "other", requiresRequest: true };
   }
   if (tool === "grep" || tool === "glob") {
-    const match = SEARCH_PATH_MISSING_RE.exec(error62);
-    if (!match?.[1] || CONTROL_CHAR_RE.test(match[1])) {
-      return void 0;
+    const missingPath = SEARCH_PATH_MISSING_RE.exec(error62)?.[1];
+    if (missingPath !== void 0)
+      return { path: missingPath };
+    if (tool === "glob") {
+      const notDirectory = SEARCH_NOT_DIRECTORY_RE.exec(error62)?.[1];
+      if (notDirectory !== void 0)
+        return { path: notDirectory, requiresRequest: true };
     }
-    return { path: match[1] };
   }
   return void 0;
+}
+function normalizeLookAlikeName(name) {
+  return name.normalize("NFC").replace(/[\u00a0\u202f]/g, " ").replace(/[\u2018\u2019]/g, "'");
+}
+function matchesRelativeReadPath(reportedPath, requestedPath, workingDirs) {
+  return workingDirs.some((directory) => {
+    const reported = path30.resolve(directory, reportedPath);
+    const relative2 = path30.relative(directory, reported);
+    if (!isInsideOrEqualDirectory(reported, directory) || reportedPath !== (relative2.replaceAll(path30.sep, "/") || "."))
+      return false;
+    const requested = path30.resolve(directory, requestedPath);
+    return path30.relative(path30.dirname(reported), path30.dirname(requested)) === "" && normalizeLookAlikeName(path30.basename(reported)) === normalizeLookAlikeName(path30.basename(requested));
+  });
+}
+function withinEditDistance(left, right, edits, leftIndex = 0, rightIndex = 0) {
+  if (Math.abs(left.length - leftIndex - (right.length - rightIndex)) > edits)
+    return false;
+  while (leftIndex < left.length && rightIndex < right.length && left[leftIndex] === right[rightIndex]) {
+    leftIndex += 1;
+    rightIndex += 1;
+  }
+  if (leftIndex === left.length || rightIndex === right.length)
+    return true;
+  if (edits === 0)
+    return false;
+  return withinEditDistance(left, right, edits - 1, leftIndex + 1, rightIndex + 1) || withinEditDistance(left, right, edits - 1, leftIndex + 1, rightIndex) || withinEditDistance(left, right, edits - 1, leftIndex, rightIndex + 1);
+}
+function nameStem(name) {
+  return name.slice(0, name.length - path30.extname(name).length) || name;
+}
+function isSimilarSuggestion(name, wantedName) {
+  const candidate = name.toLowerCase();
+  const wanted = wantedName.toLowerCase();
+  if (candidate === wanted)
+    return true;
+  if (normalizeLookAlikeName(candidate) === normalizeLookAlikeName(wanted))
+    return false;
+  const candidateStem = nameStem(candidate);
+  const wantedStem = nameStem(wanted);
+  if (candidateStem === wantedStem)
+    return true;
+  if (wantedStem.length < 3)
+    return false;
+  if (candidateStem.length >= 3 && (candidate.includes(wanted) || wanted.includes(candidate) || candidateStem.includes(wantedStem) || wantedStem.includes(candidateStem))) {
+    return true;
+  }
+  return withinEditDistance(candidateStem, wantedStem, wantedStem.length < 5 ? 1 : 2);
+}
+function hasValidReadSuggestions(block, base, wantedName, isSafePath) {
+  const lines = block.split("\n", 4);
+  if (lines.length > 3 || new Set(lines).size !== lines.length)
+    return false;
+  return lines.every((line) => {
+    const name = path30.basename(line);
+    return name !== "" && name !== "." && name !== ".." && name !== wantedName && !line.startsWith("Permission denied:") && line === path30.join(base, name) && isSafePath(line) && isSimilarSuggestion(name, wantedName);
+  });
 }
 function classifyOpenCodeReadToolError(tool, error62, input2, workingDirectory, secrets = []) {
   if (typeof tool !== "string" || typeof error62 !== "string" || typeof workingDirectory !== "string" || !workingDirectory) {
@@ -53331,26 +53407,47 @@ function classifyOpenCodeReadToolError(tool, error62, input2, workingDirectory, 
   } catch {
     realWorkingDir = resolvedWorkingDir;
   }
-  const isInsideWorkingDir = (candidate) => {
+  const workingDirs = [resolvedWorkingDir, realWorkingDir];
+  const isSafePath = (candidate) => {
+    if (CONTROL_CHAR_RE.test(candidate))
+      return false;
     const resolved = path30.resolve(resolvedWorkingDir, candidate);
-    return isInsideOrEqualDirectory(resolved, resolvedWorkingDir) || isInsideOrEqualDirectory(resolved, realWorkingDir);
+    return workingDirs.some((directory) => isInsideOrEqualDirectory(resolved, directory));
   };
-  if (![extracted.path, ...extracted.directories ?? []].every(isInsideWorkingDir)) {
+  const requestedPaths = isRecord(input2) ? [input2.path, input2.filePath].filter((value) => typeof value === "string") : [];
+  const [requestedPath, alternatePath] = requestedPaths;
+  if (alternatePath !== void 0 && alternatePath !== requestedPath)
+    return void 0;
+  const { path: reportedPath, relativePath: relativePath2, directories, suggestions, requiresRequest } = extracted;
+  if (requiresRequest && requestedPaths.length === 0 || ![reportedPath, ...directories ?? [], ...requestedPaths].every(isSafePath)) {
     return void 0;
   }
-  if (isRecord(input2)) {
-    for (const field of ["path", "filePath"]) {
-      const value = input2[field];
-      if (typeof value === "string") {
-        if (CONTROL_CHAR_RE.test(value) || !isInsideWorkingDir(value)) {
-          return void 0;
-        }
+  const homeRelative = requestedPath === "~" || requestedPath?.startsWith("~/");
+  if (relativePath2 !== void 0) {
+    if (homeRelative && relativePath2 !== "binary")
+      return void 0;
+    if (requestedPath !== void 0 && !homeRelative && !matchesRelativeReadPath(reportedPath, requestedPath, workingDirs))
+      return void 0;
+  } else if (requestedPath !== void 0 && (requestedPath !== reportedPath || homeRelative && directories && suggestions !== void 0)) {
+    return void 0;
+  }
+  if (suggestions !== void 0) {
+    let base = path30.dirname(reportedPath);
+    let wantedName = path30.basename(reportedPath);
+    if (directories) {
+      const [missingDir, nearestDir] = directories;
+      if (requestedPath === void 0 || path30.resolve(missingDir) !== missingDir || nearestDir !== path30.dirname(missingDir) || !workingDirs.some((directory) => isInsideOrEqualDirectory(path30.dirname(path30.resolve(directory, requestedPath)), missingDir))) {
+        return void 0;
       }
+      base = nearestDir;
+      wantedName = path30.basename(missingDir);
     }
+    if (!hasValidReadSuggestions(suggestions, base, wantedName, isSafePath))
+      return void 0;
   }
   return {
     toolName: tool,
-    path: redactChild(extracted.path, secrets).slice(0, 1e3),
+    path: redactChild(requestedPath ?? reportedPath, secrets).slice(0, 1e3),
     reason: redactChild(error62, secrets).slice(0, 500)
   };
 }
