@@ -54365,7 +54365,7 @@ var OpenCodeExecutionAdapter = class {
   async verifyEffort(sessionId, model, effort, finishedMessages, target) {
     const timeout = AbortSignal.timeout(CONFIG_CHECK_TIMEOUT);
     const signal = target.context?.signal ? AbortSignal.any([target.context.signal, timeout]) : timeout;
-    let stdout = "";
+    const exported = exportedEffortReader(sessionId, model, effort, finishedMessages);
     let invalid = false;
     let result;
     try {
@@ -54379,13 +54379,10 @@ var OpenCodeExecutionAdapter = class {
         onStdoutLine: (line, stop) => {
           if (invalid)
             return;
-          if (stdout.length + line.length + 1 > MAX_RESPONSE_CHARS) {
-            invalid = true;
+          const error62 = exported.write(line);
+          invalid = error62 !== void 0;
+          if (error62 === "overflow")
             stop();
-          } else {
-            stdout += `${line}
-`;
-          }
         },
         onStdoutOverflow: () => {
           invalid = true;
@@ -54406,7 +54403,7 @@ var OpenCodeExecutionAdapter = class {
     if (signal.aborted || invalid || result.exitCode !== 0 || result.closeSignal !== null || !cleanup.verified) {
       return { status: "unavailable", cleanup };
     }
-    return { status: exportedEffort(stdout, sessionId, model, effort, finishedMessages), cleanup };
+    return { status: exported.finish(), cleanup };
   }
   async runContainedCommand(options) {
     const { commandArgs, workingDirectory, executable, bwrapPath, writeSandbox, writableCopy, captureNamespace, gateUtility, env, childSecrets, context, stdinText, onExit, stdoutLineLimit, onStdoutLine, onStdoutOverflow, onStderrLine, onStderrOverflow } = options;
@@ -55351,37 +55348,135 @@ function catalogEffort(stdout, directory, model, effort) {
   }
   return status2;
 }
-function exportedEffort(stdout, sessionId, model, effort, finishedMessages) {
-  let exported;
-  try {
-    exported = JSON.parse(stdout);
-  } catch {
-    return "unavailable";
-  }
-  if (!isRecord(exported) || !isRecord(exported.info) || exported.info.id !== sessionId || !Array.isArray(exported.messages))
-    return "unavailable";
+function exportedEffortReader(sessionId, model, effort, finishedMessages) {
   const separator = model.indexOf("/");
   const providerID = model.slice(0, separator);
   const modelID = model.slice(separator + 1);
-  const seen = /* @__PURE__ */ new Set();
+  const pending = new Set(finishedMessages);
   let mismatch = false;
-  for (const message of exported.messages) {
-    if (!isRecord(message) || typeof message.id !== "string" || !message.id || typeof message.type !== "string" || !message.type) {
-      return "unavailable";
+  const checkMessage = (message2) => {
+    if (!isRecord(message2) || typeof message2.id !== "string" || !message2.id || typeof message2.type !== "string" || !message2.type) {
+      return false;
     }
-    const { id: id2 } = message;
+    const { id: id2 } = message2;
     if (!finishedMessages.has(id2))
-      continue;
-    const observed = message.model;
-    if (seen.has(id2) || message.type !== "assistant" || message.error !== void 0 || !isRecord(observed) || typeof observed.providerID !== "string" || !observed.providerID || typeof observed.id !== "string" || !observed.id || typeof observed.variant !== "string" || !VARIANT_ID_PATTERN.test(observed.variant))
-      return "unavailable";
-    seen.add(id2);
+      return true;
+    const observed = message2.model;
+    if (!pending.delete(id2) || message2.type !== "assistant" || message2.error !== void 0 || !isRecord(observed) || typeof observed.providerID !== "string" || !observed.providerID || typeof observed.id !== "string" || !observed.id || typeof observed.variant !== "string" || !VARIANT_ID_PATTERN.test(observed.variant))
+      return false;
     if (observed.providerID !== providerID || observed.id !== modelID || observed.variant !== effort)
       mismatch = true;
-  }
-  if (mismatch)
-    return "mismatch";
-  return seen.size === finishedMessages.size ? "confirmed" : "unavailable";
+    return true;
+  };
+  const skeleton = { bytes: Buffer.alloc(MAX_RESPONSE_CHARS * 2), length: 0 };
+  const message = { bytes: Buffer.alloc(MAX_RESPONSE_CHARS * 2), length: 0 };
+  const append = (buffer, text) => {
+    if (buffer.length + text.length > MAX_RESPONSE_CHARS)
+      return false;
+    buffer.bytes.write(text, buffer.length * 2, text.length * 2, "utf16le");
+    buffer.length += text.length;
+    return true;
+  };
+  let depth = 0;
+  let messagesKey = false;
+  let hasMessages = false;
+  let inMessages = false;
+  let messageCount = 0;
+  return {
+    write(line) {
+      const text = `${line}
+`;
+      let start = 0;
+      let rootStringStart = -1;
+      let inString = false;
+      let escaped = false;
+      try {
+        for (let i = 0; i < text.length; i++) {
+          const char = text[i];
+          if (inString) {
+            if (char === "\n")
+              return "invalid";
+            if (escaped)
+              escaped = false;
+            else if (char === "\\")
+              escaped = true;
+            else if (char === '"') {
+              inString = false;
+              if (rootStringStart !== -1) {
+                messagesKey = JSON.parse(text.slice(rootStringStart, i + 1)) === "messages";
+                rootStringStart = -1;
+              }
+            }
+            continue;
+          }
+          if (char === " " || char === "	" || char === "\r" || char === "\n")
+            continue;
+          if (depth === 1) {
+            if (inMessages && char !== "[")
+              return "invalid";
+            if (char === ":" && messagesKey) {
+              if (hasMessages)
+                return "invalid";
+              hasMessages = true;
+              inMessages = true;
+            }
+            messagesKey = false;
+          }
+          if (inMessages && depth === 2) {
+            if (char === "{") {
+              if (!append(skeleton, text.slice(start, i)))
+                return "overflow";
+              start = i;
+            } else if (char === "]") {
+              inMessages = false;
+            } else if (char !== ",") {
+              return "invalid";
+            }
+          }
+          if (char === '"') {
+            inString = true;
+            if (depth === 1)
+              rootStringStart = i;
+          } else if (char === "{" || char === "[") {
+            depth++;
+          } else if (char === "}" || char === "]") {
+            depth--;
+            if (inMessages && depth === 2) {
+              if (!append(message, text.slice(start, i + 1)))
+                return "overflow";
+              if (!checkMessage(JSON.parse(message.bytes.toString("utf16le", 0, message.length * 2))))
+                return "invalid";
+              message.length = 0;
+              if (!append(skeleton, String(messageCount++)))
+                return "overflow";
+              start = i + 1;
+            }
+          }
+        }
+        const buffer = inMessages && depth > 2 ? message : skeleton;
+        return append(buffer, text.slice(start)) ? void 0 : "overflow";
+      } catch {
+        return "invalid";
+      }
+    },
+    finish() {
+      if (depth !== 0 || !hasMessages)
+        return "unavailable";
+      let exported;
+      try {
+        exported = JSON.parse(skeleton.bytes.toString("utf16le", 0, skeleton.length * 2));
+      } catch {
+        return "unavailable";
+      }
+      if (!isRecord(exported) || !isRecord(exported.info) || exported.info.id !== sessionId || !Array.isArray(exported.messages) || exported.messages.length !== messageCount || !exported.messages.every((index, expected) => index === expected))
+        return "unavailable";
+      if (mismatch)
+        return "mismatch";
+      if (pending.size !== 0)
+        return "unavailable";
+      return "confirmed";
+    }
+  };
 }
 function parseOpenCodeModels(stdout) {
   const seen = /* @__PURE__ */ new Set();

@@ -54,6 +54,7 @@ function fixture(t: TestContext, scenario: string, bwrapPath?: string, write = f
       if (listDelayMs) await delay(listDelayMs);
       const list = await listProcessIdentities();
       if (scenario === 'unverified-client' && started.length === 2) return list.filter(item => item.pid !== started[1]);
+      if (scenario === 'unverified-run' && started.length === 3) return list.filter(item => item.pid !== started[2]);
       return list;
     },
   });
@@ -522,3 +523,168 @@ test('TaskManager persists confirmed effort and resumes with the original reques
     await cleanup();
   }
 });
+
+const effortSessionId = 'ses_effortFixture';
+
+function assertEffortCommands(calls: Launch[], shouldExport: boolean) {
+  const run = calls.find(call => call.argv[0] === 'run');
+  assert.ok(run);
+  const exports = calls.filter(call => call.argv[0] === 'session' && call.argv[1] === 'export');
+  assert.deepEqual(exports.map(call => call.argv), shouldExport
+    ? [['session', 'export', effortSessionId, '--standalone', '--sanitize']] : []);
+  return run;
+}
+
+function assertEffortVerification(
+  result: Awaited<ReturnType<OpenCodeExecutionAdapter['execute']>>,
+  verification: 'confirmed' | 'mismatch' | 'unavailable',
+  cleanupVerified = true,
+) {
+  const receipt = result.raw as EffortReceipt | undefined;
+  assert.equal(receipt?.effortVerification, verification);
+  assert.equal(result.processCleanup?.verified, cleanupVerified);
+  const effectiveEffort = verification === 'confirmed' ? effort : undefined;
+  assert.equal(result.effectiveEffort, effectiveEffort);
+  assert.equal(receipt?.effectiveEffort, effectiveEffort);
+  if (verification === 'confirmed') {
+    assert.equal(result.status, 'completed');
+  } else {
+    assert.ok(result.status === 'failed');
+    assert.equal(result.error.code, verification === 'mismatch'
+      ? 'OPENCODE_EFFORT_MISMATCH' : 'OPENCODE_EFFORT_VERIFICATION_UNAVAILABLE');
+  }
+}
+
+for (const [scenario, verification, resume = false] of [
+  ['large-turn-start', 'confirmed'],
+  ['large-turn-middle', 'confirmed'],
+  ['large-turn-end', 'confirmed'],
+  ['large-variant-mismatch-early', 'mismatch'],
+  ['large-variant-mismatch-late', 'mismatch'],
+  ['small-mismatch-missing-message', 'mismatch'],
+  ['large-mismatch-missing-message', 'mismatch'],
+  ['large-model-mismatch', 'mismatch'],
+  ['large-provider-mismatch', 'mismatch'],
+  ['large-over-limit-by-one', 'confirmed'],
+  ['large-resume', 'confirmed', true],
+  ['large-history-mismatch', 'confirmed'],
+  ['large-escaped-content', 'confirmed'],
+  ['large-at-limit', 'confirmed'],
+  ['large-missing-variant', 'unavailable'],
+  ['large-missing-message', 'unavailable'],
+  ['large-duplicate-message', 'unavailable'],
+  ['large-cut-json', 'unavailable'],
+  ['large-trailing-text', 'unavailable'],
+  ['large-mismatch-then-cut', 'unavailable'],
+  ['large-other-array', 'unavailable'],
+  ['large-oversized-message', 'unavailable'],
+  ['large-oversized-envelope', 'unavailable'],
+  ['raw-duplicate-messages', 'unavailable'],
+  ['raw-escaped-duplicate-messages', 'unavailable'],
+  ['raw-escaped-messages-first', 'unavailable'],
+  ['raw-latched-duplicate-messages', 'unavailable'],
+  ['raw-trailing-open-string', 'unavailable'],
+  ['raw-stderr-only', 'unavailable'],
+  ['raw-exit-code-only', 'unavailable'],
+  ['raw-nested-messages', 'unavailable'],
+  ['raw-null-messages', 'unavailable'],
+  ['raw-numeric-message', 'unavailable'],
+  ['raw-missing-message-comma', 'unavailable'],
+  ['raw-two-documents', 'unavailable'],
+  ['raw-line-break-in-string', 'unavailable'],
+  ['large-under-limit-by-one', 'confirmed'],
+  ['large-at-limit-no-final-break', 'confirmed'],
+  ['large-at-limit-crlf', 'confirmed'],
+  ['limit-line-below', 'confirmed'],
+  ['limit-line-at', 'confirmed'],
+  ['limit-line-above', 'unavailable'],
+  ['limit-line-crlf', 'unavailable'],
+  ['limit-history-below', 'confirmed'],
+  ['limit-history-at', 'confirmed'],
+  ['limit-history-above', 'unavailable'],
+  ['limit-envelope-below', 'confirmed'],
+  ['limit-envelope-at', 'confirmed'],
+  ['limit-envelope-above', 'unavailable'],
+] as const) {
+  test(`reports effort verification as ${verification} for ${scenario}`, async t => {
+    const f = await containedEffortFixture(t, scenario);
+    if (!f) return;
+    const request = resume ? { ...f.request, session: { id: effortSessionId } } : f.request;
+    const result = await f.adapter.execute(request);
+    const run = assertEffortCommands(f.launches(), true);
+    assertEffortVerification(result, verification);
+    if (resume) {
+      assert.deepEqual(run.argv.slice(-2), ['--session', effortSessionId]);
+      assert.equal(result.session?.id, effortSessionId);
+    }
+  });
+}
+
+for (const scenario of [
+  'missing-step-message-id', 'conflicting-run-session-id', 'invalid-step-session-id', 'unverified-run',
+] as const) {
+  test(`skips effort export for ${scenario}`, async t => {
+    const f = await containedEffortFixture(t, scenario);
+    if (!f) return;
+    const unverifiedRun = scenario === 'unverified-run';
+    if (unverifiedRun) trackContainedFixtureAsProcessTree(t, f.adapter, command => command === 'run');
+    const result = await f.adapter.execute(f.request, { onProcessStarted: f.onProcessStarted });
+    assertEffortCommands(f.launches(), false);
+    assertEffortVerification(result, 'unavailable', !unverifiedRun);
+  });
+}
+
+for (const [scenario, command, subcommand] of [
+  ['export-deadline', 'session', 'export'],
+  ['cancelled-run', 'run', '--standalone'],
+] as const) {
+  const exportDeadline = scenario === 'export-deadline';
+  const name = exportDeadline
+    ? 'reports effort as unavailable after the export deadline'
+    : 'reports cancellation during run without exporting effort';
+  test(name, async t => {
+    const f = await containedEffortFixture(t, scenario);
+    if (!f) return;
+    const controller = new AbortController();
+    const exportTimeouts: number[] = [];
+    if (exportDeadline) {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+        if (!f.launches().some(call => call.argv[0] === 'run')) return timeout(ms);
+        exportTimeouts.push(ms);
+        return controller.signal;
+      });
+    }
+    const spawn = childProcess.spawn;
+    t.mock.method(childProcess, 'spawn', (...args: Parameters<typeof spawn>) => {
+      const child = spawn(...args);
+      const argv = args[1];
+      if (!Array.isArray(argv)) return child;
+      const index = argv.indexOf(script);
+      if (index !== -1 && argv[index + 3] === command && argv[index + 4] === subcommand) {
+        child.stdout?.once('data', () => {
+          controller.abort(exportDeadline ? new DOMException('Export deadline elapsed', 'TimeoutError') : undefined);
+        });
+      }
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await f.adapter.execute(f.request, exportDeadline ? undefined : { signal: controller.signal });
+      assert.equal(controller.signal.aborted, true);
+      assertEffortCommands(f.launches(), exportDeadline);
+      if (exportDeadline) {
+        assert.deepEqual(exportTimeouts, [15_000]);
+        assertEffortVerification(result, 'unavailable');
+      } else {
+        assert.ok(result.status === 'cancelled');
+        assert.equal(result.error.code, 'TASK_CANCELLED');
+        assert.equal(result.processCleanup?.verified, true);
+        assert.equal(result.effectiveEffort, undefined);
+      }
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+}
