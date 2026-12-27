@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bubblewrap test runs and detection no longer inherit the server's environment. The documentation clarifies that the agy CLI's sandbox is responsible for process isolation and the bridge does not verify it.
+
 - Unrelated Linux mounts with cgroup roots outside their namespace, deleted origins, or empty sources no longer prevent Bubblewrap from verifying the mount inventory. Bubblewrap still refuses a candidate whose path crosses one of these mounts, even through symbolic links. When the origin of a mount verified as part of an excluded directory is deleted, Bubblewrap refuses it until the server restarts.
 
 - OpenCode records a tool error and continues the turn when `read` reports a missing file with up to three similar-name suggestions, media over the 20,971,520-byte ingestion limit, or a negative offset on a directory, or when `glob` receives a file as its search path. The path in the error must match the path the tool requested, so a message about a different file still fails the turn even if that file is in the copy. If the tool event has no requested path, previously accepted messages are handled as before and newly supported messages still fail the turn. Unexpected text around the suggestions, permission denials, and paths outside the copy still fail the turn.

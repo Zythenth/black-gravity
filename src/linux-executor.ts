@@ -310,6 +310,7 @@ function defaultBwrapSyncRunner(
 ): BwrapSyncResult {
   const result = spawnSync(file, [...args], {
     shell: false,
+    env: {},
     encoding: options.encoding,
     timeout: options.timeout,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1328,6 +1329,7 @@ export async function executeLinuxTest(
       cwd,
       detached: true,
       shell: false,
+      env: {},
       stdio: seccompFilter ? ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'],
     });
     const pgid = child.pid;

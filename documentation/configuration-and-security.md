@@ -108,6 +108,8 @@ For each Windows `black_gravity_test`, the MCP caller can choose `sandbox: { rea
 
 If the selected Windows LPAC backend is unavailable, `black_gravity_test` fails the affected attempt before starting the project command and preserves the backend selection. See [Windows LPAC diagnostics](windows-runtime.md#windows-lpac-backend-unavailable).
 
+The `linux-bwrap` executor starts Bubblewrap with an empty environment. Tested commands receive only the variables set for the sandbox and cannot read the server environment through the Bubblewrap process. For the `agy` executor, process isolation is the responsibility of the agy CLI's own sandbox; the bridge does not verify it.
+
 To change the ceiling, read the policy and call `black_gravity_set_sandbox_policy` with its current hash and the proposal. `auto` applies validated proposals without a form. `ask` requires an interactive MCP form and checks the previous hash. Comparing the hash prevents overwriting a policy changed during evaluation. The caller selects verified, narrow grants per test within the policy. Delegated agents have no authority to choose, authorize or modify grants. Changes apply to new and queued tests. Active grants remain in force, and the bridge has no fallback to host execution.
 
 Use specific verified directories, such as `"<approved-read-root>"` and `"<approved-write-root>"`, instead of entire disks or paths assumed to exist on another computer. In `ask`, confirm the ceiling in the form. In `auto`, submit the validated proposal. Select narrow subsets for the test.

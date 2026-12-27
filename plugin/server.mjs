@@ -51005,6 +51005,7 @@ function shortReason(value) {
 function defaultBwrapSyncRunner(file3, args, options) {
   const result = spawnSync2(file3, [...args], {
     shell: false,
+    env: {},
     encoding: options.encoding,
     timeout: options.timeout,
     stdio: ["ignore", "pipe", "pipe"]
@@ -51976,6 +51977,7 @@ async function executeLinuxTest(command2, copyDirectory, options) {
       cwd,
       detached: true,
       shell: false,
+      env: {},
       stdio: seccompFilter ? ["pipe", "pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", "pipe"]
     });
     const pgid = child.pid;

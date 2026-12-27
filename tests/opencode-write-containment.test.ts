@@ -15,6 +15,7 @@ import { copyLockName, StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
 import { discardFixtureOverlays, openCodeBwrapFixture, requireOpenCodeBwrap } from './opencode-bwrap-fixture.js';
+import { assertEnvironmentControl, assertSandboxEnvironment, environmentCheck, runFixtureModule, serverEnvironmentFixture } from './server-environment-fixture.js';
 import { waitForTask } from './wait-for-task.js';
 
 const cliFixture = `
@@ -700,4 +701,73 @@ exec ${quote(detection.path)} "\${args[@]}"
   assert.ok(readdirSync(failed.copyDirectory!).includes('written.txt'));
   assert.equal(snapshotBase(), baselineBefore);
   assertOutside();
+});
+
+test('server environment: isolated OpenCode does not expose variables outside the allow list', async t => {
+  const detection = detectBubblewrap();
+  if (!requireOpenCodeBwrap(t, detection)) return;
+  const { root, env, value } = serverEnvironmentFixture(t);
+  const copy = path.join(root, 'copy');
+  mkdirSync(copy, { mode: 0o700 });
+  mkdirSync(path.join(env.HOME, '.local', 'share', 'opencode'), { recursive: true, mode: 0o700 });
+  const cli = `
+    const { readFileSync } = require('node:fs');
+    const path = require('node:path');
+    switch (process.argv[1]) {
+      case '--version':
+        console.log('opencode v2.4.3');
+        break;
+      case 'session':
+        console.log('[]');
+        break;
+      case 'debug': {
+        const directory = path.join(process.env.XDG_CONFIG_HOME, 'opencode');
+        const file = path.join(directory, 'opencode.json');
+        console.log(JSON.stringify([
+          { type: 'directory', path: directory },
+          { type: 'document', path: file, info: JSON.parse(readFileSync(file, 'utf8')) },
+          { type: 'document', info: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT) },
+        ]));
+        break;
+      }
+      case 'run':
+        process.stdin.resume();
+        process.stdin.once('end', () => {
+          console.log(JSON.stringify({ type: 'text', part: { text: JSON.stringify((${environmentCheck})(${JSON.stringify(value)})) } }));
+          console.log(JSON.stringify({ type: 'step_finish', sessionID: 'ses_environment', part: { type: 'step-finish' } }));
+        });
+        break;
+      default:
+        process.exitCode = 1;
+    }
+  `;
+  // This child stands in for the server: it holds the environment and runs the adapter.
+  const { control, reports } = await runFixtureModule<{ control: string[]; reports: string[] }>(`
+    import assert from 'node:assert/strict';
+    import { OpenCodeExecutionAdapter } from ${JSON.stringify(new URL('../src/opencode-execution-adapter.js', import.meta.url).href)};
+    import { discardFixtureOverlays, fixtureWriteRuntime } from ${JSON.stringify(new URL('./opencode-bwrap-fixture.js', import.meta.url).href)};
+    import { runEnvironmentControl } from ${JSON.stringify(new URL('./server-environment-fixture.js', import.meta.url).href)};
+    const [workingDirectory, bwrapPath, cli, value] = process.argv.slice(1);
+    const control = runEnvironmentControl(value);
+    const state = process.env.BRIDGE_STATE_DIRECTORY;
+    const adapter = new OpenCodeExecutionAdapter({
+      executable: process.execPath, bwrapPath,
+      prefixArgs: ['--input-type=commonjs', '-e', cli, '--'],
+    });
+    try {
+      const reports = [];
+      for (const mode of ['write', 'read-only']) {
+        const result = await adapter.execute({ taskId: mode, mode, prompt: 'inspect', role: 'implementer', workingDirectory },
+          mode === 'write' ? { writeRuntime: fixtureWriteRuntime(state) } : undefined);
+        assert.equal(result.status, 'completed', JSON.stringify(result.error));
+        reports.push(result.response);
+      }
+      console.log(JSON.stringify({ control, reports }));
+    } finally {
+      discardFixtureOverlays(state);
+    }
+  `, env, [copy, detection.path, cli, value]);
+  assertEnvironmentControl(control);
+  assert.equal(reports.length, 2);
+  for (const report of reports) assertSandboxEnvironment(report);
 });

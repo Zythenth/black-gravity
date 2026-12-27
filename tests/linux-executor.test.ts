@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
@@ -8,12 +9,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { CliAdapter } from '../src/cli-adapter.js';
 import { loadConfig } from '../src/config.js';
 import type { ExecutionAdapter, ExecutionRequest, ExecutionResult } from '../src/execution-contract.js';
 import { buildBwrapArgs, buildUnixSocketSeccompFilter, detectBubblewrap, executeLinuxTest, findFifoInTrees, LINUX_SYSTEM_ROOTS, parseBwrapStatus, resolveTrustedBwrap, selectToolchainAliases, type BwrapSyncRunner } from '../src/linux-executor.js';
+import type { BubblewrapDetection, LinuxExecution } from '../src/linux-executor.js';
+import { successOutputSchemas } from '../src/output-schemas.js';
 import { TaskManager } from '../src/task-manager.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
+import { assertEnvironmentControl, assertSandboxEnvironment, environmentCheckArgs, observeBubblewrap, runEnvironmentControl, runFixtureModule, serverEnvironmentFixture } from './server-environment-fixture.js';
 
 const mockPath = fileURLToPath(new URL('../../tests/mock-agy.mjs', import.meta.url));
 const requireBwrap = process.env.BLACK_GRAVITY_REQUIRE_BWRAP === '1';
@@ -2291,4 +2297,193 @@ test('executeLinuxTest with host detection keeps working and reports the same bw
     assert.equal(result.output, 'normal-bwrap-ok');
     assert.equal(result.bwrapVersion, hostDetection?.version);
   });
+});
+
+const linuxExecutorModule = new URL('../src/linux-executor.js', import.meta.url).href;
+const environmentFixtureModule = new URL('./server-environment-fixture.js', import.meta.url).href;
+
+async function runLinuxEnvironmentCommands(
+  env: ReturnType<typeof serverEnvironmentFixture>['env'], bwrapPath: string,
+  commands: { args: string[]; network?: boolean; timeoutSeconds?: number }[],
+  controlValue = '',
+): Promise<{ control: string[]; results: LinuxExecution[] }> {
+  const copy = await mkdtemp(path.join(env.TMPDIR, 'black-gravity-copy-'));
+  // This child stands in for the server: it holds the environment and runs the executor.
+  return runFixtureModule(`
+    import assert from 'node:assert/strict';
+    import { detectBubblewrap, executeLinuxTest } from ${JSON.stringify(linuxExecutorModule)};
+    import { runEnvironmentControl } from ${JSON.stringify(environmentFixtureModule)};
+    const [copy, bwrapPath, commands, controlValue] = process.argv.slice(1);
+    const control = controlValue ? runEnvironmentControl(controlValue) : [];
+    const detection = detectBubblewrap({ bwrapPath });
+    assert.equal(detection.available, true, detection.reason);
+    const results = [];
+    for (const { args, network = false, timeoutSeconds = 15 } of JSON.parse(commands)) {
+      results.push(await executeLinuxTest({ executable: process.execPath, args }, copy, {
+        detection, timeoutSeconds, stateDirectory: process.env.BRIDGE_STATE_DIRECTORY,
+        sandbox: { readPaths: [], writePaths: [], network, childProcesses: true, maxOutputChars: 4000 },
+      }));
+    }
+    console.log(JSON.stringify({ control, results }));
+  `, env, [copy, bwrapPath, JSON.stringify(commands), controlValue]);
+}
+
+test('server environment: the Bubblewrap executor keeps it out of the tested command and its process 1', async t => {
+  if (!requireLinuxBwrap(t)) return;
+  assert.ok(hostDetection?.path);
+  const { env, value } = serverEnvironmentFixture(t);
+  const { control, results: [result] } = await runLinuxEnvironmentCommands(env, hostDetection.path, [{ args: environmentCheckArgs(value) }], value);
+  assertEnvironmentControl(control);
+  assert.ok(result);
+  assert.equal(result.error, undefined);
+  assert.equal(result.exitCode, 0, result.output);
+  assertSandboxEnvironment(result.output);
+});
+
+async function runMcpEnvironmentTest(t: TestContext, backend: 'linux-bwrap' | 'agy') {
+  const { root, env, value } = serverEnvironmentFixture(t);
+  const workingDirectory = path.join(root, 'source');
+  const bwrapDirectory = backend === 'linux-bwrap' && hostDetection?.path ? path.dirname(hostDetection.path) : undefined;
+  const serverPath = bwrapDirectory && !env.PATH.split(':').includes(bwrapDirectory) ? `${bwrapDirectory}:${env.PATH}` : env.PATH;
+  const serverEnv = { ...env, PATH: serverPath, AGY_PATH: process.execPath, BRIDGE_TEST_EXECUTOR: backend };
+  await mkdir(workingDirectory);
+  execFileSync('git', ['init', '--quiet', workingDirectory], { env: serverEnv });
+  await writeFile(path.join(workingDirectory, 'source.txt'), 'source');
+
+  const client = new Client({ name: 'server-environment-test', version: '1' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('./server-environment-mcp.js', import.meta.url))],
+    cwd: root,
+    env: { ...Object.fromEntries(Object.keys(getDefaultEnvironment()).map(name => [name, ''])), ...serverEnv },
+  });
+  async function call(name: string, args: Record<string, unknown>) {
+    const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
+    assert.equal(result.isError, undefined, `${name}: ${JSON.stringify(result.structuredContent)}`);
+    return result.structuredContent;
+  }
+  async function wait(taskId: string) {
+    const waited = successOutputSchemas.black_gravity_wait.parse(await call('black_gravity_wait', { taskId, timeoutSeconds: 60 }));
+    assert.equal(waited.ready, true, `Task ${taskId} did not finish`);
+    const { task } = successOutputSchemas.black_gravity_status.parse(await call('black_gravity_status', { taskId }));
+    assert.equal(task.status, 'completed', JSON.stringify(task.error));
+  }
+
+  try {
+    await client.connect(transport);
+    const { task } = successOutputSchemas.black_gravity_dispatch.parse(await call('black_gravity_dispatch', {
+      provider: 'agy', mode: 'write', prompt: 'write:test', workingDirectory,
+    }));
+    await wait(task.taskId);
+    const preview = successOutputSchemas.black_gravity_preview.parse(await call('black_gravity_preview', { taskId: task.taskId }));
+    const { task: tested } = successOutputSchemas.black_gravity_test.parse(await call('black_gravity_test', {
+      taskId: task.taskId, expectedSha256: preview.sha256,
+      command: { executable: process.execPath, args: environmentCheckArgs(value) },
+    }));
+    await wait(tested.taskId);
+    const result = successOutputSchemas.black_gravity_preview.parse(await call('black_gravity_preview', { taskId: tested.taskId }));
+    const evidence = result.tests.at(-1);
+    assert.ok(evidence);
+    assert.equal(evidence.exitCode, 0, evidence.executionError ?? evidence.output);
+    // The server is still connected, so the control has a live process to find.
+    return { evidence, control: runEnvironmentControl(value) };
+  } finally {
+    await client.close();
+  }
+}
+
+test('server environment: an MCP server keeps it out of black_gravity_test', async t => {
+  if (!requireLinuxBwrap(t)) return;
+  const { evidence, control } = await runMcpEnvironmentTest(t, 'linux-bwrap');
+  assertEnvironmentControl(control);
+  assert.equal(evidence.source, 'linux-executor');
+  assert.equal(evidence.sandbox, 'linux-bwrap');
+  assertSandboxEnvironment(evidence.output);
+});
+
+test('server environment: Bubblewrap detection starts with an empty environment', async t => {
+  if (!requireLinuxBwrap(t)) return;
+  assert.ok(hostDetection?.path);
+  const { root, env } = serverEnvironmentFixture(t);
+  const bwrap = observeBubblewrap(root, hostDetection.path, env);
+  const detection = await runFixtureModule<BubblewrapDetection>(`
+    import { detectBubblewrap } from ${JSON.stringify(linuxExecutorModule)};
+    console.log(JSON.stringify(detectBubblewrap({ untrustedDirectories: [process.env.BRIDGE_STATE_DIRECTORY] })));
+  `, { ...env, PATH: `${bwrap.bin}:${env.PATH}` });
+  assert.equal(detection.available, true, detection.reason ?? 'Bubblewrap is unavailable');
+  assert.equal(detection.path, bwrap.executable);
+  assert.deepEqual(bwrap.records('version'), ['no']);
+  assert.deepEqual(bwrap.records('probe'), ['no', 'no'], 'Expected two Bubblewrap probes without server variables');
+});
+
+test('server environment: the Bubblewrap sandbox variables and results are unchanged', async t => {
+  if (!requireLinuxBwrap(t)) return;
+  assert.ok(hostDetection?.path);
+  const { env } = serverEnvironmentFixture(t);
+  const server = net.createServer(socket => socket.end());
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address() as net.AddressInfo;
+    const checkNetwork = `
+      const net = require('node:net');
+      const tcp = new Promise(resolve => {
+        const socket = net.connect({ host: '127.0.0.1', port: ${port} });
+        socket.once('connect', () => { socket.destroy(); resolve('connected'); });
+        socket.once('error', () => resolve('blocked'));
+        socket.setTimeout(3000, () => { socket.destroy(); resolve('timeout'); });
+      });
+      const unix = new Promise(resolve => {
+        const socket = net.createServer();
+        socket.once('error', error => resolve(error.code));
+        socket.listen('./fixture.sock', () => socket.close(() => resolve('created')));
+      });
+      Promise.all([tcp, unix]).then(([tcp, unix]) => console.log(JSON.stringify({ tcp, unix })));
+    `;
+    const { results: [sandbox, timedOut, offline, online] } = await runLinuxEnvironmentCommands(env, hostDetection.path, [
+      { args: ['-e', `
+        const sandboxNames = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL'];
+        const entries = Object.keys(process.env).map(name => [name, sandboxNames.includes(name) ? process.env[name] : null]);
+        console.log(JSON.stringify(Object.fromEntries(entries)));
+        process.exitCode = 23;
+      `] },
+      { args: ['-e', 'setInterval(() => {}, 1000)'], timeoutSeconds: 1 },
+      { args: ['-e', checkNetwork] },
+      { args: ['-e', checkNetwork], network: true },
+    ]);
+    assert.ok(sandbox && timedOut && offline && online);
+    assert.equal(sandbox.error, undefined);
+    assert.equal(sandbox.exitCode, 23, sandbox.output);
+    const variables = JSON.parse(sandbox.output);
+    const scratch: string = variables.HOME;
+    assert.equal(path.dirname(scratch), env.TMPDIR);
+    assert.match(path.basename(scratch), /^black-gravity-scratch-/);
+    assert.deepEqual(variables, {
+      PATH: env.PATH, HOME: scratch, TMPDIR: scratch, TMP: scratch, TEMP: scratch, LANG: env.LANG, LC_ALL: env.LC_ALL,
+      PWD: null, // Set by Bubblewrap when it enters the copy.
+    });
+    assert.equal(timedOut.error, 'Command timed out');
+    assert.equal(timedOut.exitCode, null);
+    assert.equal(timedOut.processesReaped, true);
+    for (const result of [offline, online]) {
+      assert.equal(result.error, undefined);
+      assert.equal(result.exitCode, 0, result.output);
+    }
+    assert.deepEqual(JSON.parse(offline.output), { tcp: 'blocked', unix: 'EAFNOSUPPORT' });
+    assert.deepEqual(JSON.parse(online.output), { tcp: 'connected', unix: 'created' });
+  } finally {
+    if (server.listening) await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+  }
+});
+
+test('server environment: the agy test runner does not pass variables outside the allow list to the command', async t => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux environment check requires Linux');
+    return;
+  }
+  const { evidence, control } = await runMcpEnvironmentTest(t, 'agy');
+  assertEnvironmentControl(control);
+  assert.equal(evidence.source, 'agy-tool');
+  assert.equal(evidence.sandbox, 'agy-native-requested');
+  assert.equal(JSON.parse(evidence.output).own, false);
 });
