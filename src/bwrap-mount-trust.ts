@@ -1,7 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
-type Mount = { id: string; parent: string; device: string; root: string; point: string; filesystem: string; source: string };
+type Mount = { id: string; parent: string; device: string; root: string; point: string; filesystem: string; source: string; opaque?: true };
 type Identity = { device: string; inode: string; directory: boolean };
 type Entry = Identity & { mountId: string };
 export type BwrapMountEntry = Entry;
@@ -103,10 +103,30 @@ function parseMounts(raw: string): Map<string, Mount> {
     const decode = (input: string) => input.replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(parseInt(code, 8)));
     const root = decode(encodedRoot), point = decode(encodedPoint);
     const filesystem = fields[separator + 1], source = fields[separator + 2];
+    if (!isName(point) || !filesystem || source === undefined) return unproved();
+    let opaque = source === '';
     // nsfs prints a namespace identifier instead of an escaped path.
-    if ((!isName(root) && !(filesystem === 'nsfs' && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot))) ||
-        !isName(point) || !filesystem || !source) return unproved();
-    mounts.set(id, { id, parent, device, root, point, filesystem, source });
+    if (!isName(root) && !(filesystem === 'nsfs' && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot))) {
+      // /.. leaves the cgroup namespace root. //deleted marks an unlinked entry
+      // whose name may be reused; path.posix.join turns /x//deleted into /x/deleted.
+      let encodedName: string;
+      if (filesystem === 'cgroup' || filesystem === 'cgroup2') {
+        const prefix = /^(?:\/\.\.(?=\/|$))+/.exec(encodedRoot)?.[0];
+        if (!prefix) return unproved();
+        encodedName = encodedRoot.slice(prefix.length);
+      } else if (filesystem !== 'nsfs' && encodedRoot.endsWith('//deleted')) {
+        encodedName = encodedRoot.slice(0, -'//deleted'.length);
+        if (!encodedName) return unproved();
+      } else return unproved();
+      if (encodedName) {
+        const name = decode(encodedName);
+        if (name === '/' || !isName(name)) return unproved();
+      }
+      opaque = true;
+    }
+    const mount: Mount = { id, parent, device, root, point, filesystem, source };
+    if (opaque) mount.opaque = true;
+    mounts.set(id, mount);
   }
   for (const mount of mounts.values()) {
     const seen = new Set<string>();
@@ -187,7 +207,7 @@ export function verifyBwrapMounts(
       return stack;
     };
     const requireEquivalent = ([top, ...layers]: readonly Mount[]): void => {
-      if (!top || layers.some(layer => layer.device !== top.device || layer.root !== top.root ||
+      if (!top || top.opaque || layers.some(layer => layer.opaque || layer.device !== top.device || layer.root !== top.root ||
           layer.filesystem !== top.filesystem || layer.source !== top.source)) return unproved();
     };
     const boundaryAt = (mount: Mount): Entry => {
@@ -232,7 +252,7 @@ export function verifyBwrapMounts(
     }
     const origin = (canonical: string, entry: Entry, missing: string[] = []): Origin => {
       const mount = mounts.get(entry.mountId)!;
-      if (!directFilesystems.has(mount.filesystem)) return unproved();
+      if (mount.opaque || !directFilesystems.has(mount.filesystem)) return unproved();
       const chain = visible(mount);
       const boundary = boundaryAt(mount);
       const components = relativeComponents(canonical, mount, boundary);
@@ -240,7 +260,7 @@ export function verifyBwrapMounts(
       const anchorObjects = new Set<string>();
       let lineage: string[] | undefined;
       for (const anchor of mounts.values()) {
-        if (anchor.root !== '/' || anchor.device !== mount.device ||
+        if (anchor.opaque || anchor.root !== '/' || anchor.device !== mount.device ||
             anchor.filesystem !== mount.filesystem || anchor.source !== mount.source) continue;
         try {
           const anchorEntry = entryAt(anchor.point);
@@ -365,6 +385,42 @@ export function verifyBwrapMounts(
 
     const denied = new Set(history.denied());
     const witnessed: string[] = [];
+    const hasOpaqueMount = [...mounts.values()].some(mount => mount.opaque);
+    const checkWalk = (location: string, real: string): void => {
+      const requireUnmarked = (start: Mount | undefined): void => {
+        for (let mount = start; mount; mount = mounts.get(mount.parent)) {
+          if (mount.opaque) return unproved();
+        }
+      };
+      const components = location.split('/').reverse();
+      let name = '/';
+      let links = 0;
+      for (;;) {
+        const entry = entryAt(name);
+        requireUnmarked(mounts.get(entry.mountId));
+        if (!components.length) break;
+        if (!entry.directory) return unproved();
+        const component = components.pop()!;
+        if (!component || component === '.') continue;
+        if (component === '..') {
+          name = path.posix.dirname(name);
+          continue;
+        }
+        const next = path.posix.join(name, component);
+        if (lstatSync(next).isSymbolicLink()) {
+          if (++links > 40) return unproved();
+          for (const mount of mounts.values()) {
+            if (mount.point === next) requireUnmarked(mount);
+          }
+          // Follow one link at a time so intermediate mounts are checked.
+          const target = readlinkSync(next);
+          if (path.posix.isAbsolute(target)) name = '/';
+          components.push(...target.split('/').reverse());
+        } else name = next;
+      }
+      if (name !== real) return unproved();
+    };
+    let walkFailed = false;
     for (const location of paths) {
       try {
         if (!isName(location)) return unknown;
@@ -378,9 +434,15 @@ export function verifyBwrapMounts(
           if (denied.has(object(entryAt(realpathSync(name))))) return { kind: 'excluded' };
           if (name === '/') break;
         }
+        if (hasOpaqueMount && !walkFailed) {
+          try { checkWalk(location, real); }
+          catch { walkFailed = true; }
+        }
         witnessed.push(JSON.stringify([location, real, fingerprint(proof), proof.lineage]));
       } catch { return unknown; }
     }
+    // A later location may still be excluded.
+    if (walkFailed) return unknown;
     return readMountInfo() === raw ? { kind: 'verified', witness: witnessed.join('\n') } : roots.size ? unknownExclusions : unknown;
 
   } catch { return roots.size ? unknownExclusions : unknown; }

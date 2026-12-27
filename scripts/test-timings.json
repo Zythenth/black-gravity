@@ -38,6 +38,7 @@
   ["line-endings", 36426, 235924],
   ["linux-bwrap-continuity", 341, 386],
   ["linux-bwrap-nsfs", 300, 386],
+  ["linux-bwrap-opaque", 300, 386],
   ["linux-bwrap-origin", 282, 386],
   ["linux-bwrap-platform", 206, 386],
   ["linux-bwrap-proof", 412, 386],

@@ -43474,7 +43474,7 @@ import path31 from "node:path";
 // dist/src/opencode-execution-adapter.js
 import { execFile as execFile5, spawn as spawn8 } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync as accessSync3, constants as constants11, lstatSync as lstatSync12, mkdirSync as mkdirSync7, readFileSync as readFileSync8, readlinkSync as readlinkSync2, realpathSync as realpathSync13, rmSync as rmSync8, statSync as statSync4, writeFileSync as writeFileSync9 } from "node:fs";
+import { accessSync as accessSync3, constants as constants11, lstatSync as lstatSync12, mkdirSync as mkdirSync7, readFileSync as readFileSync8, readlinkSync as readlinkSync3, realpathSync as realpathSync13, rmSync as rmSync8, statSync as statSync4, writeFileSync as writeFileSync9 } from "node:fs";
 import os10 from "node:os";
 import path30 from "node:path";
 import { setTimeout as delay2 } from "node:timers/promises";
@@ -43489,7 +43489,7 @@ import os9 from "node:os";
 import path28 from "node:path";
 
 // dist/src/bwrap-mount-trust.js
-import { closeSync as closeSync4, constants as constants5, fstatSync as fstatSync4, lstatSync as lstatSync9, openSync as openSync4, readFileSync as readFileSync7, realpathSync as realpathSync9 } from "node:fs";
+import { closeSync as closeSync4, constants as constants5, fstatSync as fstatSync4, lstatSync as lstatSync9, openSync as openSync4, readFileSync as readFileSync7, readlinkSync as readlinkSync2, realpathSync as realpathSync9 } from "node:fs";
 import path24 from "node:path";
 var BwrapMountHistory = class {
   exclusions = /* @__PURE__ */ new Map();
@@ -43589,9 +43589,33 @@ function parseMounts(raw) {
     const decode3 = (input2) => input2.replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
     const root = decode3(encodedRoot), point = decode3(encodedPoint);
     const filesystem = fields2[separator + 1], source = fields2[separator + 2];
-    if (!isName(root) && !(filesystem === "nsfs" && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot)) || !isName(point) || !filesystem || !source)
+    if (!isName(point) || !filesystem || source === void 0)
       return unproved();
-    mounts.set(id2, { id: id2, parent, device, root, point, filesystem, source });
+    let opaque = source === "";
+    if (!isName(root) && !(filesystem === "nsfs" && /^[a-z]+(?:_[a-z]+)*:\[[1-9][0-9]*\]$/.test(encodedRoot))) {
+      let encodedName;
+      if (filesystem === "cgroup" || filesystem === "cgroup2") {
+        const prefix = /^(?:\/\.\.(?=\/|$))+/.exec(encodedRoot)?.[0];
+        if (!prefix)
+          return unproved();
+        encodedName = encodedRoot.slice(prefix.length);
+      } else if (filesystem !== "nsfs" && encodedRoot.endsWith("//deleted")) {
+        encodedName = encodedRoot.slice(0, -"//deleted".length);
+        if (!encodedName)
+          return unproved();
+      } else
+        return unproved();
+      if (encodedName) {
+        const name = decode3(encodedName);
+        if (name === "/" || !isName(name))
+          return unproved();
+      }
+      opaque = true;
+    }
+    const mount = { id: id2, parent, device, root, point, filesystem, source };
+    if (opaque)
+      mount.opaque = true;
+    mounts.set(id2, mount);
   }
   for (const mount of mounts.values()) {
     const seen = /* @__PURE__ */ new Set();
@@ -43697,7 +43721,7 @@ function verifyBwrapMounts(paths3, exclusions, options = {}) {
       return stack;
     };
     const requireEquivalent = ([top, ...layers]) => {
-      if (!top || layers.some((layer) => layer.device !== top.device || layer.root !== top.root || layer.filesystem !== top.filesystem || layer.source !== top.source))
+      if (!top || top.opaque || layers.some((layer) => layer.opaque || layer.device !== top.device || layer.root !== top.root || layer.filesystem !== top.filesystem || layer.source !== top.source))
         return unproved();
     };
     const boundaryAt = (mount) => {
@@ -43723,7 +43747,7 @@ function verifyBwrapMounts(paths3, exclusions, options = {}) {
     const verified = /* @__PURE__ */ new Map();
     const origin = (canonical, entry2, missing = []) => {
       const mount = mounts.get(entry2.mountId);
-      if (!directFilesystems.has(mount.filesystem))
+      if (mount.opaque || !directFilesystems.has(mount.filesystem))
         return unproved();
       const chain = visible2(mount);
       const boundary = boundaryAt(mount);
@@ -43732,7 +43756,7 @@ function verifyBwrapMounts(paths3, exclusions, options = {}) {
       const anchorObjects = /* @__PURE__ */ new Set();
       let lineage;
       for (const anchor2 of mounts.values()) {
-        if (anchor2.root !== "/" || anchor2.device !== mount.device || anchor2.filesystem !== mount.filesystem || anchor2.source !== mount.source)
+        if (anchor2.opaque || anchor2.root !== "/" || anchor2.device !== mount.device || anchor2.filesystem !== mount.filesystem || anchor2.source !== mount.source)
           continue;
         try {
           const anchorEntry = entryAt(anchor2.point);
@@ -43875,6 +43899,50 @@ function verifyBwrapMounts(paths3, exclusions, options = {}) {
       return unknownExclusions;
     const denied = new Set(history.denied());
     const witnessed = [];
+    const hasOpaqueMount = [...mounts.values()].some((mount) => mount.opaque);
+    const checkWalk = (location, real) => {
+      const requireUnmarked = (start) => {
+        for (let mount = start; mount; mount = mounts.get(mount.parent)) {
+          if (mount.opaque)
+            return unproved();
+        }
+      };
+      const components = location.split("/").reverse();
+      let name = "/";
+      let links = 0;
+      for (; ; ) {
+        const entry2 = entryAt(name);
+        requireUnmarked(mounts.get(entry2.mountId));
+        if (!components.length)
+          break;
+        if (!entry2.directory)
+          return unproved();
+        const component = components.pop();
+        if (!component || component === ".")
+          continue;
+        if (component === "..") {
+          name = path24.posix.dirname(name);
+          continue;
+        }
+        const next = path24.posix.join(name, component);
+        if (lstatSync9(next).isSymbolicLink()) {
+          if (++links > 40)
+            return unproved();
+          for (const mount of mounts.values()) {
+            if (mount.point === next)
+              requireUnmarked(mount);
+          }
+          const target = readlinkSync2(next);
+          if (path24.posix.isAbsolute(target))
+            name = "/";
+          components.push(...target.split("/").reverse());
+        } else
+          name = next;
+      }
+      if (name !== real)
+        return unproved();
+    };
+    let walkFailed = false;
     for (const location of paths3) {
       try {
         if (!isName(location))
@@ -43891,11 +43959,20 @@ function verifyBwrapMounts(paths3, exclusions, options = {}) {
           if (name === "/")
             break;
         }
+        if (hasOpaqueMount && !walkFailed) {
+          try {
+            checkWalk(location, real);
+          } catch {
+            walkFailed = true;
+          }
+        }
         witnessed.push(JSON.stringify([location, real, fingerprint(proof), proof.lineage]));
       } catch {
         return unknown2;
       }
     }
+    if (walkFailed)
+      return unknown2;
     return readMountInfo() === raw ? { kind: "verified", witness: witnessed.join("\n") } : roots.size ? unknownExclusions : unknown2;
   } catch {
     return roots.size ? unknownExclusions : unknown2;
@@ -54585,10 +54662,10 @@ var OpenCodeExecutionAdapter = class {
         return;
       try {
         const start = readProcessStart(pid);
-        const link2 = readlinkSync2(`/proc/${pid}/ns/pid`);
+        const link2 = readlinkSync3(`/proc/${pid}/ns/pid`);
         const status2 = readFileSync8(`/proc/${pid}/status`, "utf8");
         const parent = /^PPid:\s+(\d+)$/m.exec(status2)?.[1];
-        if (start && parent === String(child.pid) && link2 !== readlinkSync2("/proc/self/ns/pid")) {
+        if (start && parent === String(child.pid) && link2 !== readlinkSync3("/proc/self/ns/pid")) {
           capturedNsLink = link2;
           namespaceInit = { pid, parentPid: child.pid, start };
           resolveNamespaceInit?.();
@@ -54641,7 +54718,7 @@ var OpenCodeExecutionAdapter = class {
       if (usePidNamespace) {
         let selfNsLink;
         try {
-          selfNsLink = readlinkSync2("/proc/self/ns/pid");
+          selfNsLink = readlinkSync3("/proc/self/ns/pid");
         } catch {
           trackingFailed = true;
           return;
@@ -54662,7 +54739,7 @@ var OpenCodeExecutionAdapter = class {
           const directChildren = list.filter((p) => p.parentPid === child.pid);
           for (const directChild of directChildren) {
             try {
-              const nsLink = readlinkSync2(`/proc/${directChild.pid}/ns/pid`);
+              const nsLink = readlinkSync3(`/proc/${directChild.pid}/ns/pid`);
               if (nsLink && nsLink !== selfNsLink) {
                 capturedNsLink = nsLink;
                 return;
