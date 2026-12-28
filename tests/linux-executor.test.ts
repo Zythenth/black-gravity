@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import { closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
@@ -17,7 +18,9 @@ import type { ExecutionAdapter, ExecutionRequest, ExecutionResult } from '../src
 import { buildBwrapArgs, buildUnixSocketSeccompFilter, detectBubblewrap, executeLinuxTest, findFifoInTrees, LINUX_SYSTEM_ROOTS, parseBwrapStatus, resolveTrustedBwrap, selectToolchainAliases, type BwrapSyncRunner } from '../src/linux-executor.js';
 import type { BubblewrapDetection, LinuxExecution } from '../src/linux-executor.js';
 import { successOutputSchemas } from '../src/output-schemas.js';
+import { StateStore } from '../src/state-store.js';
 import { TaskManager } from '../src/task-manager.js';
+import { cycleMaintenanceLock, onInventoryOpen, retainedSnapshot } from './bwrap-inventory-fixture.js';
 import { ControlledCliAdapter } from './controlled-cli-adapter.js';
 import { assertEnvironmentControl, assertSandboxEnvironment, environmentCheckArgs, observeBubblewrap, runEnvironmentControl, runFixtureModule, serverEnvironmentFixture } from './server-environment-fixture.js';
 
@@ -2159,6 +2162,81 @@ test('TaskManager runs black_gravity_test with linux-bwrap, records linux-execut
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+for (const [description, runs, change, phase] of [
+  ['first and second Bubblewrap tests pass on the same copy without a neighbour', 2, undefined, undefined],
+  ['maintenance lock during execution of the first Bubblewrap test on a new copy', 1, 'lock', 'execution'],
+  ['snapshot save during execution of the first Bubblewrap test on a new copy', 1, 'save', 'execution'],
+  ['maintenance lock during execution of the second Bubblewrap test on the same copy', 2, 'lock', 'execution'],
+  ['snapshot save during execution of the second Bubblewrap test on the same copy', 2, 'save', 'execution'],
+  ['maintenance lock during admission of a Bubblewrap test', 1, 'lock', 'admission'],
+  ['snapshot save during admission of a Bubblewrap test', 1, 'save', 'admission'],
+] as const) {
+  test(`inventory reread: ${description}`, async t => {
+    if (!requireLinuxBwrap(t)) return;
+    await fixture(async (_copy, _outside, source, state) => {
+      execFileSync('git', ['init', '--quiet', source]);
+      const config = loadConfig({
+        AGY_PATH: process.execPath, BRIDGE_STATE_DIRECTORY: state,
+        BRIDGE_TEST_EXECUTOR: 'linux-bwrap', DEFAULT_TIMEOUT_SECONDS: '20',
+      });
+      const adapter = new CliAdapter(config, [mockPath]);
+      const tasks = new TaskManager(adapter, config, undefined, { linuxBwrapDetection: hostDetection });
+      let changeDuringInventory: (() => void) | undefined;
+      try {
+        const neighbour = new StateStore(state);
+        const retained = ['a', 'b', 'c'].map(letter => retainedSnapshot(`${letter.repeat(8)}-0000-4000-8000-${letter.repeat(12)}`, source));
+        for (const snapshot of retained) neighbour.save(snapshot);
+        const snapshot = retained[0]!;
+        const snapshotFile = path.join(state, snapshot.record.taskId + '.json');
+        onInventoryOpen(t, file => {
+          if (file === snapshotFile) changeDuringInventory?.();
+        });
+
+        const written = await tasks.run({ prompt: 'write:test', workingDirectory: source });
+        let previous = await waitFor(tasks, written.taskId);
+        assert.equal(previous.status, 'completed', JSON.stringify(previous.error));
+        const copy = previous.copyDirectory;
+        assert.ok(copy);
+        for (let run = 1; run <= runs; run++) {
+          const preview = await tasks.preview(previous.taskId, false);
+          let changes = 0;
+          const changeThisRun = change !== undefined && run === runs;
+          if (changeThisRun) {
+            const before = new Set(await readdir(state));
+            changeDuringInventory = () => {
+              if (changes) return;
+              // Admission inventories precede publication of the new test task.
+              const published = fs.readdirSync(state).some(name => name.endsWith('.json') && !before.has(name));
+              if (published !== (phase === 'execution')) return;
+              changes++;
+              if (change === 'save') {
+                neighbour.save({ ...snapshot, record: { ...snapshot.record, result: `Updated by neighbour ${run}` } });
+              } else {
+                cycleMaintenanceLock(neighbour, state);
+              }
+            };
+          }
+          const tested = await tasks.startTests(previous.taskId, preview.sha256, {
+            executable: process.execPath, args: ['-e', 'process.stdout.write("bwrap-inventory-ok")'],
+          }, 0, 15);
+          const result = await waitFor(tasks, tested.taskId);
+          changeDuringInventory = undefined;
+          assert.equal(changes, changeThisRun ? 1 : 0);
+          assert.equal(result.status, 'completed', JSON.stringify(result.error));
+          assert.equal(result.copyDirectory, copy);
+          assert.equal(result.exitCode, 0);
+          assert.equal(result.tests?.at(-1)?.sandbox, 'linux-bwrap');
+          assert.equal(result.tests?.at(-1)?.output, 'bwrap-inventory-ok');
+          previous = result;
+        }
+      } finally {
+        changeDuringInventory = undefined;
+        await tasks.shutdown();
+      }
+    });
+  });
+}
 
 test('detectBubblewrap skips untrusted PATH candidates and refuses bwrapPath inside the copy before running', async t => {
   if (process.platform !== 'linux') {

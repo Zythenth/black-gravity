@@ -64332,6 +64332,7 @@ import path34 from "node:path";
 import { createHash as createHash25, randomUUID as randomUUID15 } from "node:crypto";
 import { closeSync as closeSync5, constants as constants13, fsyncSync as fsyncSync2, fstatSync as fstatSync5, linkSync, lstatSync as lstatSync13, mkdirSync as mkdirSync8, openSync as openSync5, readFileSync as readFileSync9, readdirSync as readdirSync7, realpathSync as realpathSync14, renameSync as renameSync6, rmSync as rmSync9, writeFileSync as writeFileSync10 } from "node:fs";
 import path33 from "node:path";
+import { isDeepStrictEqual as isDeepStrictEqual2 } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 // dist/src/sandbox-policy.js
@@ -64822,6 +64823,13 @@ function snapshotBwrapEvidence(raw) {
   }
   return { roots, complete: complete && roots.length > 0 };
 }
+function sameBwrapSnapshot(stat4, other) {
+  return other !== void 0 && stat4.dev === other.dev && stat4.ino === other.ino && stat4.size === other.size && stat4.ctimeNs === other.ctimeNs && stat4.mtimeNs === other.mtimeNs;
+}
+function safeSnapshotFile(stat4) {
+  return stat4.isFile() && !stat4.isSymbolicLink() && stat4.size <= 7e7;
+}
+var bwrapSnapshotChanged = /* @__PURE__ */ Symbol("Changed snapshot");
 function copyLockName(copyDirectory, platform = process.platform) {
   return "copy-" + createHash25("sha256").update(workspaceCopyLockPath(copyDirectory, platform)).digest("hex");
 }
@@ -65239,37 +65247,41 @@ var StateStore = class {
       rmSync9(temporary, { force: true });
     }
   }
-  loadSnapshotFile(file3, name, selfRealpath, migrationOrigin, reportBwrapEvidence) {
+  loadSnapshotFile(file3, name, selfRealpath, migrationOrigin, bwrap) {
     let stat4;
     try {
-      stat4 = lstatSync13(file3);
+      stat4 = bwrap?.stat ?? lstatSync13(file3);
     } catch (error62) {
       if (error62.code === "ENOENT")
         return void 0;
       throw new SnapshotRejection("unreadable", "Unreadable persisted task: " + name, void 0, [], error62);
     }
-    if (stat4.isSymbolicLink() || !stat4.isFile() || stat4.size > 7e7) {
+    if (!safeSnapshotFile(stat4)) {
       throw new SnapshotRejection("unsafe-file", "Unsafe persisted task file");
     }
     let text;
     try {
-      if (!reportBwrapEvidence)
+      if (!bwrap)
         text = readFileSync9(file3, "utf8");
       else {
         const fd = openSync5(file3, constants13.O_RDONLY | (constants13.O_NOFOLLOW ?? 0) | (constants13.O_NONBLOCK ?? 0));
         try {
-          const opened = fstatSync5(fd);
-          const same = (other) => opened.dev === other.dev && opened.ino === other.ino && opened.size === other.size && opened.ctimeMs === other.ctimeMs && opened.mtimeMs === other.mtimeMs;
-          if (!opened.isFile() || !same(stat4))
-            throw new Error("Changed snapshot");
-          text = readFileSync9(fd, "utf8");
-          if (!same(fstatSync5(fd)) || !same(lstatSync13(file3)))
-            throw new Error("Changed snapshot");
+          const opened = fstatSync5(fd, { bigint: true });
+          if (!opened.isFile() || !sameBwrapSnapshot(opened, bwrap.stat))
+            throw bwrapSnapshotChanged;
+          try {
+            text = readFileSync9(fd, "utf8");
+          } finally {
+            if (!sameBwrapSnapshot(opened, fstatSync5(fd, { bigint: true })))
+              throw bwrapSnapshotChanged;
+          }
         } finally {
           closeSync5(fd);
         }
       }
     } catch (error62) {
+      if (error62 === bwrapSnapshotChanged)
+        throw error62;
       if (error62.code === "ENOENT")
         return void 0;
       throw new SnapshotRejection("unreadable", "Invalid persisted task: " + name);
@@ -65281,7 +65293,7 @@ var StateStore = class {
     } catch {
       throw new SnapshotRejection("invalid-snapshot", "Invalid persisted task: " + name, fingerprint);
     }
-    reportBwrapEvidence?.(parsed);
+    bwrap?.reportEvidence(parsed);
     const copyHints = extractCopyHints(parsed);
     let data;
     try {
@@ -65422,35 +65434,76 @@ var StateStore = class {
       quarantined: quarantined.sort((a, b) => a.taskId.localeCompare(b.taskId))
     };
   }
-  readBwrapInventory() {
+  readBwrapInventory(memory) {
     const roots = /* @__PURE__ */ new Set([this.directory]);
-    let complete = true;
+    const result = (status2) => ({ roots: [...roots], status: status2 });
+    let refused = false, changed = false;
+    const directoryIdentity = () => {
+      const stat4 = lstatSync13(this.directory, { bigint: true });
+      memory.directory ??= stat4;
+      return stat4.isDirectory() && !stat4.isSymbolicLink() && stat4.dev === memory.directory.dev && stat4.ino === memory.directory.ino ? stat4 : void 0;
+    };
+    const migrationEvidence = () => {
+      const current = inspectMigrationMarker(this.directory);
+      memory.migration ??= current;
+      if (current.kind === "unknown" || !isDeepStrictEqual2(current, memory.migration))
+        refused = true;
+      if (current.kind === "verified")
+        roots.add(current.marker.source);
+      return current;
+    };
+    const listSnapshots = () => {
+      const names = readdirSync7(this.directory).filter((name) => name.endsWith(".json") && canonicalUuidSchema.safeParse(name.slice(0, -5)).success).sort();
+      const files = /* @__PURE__ */ new Map();
+      for (const name of names) {
+        try {
+          const stat4 = lstatSync13(path33.join(this.directory, name), { bigint: true, throwIfNoEntry: false });
+          if (stat4) {
+            files.set(name, stat4);
+            if (!safeSnapshotFile(stat4))
+              refused = true;
+          } else {
+            if (!memory.observed.has(name))
+              refused = true;
+            changed = true;
+          }
+        } catch {
+          refused = true;
+        }
+      }
+      for (const [name, stat4] of memory.observed) {
+        if (!files.has(name) && !sameBwrapSnapshot(stat4, memory.read.get(name)))
+          refused = true;
+      }
+      memory.observed = files;
+      return files;
+    };
     try {
-      const before = lstatSync13(this.directory, { bigint: true });
-      if (!before.isDirectory() || before.isSymbolicLink())
-        return { roots: [...roots], complete: false };
+      const before = directoryIdentity();
+      if (!before)
+        return result("refused");
       const root = realpathSync14.native(this.directory);
-      const migration = inspectMigrationMarker(this.directory);
+      const migration = migrationEvidence();
       const origin = migration.kind === "verified" ? migration.marker.source : void 0;
-      if (origin !== void 0)
-        roots.add(origin);
-      if (migration.kind === "unknown")
-        complete = false;
-      const names = () => readdirSync7(this.directory).filter((name) => name.endsWith(".json") && canonicalUuidSchema.safeParse(name.slice(0, -5)).success).sort();
-      const initialNames = names();
-      const observed = /* @__PURE__ */ new Map();
-      for (const name of initialNames) {
+      const initial = listSnapshots();
+      const unreadable = /* @__PURE__ */ new Set();
+      for (const [name, stat4] of initial) {
+        if (sameBwrapSnapshot(stat4, memory.read.get(name)))
+          continue;
         const file3 = path33.join(this.directory, name);
         let evidence;
         try {
-          observed.set(name, lstatSync13(file3));
-          const task2 = this.loadSnapshotFile(file3, name, root, origin, (raw) => {
-            evidence = snapshotBwrapEvidence(raw);
+          const task2 = this.loadSnapshotFile(file3, name, root, origin, {
+            stat: stat4,
+            reportEvidence: (raw) => {
+              evidence = snapshotBwrapEvidence(raw);
+            }
           });
           if (!task2) {
-            complete = false;
+            refused = true;
             continue;
           }
+          memory.read.set(name, stat4);
           const { record: record2, project } = task2;
           if (record2.copyDirectory !== void 0)
             roots.add(record2.copyDirectory);
@@ -65462,30 +65515,40 @@ var StateStore = class {
             if (project.executionStateDirectory !== void 0)
               roots.add(project.executionStateDirectory);
           }
-        } catch {
-          if (!evidence?.complete)
-            complete = false;
+        } catch (error62) {
           for (const hint of evidence?.roots ?? [])
             roots.add(hint);
+          if (error62 === bwrapSnapshotChanged)
+            changed = true;
+          else if (evidence?.complete)
+            memory.read.set(name, stat4);
+          else if (error62 instanceof SnapshotRejection && error62.reason === "unreadable")
+            unreadable.add(name);
+          else
+            refused = true;
         }
       }
-      const after = lstatSync13(this.directory, { bigint: true });
-      if (!before.isDirectory() || !after.isDirectory() || before.ino !== after.ino || before.dev !== after.dev || before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || JSON.stringify(initialNames) !== JSON.stringify(names()))
-        complete = false;
-      for (const [name, prior] of observed) {
-        const now = lstatSync13(path33.join(this.directory, name));
-        if (prior.dev !== now.dev || prior.ino !== now.ino || prior.ctimeMs !== now.ctimeMs || prior.mtimeMs !== now.mtimeMs || prior.size !== now.size)
-          complete = false;
+      if (refused)
+        return result("refused");
+      const final = listSnapshots();
+      migrationEvidence();
+      const after = directoryIdentity();
+      if (!after || refused)
+        return result("refused");
+      if (before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || initial.size !== final.size)
+        changed = true;
+      for (const [name, stat4] of final) {
+        if (!sameBwrapSnapshot(stat4, initial.get(name)))
+          changed = true;
+        else if (unreadable.has(name))
+          return result("refused");
+        if (!sameBwrapSnapshot(stat4, memory.read.get(name)))
+          changed = true;
       }
-      const current = inspectMigrationMarker(this.directory);
-      if (current.kind !== migration.kind || current.kind === "verified" && (migration.kind !== "verified" || current.marker.source !== migration.marker.source))
-        complete = false;
-      if (current.kind === "verified")
-        roots.add(current.marker.source);
+      return result(changed ? "changed" : "stable");
     } catch {
-      complete = false;
+      return result("refused");
     }
-    return { roots: [...roots], complete };
   }
   readQuarantinedForDiscard(file3, expectedFingerprint, canWrite) {
     let stat4;
@@ -69002,10 +69065,11 @@ var TaskManager = class {
       this.currentLinuxBwrapStatus();
   }
   linuxBwrapExclusions(active, frozen = []) {
+    const deadline = process.hrtime.bigint() + 500000000n;
     if (!this.stateStore || this.degraded)
       return void 0;
-    const inventory = this.stateStore.readBwrapInventory();
-    const roots = /* @__PURE__ */ new Set([this.config.stateDirectory, ...frozen, ...this.linuxBwrapKnownRoots, ...inventory.roots]);
+    const memory = { observed: /* @__PURE__ */ new Map(), read: /* @__PURE__ */ new Map() };
+    const roots = /* @__PURE__ */ new Set([this.config.stateDirectory, ...frozen, ...this.linuxBwrapKnownRoots]);
     const addProject = (project) => {
       roots.add(project.copyDirectory);
       roots.add(project.gitDirectory);
@@ -69026,19 +69090,37 @@ var TaskManager = class {
           roots.add(previous);
       }
     }
-    let complete = inventory.complete;
-    for (const root of roots) {
-      if (path38.isAbsolute(root) && !root.includes("\0"))
-        this.linuxBwrapKnownRoots.add(root);
-      const canonical = canonicalBwrapExclusions([root]);
-      if (!canonical) {
-        complete = false;
-        continue;
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass > 0) {
+        for (const root of this.linuxBwrapKnownRoots)
+          roots.add(root);
+        if (process.hrtime.bigint() >= deadline)
+          break;
       }
-      for (const location of canonical)
-        this.linuxBwrapKnownRoots.add(location);
+      const inventory = this.stateStore.readBwrapInventory(memory);
+      for (const root of inventory.roots)
+        roots.add(root);
+      let resolved = true;
+      for (const root of roots) {
+        if (typeof root !== "string" || !path38.isAbsolute(root) || root.includes("\0")) {
+          resolved = false;
+          continue;
+        }
+        this.linuxBwrapKnownRoots.add(root);
+        const canonical = canonicalBwrapExclusions([root]);
+        if (!canonical) {
+          resolved = false;
+          continue;
+        }
+        for (const location of canonical)
+          this.linuxBwrapKnownRoots.add(location);
+      }
+      if (!resolved || inventory.status === "refused")
+        break;
+      if (inventory.status === "stable")
+        return [...this.linuxBwrapKnownRoots];
     }
-    return complete ? [...this.linuxBwrapKnownRoots] : void 0;
+    return void 0;
   }
   verifyLinuxBwrapExclusions(active, frozen, history) {
     const exclusions = this.linuxBwrapExclusions(active, frozen);

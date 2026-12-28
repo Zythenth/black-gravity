@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bubblewrap checks re-read the state inventory when another server sharing the state directory changes it during the check, up to three passes. They still refuse if the inventory keeps changing or a listed task disappears before it is read.
+
 - Bubblewrap test runs and detection no longer inherit the server's environment. The documentation clarifies that the agy CLI's sandbox is responsible for process isolation and the bridge does not verify it.
 
 - Unrelated Linux mounts with cgroup roots outside their namespace, deleted origins, or empty sources no longer prevent Bubblewrap from verifying the mount inventory. Bubblewrap still refuses a candidate whose path crosses one of these mounts, even through symbolic links. When the origin of a mount verified as part of an excluded directory is deleted, Bubblewrap refuses it until the server restarts.

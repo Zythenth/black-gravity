@@ -40,7 +40,7 @@ import { archiveDirectoryFor, archiveTaskCheckpoint, checkpointStoragePaths, has
 import { AGENT_GUARD_PATHS, assertNoAgentConfigInCopy, ensureAgentGuard } from './agent-config.js';
 import { BridgeError, OPENCODE_WRITE_DATA_DIRECTORY, type DeniedReads, type ResumeContext, type RunOptions, type TaskRecord, type CallerInboxItem, type CallerMessageReceipt, type TestEvidence } from './types.js';
 import { validatePrompt, validateRuntimeCacheSeparation, validateWorkingDirectory, validateStateSeparation } from './validation.js';
-import { copyIdentity, copyLockName, processAlive, StateLockContention, StateLockUnverified, StateStore, StateStoreLinkError, stateDirectoryProblem, taskOwnerSchema, type QuarantineReason, type QuarantinedSnapshot } from './state-store.js';
+import { copyIdentity, copyLockName, processAlive, StateLockContention, StateLockUnverified, StateStore, StateStoreLinkError, stateDirectoryProblem, taskOwnerSchema, type BwrapInventoryMemory, type QuarantineReason, type QuarantinedSnapshot } from './state-store.js';
 import { criteriaSchema, verifyCriteria, type AcceptanceCriterion, type ReviewEvidence } from './verification.js';
 import { prepareNativeTest, readNativeReceipt, readNativeSandboxError, testCommandSchema, type LocalNativeTestRequest, type LocalTestBackend, type NativeTestReceipt, type TestCommand } from './native-tests.js';
 import { textChunk } from './chunks.js';
@@ -413,11 +413,12 @@ export class TaskManager {
   }
 
   private linuxBwrapExclusions(active?: ProjectCopy, frozen: readonly string[] = []): string[] | undefined {
+    const deadline = process.hrtime.bigint() + 500_000_000n;
     // Read the raw inventory independently of health/quarantine presentation.
     // In particular, an owned task does not hide an incomplete disk snapshot.
     if (!this.stateStore || this.degraded) return undefined;
-    const inventory = this.stateStore.readBwrapInventory();
-    const roots = new Set([this.config.stateDirectory, ...frozen, ...this.linuxBwrapKnownRoots, ...inventory.roots]);
+    const memory: BwrapInventoryMemory = { observed: new Map(), read: new Map() };
+    const roots = new Set([this.config.stateDirectory, ...frozen, ...this.linuxBwrapKnownRoots]);
     const addProject = (project: ProjectCopy) => {
       roots.add(project.copyDirectory);
       roots.add(project.gitDirectory);
@@ -434,16 +435,29 @@ export class TaskManager {
         for (const previous of bwrapExcludedDirectories ?? []) roots.add(previous);
       }
     }
-    // Remember both lexical and verified canonical deny-only paths in this
-    // process, even when a different source makes this inventory incomplete.
-    let complete = inventory.complete;
-    for (const root of roots) {
-      if (path.isAbsolute(root) && !root.includes('\0')) this.linuxBwrapKnownRoots.add(root);
-      const canonical = canonicalBwrapExclusions([root]);
-      if (!canonical) { complete = false; continue; }
-      for (const location of canonical) this.linuxBwrapKnownRoots.add(location);
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass > 0) {
+        for (const root of this.linuxBwrapKnownRoots) roots.add(root);
+        if (process.hrtime.bigint() >= deadline) break;
+      }
+      const inventory = this.stateStore.readBwrapInventory(memory);
+      for (const root of inventory.roots) roots.add(root);
+      // Keep the destinations seen before a link can retarget on the next pass.
+      let resolved = true;
+      for (const root of roots) {
+        if (typeof root !== 'string' || !path.isAbsolute(root) || root.includes('\0')) {
+          resolved = false;
+          continue;
+        }
+        this.linuxBwrapKnownRoots.add(root);
+        const canonical = canonicalBwrapExclusions([root]);
+        if (!canonical) { resolved = false; continue; }
+        for (const location of canonical) this.linuxBwrapKnownRoots.add(location);
+      }
+      if (!resolved || inventory.status === 'refused') break;
+      if (inventory.status === 'stable') return [...this.linuxBwrapKnownRoots];
     }
-    return complete ? [...this.linuxBwrapKnownRoots] : undefined;
+    return undefined;
   }
 
   private verifyLinuxBwrapExclusions(active: ProjectCopy | undefined, frozen: readonly string[] | undefined, history: BwrapMountHistory): string[] {

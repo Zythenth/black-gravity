@@ -3,8 +3,9 @@ import { groupAssignmentSchema } from './group-contract.js';
 import { memorySelectionSchema, memorySnapshotsSchema, summarizeMemory } from './memory-context.js';
 import { computeProjectId, memorySummarySchema } from './project-memory.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { craftLoadSchema, legacyCraftLoadSchema } from './craft.js';
@@ -21,7 +22,7 @@ import { roleDefinitionSchema, effortSchema } from './roles.js';
 import { parseSandboxPolicySnapshot, sandboxPolicyDigest, sandboxPolicySchema, type SandboxPolicySnapshot } from './sandbox-policy.js';
 import { preauthorizedIntegrationRoots, mapFsError } from './integration-policy.js';
 import { validateStateDirectory, type ConfigurationIssue } from './config.js';
-import { inspectMigrationMarker, readMigrationMarker, samePath } from './state-migration.js';
+import { inspectMigrationMarker, readMigrationMarker, samePath, type MigrationMarkerEvidence } from './state-migration.js';
 import { assertNoLinkAncestrySync, copyIdentity, isLegacyTempCopyPath, isOwnedWorkspacePath, workspaceCopyLockPath } from './workspace-paths.js';
 import { agyProjectBindingSchema } from './agy-projects.js';
 import { BOOT_UNAVAILABLE_START, currentTaskOwner, recordedProcessStart, taskOwnerExitProven, type TaskOwner } from './process-tree.js';
@@ -220,6 +221,25 @@ export function snapshotBwrapEvidence(raw: unknown): { roots: string[]; complete
   }
   return { roots, complete: complete && roots.length > 0 };
 }
+
+export interface BwrapInventoryMemory {
+  directory?: BigIntStats;
+  migration?: MigrationMarkerEvidence;
+  observed: Map<string, BigIntStats>;
+  read: Map<string, BigIntStats>;
+}
+
+function sameBwrapSnapshot(stat: BigIntStats, other: BigIntStats | undefined): boolean {
+  return other !== undefined && stat.dev === other.dev && stat.ino === other.ino &&
+    stat.size === other.size && stat.ctimeNs === other.ctimeNs && stat.mtimeNs === other.mtimeNs;
+}
+
+function safeSnapshotFile(stat: Stats | BigIntStats): boolean {
+  return stat.isFile() && !stat.isSymbolicLink() && stat.size <= 70_000_000;
+}
+
+const bwrapSnapshotChanged = Symbol('Changed snapshot');
+type BwrapInventoryStatus = 'stable' | 'changed' | 'refused';
 
 export function copyLockName(copyDirectory: string, platform: NodeJS.Platform = process.platform): string {
   return 'copy-' + createHash('sha256').update(workspaceCopyLockPath(copyDirectory, platform)).digest('hex');
@@ -653,33 +673,34 @@ export class StateStore {
     name: string,
     selfRealpath: string,
     migrationOrigin: string | undefined,
-    reportBwrapEvidence?: (raw: unknown) => void,
+    bwrap?: { stat: BigIntStats; reportEvidence: (raw: unknown) => void },
   ): StoredTask | undefined {
     let stat;
     try {
-      stat = lstatSync(file);
+      stat = bwrap?.stat ?? lstatSync(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new SnapshotRejection('unreadable', 'Unreadable persisted task: ' + name, undefined, [], error);
     }
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 70_000_000) {
+    if (!safeSnapshotFile(stat)) {
       throw new SnapshotRejection('unsafe-file', 'Unsafe persisted task file');
     }
     let text: string;
     try {
-      if (!reportBwrapEvidence) text = readFileSync(file, 'utf8');
+      if (!bwrap) text = readFileSync(file, 'utf8');
       else {
         const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
         try {
-          const opened = fstatSync(fd);
-          const same = (other: typeof opened) => opened.dev === other.dev && opened.ino === other.ino &&
-            opened.size === other.size && opened.ctimeMs === other.ctimeMs && opened.mtimeMs === other.mtimeMs;
-          if (!opened.isFile() || !same(stat)) throw new Error('Changed snapshot');
-          text = readFileSync(fd, 'utf8');
-          if (!same(fstatSync(fd)) || !same(lstatSync(file))) throw new Error('Changed snapshot');
+          const opened = fstatSync(fd, { bigint: true });
+          if (!opened.isFile() || !sameBwrapSnapshot(opened, bwrap.stat)) throw bwrapSnapshotChanged;
+          try { text = readFileSync(fd, 'utf8'); }
+          finally {
+            if (!sameBwrapSnapshot(opened, fstatSync(fd, { bigint: true }))) throw bwrapSnapshotChanged;
+          }
         } finally { closeSync(fd); }
       }
     } catch (error) {
+      if (error === bwrapSnapshotChanged) throw error;
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new SnapshotRejection('unreadable', 'Invalid persisted task: ' + name);
     }
@@ -690,7 +711,7 @@ export class StateStore {
     } catch {
       throw new SnapshotRejection('invalid-snapshot', 'Invalid persisted task: ' + name, fingerprint);
     }
-    reportBwrapEvidence?.(parsed);
+    bwrap?.reportEvidence(parsed);
     const copyHints = extractCopyHints(parsed);
     let data: z.infer<typeof snapshotSchema>;
     try {
@@ -834,28 +855,64 @@ export class StateStore {
     };
   }
 
-  readBwrapInventory(): { roots: string[]; complete: boolean } {
+  readBwrapInventory(memory: BwrapInventoryMemory): { roots: string[]; status: BwrapInventoryStatus } {
     const roots = new Set([this.directory]);
-    let complete = true;
-    try {
-      const before = lstatSync(this.directory, { bigint: true });
-      if (!before.isDirectory() || before.isSymbolicLink()) return { roots: [...roots], complete: false };
-      const root = realpathSync.native(this.directory);
-      const migration = inspectMigrationMarker(this.directory);
-      const origin = migration.kind === 'verified' ? migration.marker.source : undefined;
-      if (origin !== undefined) roots.add(origin);
-      if (migration.kind === 'unknown') complete = false;
-      const names = () => readdirSync(this.directory).filter(name => name.endsWith('.json') &&
+    const result = (status: BwrapInventoryStatus) => ({ roots: [...roots], status });
+    let refused = false, changed = false;
+    const directoryIdentity = () => {
+      const stat = lstatSync(this.directory, { bigint: true });
+      memory.directory ??= stat;
+      return stat.isDirectory() && !stat.isSymbolicLink() &&
+        stat.dev === memory.directory.dev && stat.ino === memory.directory.ino ? stat : undefined;
+    };
+    const migrationEvidence = () => {
+      const current = inspectMigrationMarker(this.directory);
+      memory.migration ??= current;
+      if (current.kind === 'unknown' || !isDeepStrictEqual(current, memory.migration)) refused = true;
+      if (current.kind === 'verified') roots.add(current.marker.source);
+      return current;
+    };
+    const listSnapshots = () => {
+      const names = readdirSync(this.directory).filter(name => name.endsWith('.json') &&
         canonicalUuidSchema.safeParse(name.slice(0, -5)).success).sort();
-      const initialNames = names();
-      const observed = new Map<string, NonNullable<ReturnType<typeof lstatSync>>>();
-      for (const name of initialNames) {
+      const files = new Map<string, BigIntStats>();
+      for (const name of names) {
+        try {
+          const stat = lstatSync(path.join(this.directory, name), { bigint: true, throwIfNoEntry: false });
+          if (stat) {
+            files.set(name, stat);
+            if (!safeSnapshotFile(stat)) refused = true;
+          } else {
+            if (!memory.observed.has(name)) refused = true;
+            changed = true;
+          }
+        } catch { refused = true; }
+      }
+      // Being able to account for an older version does not cover a later unread one.
+      for (const [name, stat] of memory.observed) {
+        if (!files.has(name) && !sameBwrapSnapshot(stat, memory.read.get(name))) refused = true;
+      }
+      memory.observed = files;
+      return files;
+    };
+    try {
+      const before = directoryIdentity();
+      if (!before) return result('refused');
+      const root = realpathSync.native(this.directory);
+      const migration = migrationEvidence();
+      const origin = migration.kind === 'verified' ? migration.marker.source : undefined;
+      const initial = listSnapshots();
+      const unreadable = new Set<string>();
+      for (const [name, stat] of initial) {
+        if (sameBwrapSnapshot(stat, memory.read.get(name))) continue;
         const file = path.join(this.directory, name);
         let evidence: ReturnType<typeof snapshotBwrapEvidence> | undefined;
         try {
-          observed.set(name, lstatSync(file));
-          const task = this.loadSnapshotFile(file, name, root, origin, raw => { evidence = snapshotBwrapEvidence(raw); });
-          if (!task) { complete = false; continue; }
+          const task = this.loadSnapshotFile(file, name, root, origin, {
+            stat, reportEvidence: raw => { evidence = snapshotBwrapEvidence(raw); },
+          });
+          if (!task) { refused = true; continue; }
+          memory.read.set(name, stat);
           const { record, project } = task;
           if (record.copyDirectory !== undefined) roots.add(record.copyDirectory);
           if (project) {
@@ -864,26 +921,28 @@ export class StateStore {
             if (project.workspaceStateDirectory !== undefined) roots.add(project.workspaceStateDirectory);
             if (project.executionStateDirectory !== undefined) roots.add(project.executionStateDirectory);
           }
-        } catch {
-          if (!evidence?.complete) complete = false;
+        } catch (error) {
           for (const hint of evidence?.roots ?? []) roots.add(hint);
+          if (error === bwrapSnapshotChanged) changed = true;
+          else if (evidence?.complete) memory.read.set(name, stat);
+          else if (error instanceof SnapshotRejection && error.reason === 'unreadable') unreadable.add(name);
+          else refused = true;
         }
       }
-      const after = lstatSync(this.directory, { bigint: true });
-      if (!before.isDirectory() || !after.isDirectory() || before.ino !== after.ino || before.dev !== after.dev ||
-          before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs ||
-          JSON.stringify(initialNames) !== JSON.stringify(names())) complete = false;
-      for (const [name, prior] of observed) {
-        const now = lstatSync(path.join(this.directory, name));
-        if (prior.dev !== now.dev || prior.ino !== now.ino || prior.ctimeMs !== now.ctimeMs ||
-            prior.mtimeMs !== now.mtimeMs || prior.size !== now.size) complete = false;
+      if (refused) return result('refused');
+
+      const final = listSnapshots();
+      migrationEvidence();
+      const after = directoryIdentity();
+      if (!after || refused) return result('refused');
+      if (before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || initial.size !== final.size) changed = true;
+      for (const [name, stat] of final) {
+        if (!sameBwrapSnapshot(stat, initial.get(name))) changed = true;
+        else if (unreadable.has(name)) return result('refused');
+        if (!sameBwrapSnapshot(stat, memory.read.get(name))) changed = true;
       }
-      const current = inspectMigrationMarker(this.directory);
-      if (current.kind !== migration.kind ||
-          (current.kind === 'verified' && (migration.kind !== 'verified' || current.marker.source !== migration.marker.source))) complete = false;
-      if (current.kind === 'verified') roots.add(current.marker.source);
-    } catch { complete = false; }
-    return { roots: [...roots], complete };
+      return result(changed ? 'changed' : 'stable');
+    } catch { return result('refused'); }
   }
 
   private readQuarantinedForDiscard(file: string, expectedFingerprint: string, canWrite: (owner: TaskOwner) => boolean): z.infer<typeof snapshotSchema> {
